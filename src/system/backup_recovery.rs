@@ -9,8 +9,9 @@ use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const MANIFEST_SCHEMA_V1: &str = "BANYUX-BACKUP-MANIFEST-V1";
@@ -4418,6 +4419,2207 @@ pub fn verify_backup_bundle(
     }
 }
 
+pub const MAX_HISTORY_RECORDS: usize = 30;
+pub const MAX_CONFLICT_PREVIEW_ITEMS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreConflictPolicy {
+    SkipExisting,
+    RestoreOnlyMissing,
+    RestoreIntoNewDirectory,
+}
+
+impl RestoreConflictPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SkipExisting => "Skip existing files",
+            Self::RestoreOnlyMissing => "Restore only missing files",
+            Self::RestoreIntoNewDirectory => "Restore into a new directory",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::SkipExisting => {
+                "Restores missing files into the target folder and skips any conflicting files with a warning summary."
+            }
+            Self::RestoreOnlyMissing => {
+                "Restores only files absent from the target folder while keeping all existing files untouched."
+            }
+            Self::RestoreIntoNewDirectory => {
+                "Creates a dedicated 'restored-<snapshot_id>' subfolder inside the target directory with zero file conflicts."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreConflictItem {
+    pub rel_display: String,
+    pub bytes: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePreview {
+    pub snapshot_id: String,
+    pub bundle_canonical: PathBuf,
+    pub target_canonical: PathBuf,
+    pub target_display: String,
+    pub new_subfolder_name: String,
+    pub consistency: SnapshotConsistency,
+    pub total_dirs: u64,
+    pub total_files: u64,
+    pub missing_dirs: u64,
+    pub existing_dirs: u64,
+    pub missing_files: u64,
+    pub existing_file_conflicts: u64,
+    pub type_collisions: u64,
+    pub bytes_needed_for_missing: u64,
+    pub bytes_needed_full: u64,
+    pub target_avail_bytes: u64,
+    pub has_space_for_missing: bool,
+    pub has_space_for_new_dir: bool,
+    pub allow_in_place_policies: bool,
+    pub in_place_policy_reason: Option<String>,
+    pub conflict_preview: Vec<RestoreConflictItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreRunOutcome {
+    pub status: BackupOpStatus,
+    pub snapshot_id: String,
+    pub effective_target_path: Option<PathBuf>,
+    pub policy: RestoreConflictPolicy,
+    pub dirs_restored: u64,
+    pub files_restored: u64,
+    pub bytes_restored: u64,
+    pub files_skipped_conflict: u64,
+    pub failed_items: u64,
+    pub duration_ms: u64,
+    pub summary_message: String,
+    pub skipped_paths: Vec<String>,
+    pub warnings_and_errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationKind {
+    Backup,
+    Verify,
+    Restore,
+}
+
+impl OperationKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Backup => "Backup",
+            Self::Verify => "Verify",
+            Self::Restore => "Restore",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupHistoryRecord {
+    pub timestamp_hms: String,
+    pub kind: OperationKind,
+    pub status: BackupOpStatus,
+    pub snapshot_id: String,
+    pub target_display: String,
+    pub items_succeeded: u64,
+    pub items_skipped: u64,
+    pub items_failed: u64,
+    pub bytes_processed: u64,
+    pub duration_ms: u64,
+    pub summary_message: String,
+    pub diagnostics: Vec<String>,
+}
+
+pub fn push_history_record(history: &mut Vec<BackupHistoryRecord>, record: BackupHistoryRecord) {
+    history.insert(0, record);
+    if history.len() > MAX_HISTORY_RECORDS {
+        history.truncate(MAX_HISTORY_RECORDS);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupJobCompletion {
+    pub epoch: u64,
+    pub history: BackupHistoryRecord,
+    pub backup: Option<BackupRunOutcome>,
+    pub verify: Option<VerificationReport>,
+    pub restore: Option<RestoreRunOutcome>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BackupWorkerEvent {
+    DestinationListed {
+        epoch: u64,
+        dest_path: PathBuf,
+        avail_bytes: u64,
+        result: Result<Vec<BackupSnapshotSummary>, String>,
+    },
+    SourcePreviewReady {
+        epoch: u64,
+        result: Result<Option<Box<SourceBackupPreview>>, String>,
+    },
+    RestorePreviewReady {
+        epoch: u64,
+        bundle_path: PathBuf,
+        target_path: PathBuf,
+        result: Result<Option<Box<RestorePreview>>, String>,
+    },
+    JobProgress {
+        epoch: u64,
+        progress: BackupProgressInfo,
+    },
+    JobCompleted(Box<BackupJobCompletion>),
+}
+
+fn is_in_place_restricted_home_target(target_canonical: &Path, env: &BackupEnvConfig) -> bool {
+    let Some(home) = &env.home_dir else {
+        return false;
+    };
+    let home_canonical = fs::canonicalize(home).unwrap_or_else(|_| home.clone());
+    if target_canonical == home_canonical {
+        return true;
+    }
+    if let Ok(rel) = target_canonical.strip_prefix(&home_canonical) {
+        if let Some(Component::Normal(first)) = rel.components().next() {
+            if first.as_bytes().starts_with(b".") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn load_validated_bundle_manifest_and_payload(
+    bundle_root: &PinnedRoot,
+) -> Result<(BackupManifest, OwnedDirFd), String> {
+    let mf_c = unsafe { CStr::from_bytes_with_nul_unchecked(b"manifest.v1.banyux\0") };
+    let raw_mf = unsafe {
+        libc::openat(
+            bundle_root.fd.0,
+            mf_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_mf < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("Cannot open manifest.v1.banyux in snapshot: {err}"));
+    }
+    let mf_fd = OwnedFileFd(raw_mf);
+    let mf_st = fstat_fd(mf_fd.0).map_err(|e| format!("Cannot stat manifest.v1.banyux: {e}"))?;
+    if (mf_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || u64::try_from(mf_st.st_size).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES
+    {
+        return Err("manifest.v1.banyux is not a valid regular file.".to_string());
+    }
+    let manifest = parse_and_validate_manifest_reader(&mf_fd).map_err(|e| e.to_string())?;
+    drop(mf_fd);
+
+    if let Some(raw_name) = bundle_root.canonical.file_name() {
+        if raw_name.as_bytes().starts_with(b"banyux-backup-")
+            && raw_name.as_bytes() != manifest.snapshot_id.as_bytes()
+        {
+            return Err(format!(
+                "Snapshot folder name does not match sealed snapshot_id '{}'.",
+                manifest.snapshot_id
+            ));
+        }
+    }
+
+    let payload_c = unsafe { CStr::from_bytes_with_nul_unchecked(b"payload\0") };
+    let raw_p = unsafe {
+        libc::openat(
+            bundle_root.fd.0,
+            payload_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw_p < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("Cannot open snapshot payload/ directory: {err}"));
+    }
+    let payload_fd = OwnedDirFd(raw_p);
+    let p_st = fstat_fd(payload_fd.0).map_err(|e| format!("Cannot stat payload/: {e}"))?;
+    #[allow(clippy::unnecessary_cast)]
+    if (p_st.st_dev as u64) != bundle_root.dev {
+        return Err("Snapshot payload/ crosses a filesystem mount boundary.".to_string());
+    }
+
+    Ok((manifest, payload_fd))
+}
+
+fn has_blocked_ancestor(rel_path: &Path, blocked_dirs: &HashSet<PathBuf>) -> bool {
+    let mut cur = rel_path.parent();
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if blocked_dirs.contains(p) {
+            return true;
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+enum TargetProbe {
+    Missing,
+    ExistingDir,
+    ExistingRegularFile,
+    TypeOrMountCollision(String),
+}
+
+fn probe_target_rel_nofollow(
+    target_fd: &OwnedDirFd,
+    target_canonical: &Path,
+    target_dev: u64,
+    mount_points: &HashSet<PathBuf>,
+    env: &BackupEnvConfig,
+    rel_path: &Path,
+) -> TargetProbe {
+    let mut comps = rel_path.components().peekable();
+    let mut cur_owned: Option<OwnedDirFd> = None;
+    let mut cur_abs = target_canonical.to_path_buf();
+
+    while let Some(comp) = comps.next() {
+        let Component::Normal(part) = comp else {
+            return TargetProbe::TypeOrMountCollision("Invalid relative path segment".to_string());
+        };
+        let Ok(c_part) = os_to_cstring(part) else {
+            return TargetProbe::TypeOrMountCollision("Interior NUL in path".to_string());
+        };
+        cur_abs.push(part);
+        let parent_raw = cur_owned.as_ref().map(|d| d.0).unwrap_or(target_fd.0);
+        let is_leaf = comps.peek().is_none();
+
+        let st = match fstatat_nofollow(parent_raw, &c_part) {
+            Ok(s) => s,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                return TargetProbe::Missing;
+            }
+            Err(e) => {
+                return TargetProbe::TypeOrMountCollision(format!(
+                    "Cannot inspect target path: {e}"
+                ));
+            }
+        };
+
+        #[allow(clippy::unnecessary_cast)]
+        let step_dev = effective_dev(&cur_abs, st.st_dev as u64, &env.dev_overrides);
+        let fmt = st.st_mode & libc::S_IFMT;
+
+        if is_leaf {
+            if step_dev != target_dev || mount_points.contains(&cur_abs) {
+                return TargetProbe::TypeOrMountCollision(
+                    "Crosses a filesystem mount boundary".to_string(),
+                );
+            }
+            return match fmt {
+                libc::S_IFDIR => TargetProbe::ExistingDir,
+                libc::S_IFREG => TargetProbe::ExistingRegularFile,
+                libc::S_IFLNK => TargetProbe::TypeOrMountCollision(
+                    "Existing symbolic link in target".to_string(),
+                ),
+                _ => TargetProbe::TypeOrMountCollision(
+                    "Existing special file (FIFO/socket/device) in target".to_string(),
+                ),
+            };
+        }
+
+        if fmt != libc::S_IFDIR || step_dev != target_dev || mount_points.contains(&cur_abs) {
+            return TargetProbe::TypeOrMountCollision(
+                "Parent component in target is not a same-device regular directory".to_string(),
+            );
+        }
+
+        let next_raw = unsafe {
+            libc::openat(
+                parent_raw,
+                c_part.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            return TargetProbe::TypeOrMountCollision(format!(
+                "Cannot traverse target directory: {err}"
+            ));
+        }
+        cur_owned = Some(OwnedDirFd(next_raw));
+    }
+
+    TargetProbe::Missing
+}
+
+fn verify_single_normal_subfolder_name(name: &str) -> Result<CString, String> {
+    let p = Path::new(name);
+    let mut comps = p.components();
+    let Some(Component::Normal(only)) = comps.next() else {
+        return Err("Invalid generated restore subfolder name.".to_string());
+    };
+    if comps.next().is_some() || only.as_bytes().contains(&b'/') {
+        return Err("Generated restore subfolder name contains path separators.".to_string());
+    }
+    os_to_cstring(only)
+}
+
+pub fn validate_restore_target(
+    bundle_dir: &Path,
+    target_dir: &Path,
+    policy: RestoreConflictPolicy,
+    env: &BackupEnvConfig,
+) -> Result<(), String> {
+    let bundle_root = open_validated_root(bundle_dir, RootRole::Source, env)?;
+    let target_root = open_validated_root(target_dir, RootRole::RestoreTarget, env)?;
+    validate_non_overlapping_roots(
+        &bundle_root,
+        "Backup snapshot",
+        &target_root,
+        "Restore target",
+    )?;
+
+    if matches!(
+        policy,
+        RestoreConflictPolicy::SkipExisting | RestoreConflictPolicy::RestoreOnlyMissing
+    ) && is_in_place_restricted_home_target(&target_root.canonical, env)
+    {
+        return Err(
+            "Direct in-place restore into $HOME or hidden configuration directories ($HOME/.*) is restricted by safety policy; select 'Restore into a new directory' or choose a dedicated folder such as ~/Restored."
+                .to_string(),
+        );
+    }
+
+    Ok(())
+}
+
+pub fn preview_restore(
+    bundle_dir: &Path,
+    target_dir: &Path,
+    env: &BackupEnvConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<RestorePreview>, String> {
+    if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Ok(None);
+    }
+
+    let bundle_root = open_validated_root(bundle_dir, RootRole::Source, env)?;
+    let target_root = open_validated_root(target_dir, RootRole::RestoreTarget, env)?;
+    validate_non_overlapping_roots(
+        &bundle_root,
+        "Backup snapshot",
+        &target_root,
+        "Restore target",
+    )?;
+
+    let (manifest, _payload_fd) = load_validated_bundle_manifest_and_payload(&bundle_root)?;
+    validate_snapshot_id(&manifest.snapshot_id).map_err(|e| e.to_string())?;
+    let new_subfolder_name = format!("restored-{}", manifest.snapshot_id);
+    let _ = verify_single_normal_subfolder_name(&new_subfolder_name)?;
+
+    let mount_points = parse_mount_points(&env.mounts_file);
+    let mut blocked_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut missing_dirs = 0u64;
+    let mut existing_dirs = 0u64;
+    let mut missing_files = 0u64;
+    let mut existing_file_conflicts = 0u64;
+    let mut type_collisions = 0u64;
+    let mut bytes_needed_for_missing = 0u64;
+    let mut conflict_preview: Vec<RestoreConflictItem> = Vec::new();
+
+    for entry in &manifest.entries {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Ok(None);
+        }
+
+        if has_blocked_ancestor(&entry.rel_path, &blocked_dirs) {
+            type_collisions += 1;
+            if conflict_preview.len() < MAX_CONFLICT_PREVIEW_ITEMS {
+                let sz = match &entry.kind {
+                    ManifestEntryKind::Directory => 0,
+                    ManifestEntryKind::RegularFile { size, .. } => *size,
+                };
+                conflict_preview.push(RestoreConflictItem {
+                    rel_display: sanitize_display_text(&entry.rel_path.display().to_string()),
+                    bytes: sz,
+                    reason: "Blocked because parent path in target is a file, symlink, or mount"
+                        .to_string(),
+                });
+            }
+            continue;
+        }
+
+        let probe = probe_target_rel_nofollow(
+            &target_root.fd,
+            &target_root.canonical,
+            target_root.dev,
+            &mount_points,
+            env,
+            &entry.rel_path,
+        );
+
+        match (&entry.kind, probe) {
+            (ManifestEntryKind::Directory, TargetProbe::Missing) => {
+                missing_dirs += 1;
+            }
+            (ManifestEntryKind::Directory, TargetProbe::ExistingDir) => {
+                existing_dirs += 1;
+            }
+            (ManifestEntryKind::Directory, TargetProbe::ExistingRegularFile) => {
+                type_collisions += 1;
+                blocked_dirs.insert(entry.rel_path.clone());
+                if conflict_preview.len() < MAX_CONFLICT_PREVIEW_ITEMS {
+                    conflict_preview.push(RestoreConflictItem {
+                        rel_display: sanitize_display_text(&entry.rel_path.display().to_string()),
+                        bytes: 0,
+                        reason: "Existing regular file in target blocks directory creation"
+                            .to_string(),
+                    });
+                }
+            }
+            (ManifestEntryKind::Directory, TargetProbe::TypeOrMountCollision(why)) => {
+                type_collisions += 1;
+                blocked_dirs.insert(entry.rel_path.clone());
+                if conflict_preview.len() < MAX_CONFLICT_PREVIEW_ITEMS {
+                    conflict_preview.push(RestoreConflictItem {
+                        rel_display: sanitize_display_text(&entry.rel_path.display().to_string()),
+                        bytes: 0,
+                        reason: why,
+                    });
+                }
+            }
+            (ManifestEntryKind::RegularFile { size, .. }, TargetProbe::Missing) => {
+                missing_files += 1;
+                bytes_needed_for_missing = bytes_needed_for_missing.saturating_add(*size);
+            }
+            (ManifestEntryKind::RegularFile { size, .. }, TargetProbe::ExistingRegularFile) => {
+                existing_file_conflicts += 1;
+                if conflict_preview.len() < MAX_CONFLICT_PREVIEW_ITEMS {
+                    conflict_preview.push(RestoreConflictItem {
+                        rel_display: sanitize_display_text(&entry.rel_path.display().to_string()),
+                        bytes: *size,
+                        reason: "Existing file in target (never overwritten)".to_string(),
+                    });
+                }
+            }
+            (ManifestEntryKind::RegularFile { size, .. }, TargetProbe::ExistingDir) => {
+                type_collisions += 1;
+                if conflict_preview.len() < MAX_CONFLICT_PREVIEW_ITEMS {
+                    conflict_preview.push(RestoreConflictItem {
+                        rel_display: sanitize_display_text(&entry.rel_path.display().to_string()),
+                        bytes: *size,
+                        reason: "Existing directory in target collides with file path".to_string(),
+                    });
+                }
+            }
+            (
+                ManifestEntryKind::RegularFile { size, .. },
+                TargetProbe::TypeOrMountCollision(why),
+            ) => {
+                type_collisions += 1;
+                if conflict_preview.len() < MAX_CONFLICT_PREVIEW_ITEMS {
+                    conflict_preview.push(RestoreConflictItem {
+                        rel_display: sanitize_display_text(&entry.rel_path.display().to_string()),
+                        bytes: *size,
+                        reason: why,
+                    });
+                }
+            }
+        }
+    }
+
+    let target_avail_bytes = fstatvfs_avail_bytes(target_root.fd.0, env.avail_bytes_override);
+    let has_space_for_missing =
+        target_avail_bytes >= bytes_needed_for_missing.saturating_add(MIN_FREE_HEADROOM_BYTES);
+    let has_space_for_new_dir =
+        target_avail_bytes >= manifest.total_bytes.saturating_add(MIN_FREE_HEADROOM_BYTES);
+
+    let restricted_in_place = is_in_place_restricted_home_target(&target_root.canonical, env);
+    let in_place_policy_reason = if restricted_in_place {
+        Some(
+            "In-place restore directly into $HOME or hidden configuration directories ($HOME/.*) is disabled for safety; 'Restore into a new directory' remains available."
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    Ok(Some(RestorePreview {
+        snapshot_id: manifest.snapshot_id,
+        bundle_canonical: bundle_root.canonical,
+        target_display: env.abbreviate_path(&target_root.canonical),
+        target_canonical: target_root.canonical,
+        new_subfolder_name,
+        consistency: manifest.consistency,
+        total_dirs: manifest.dir_count,
+        total_files: manifest.file_count,
+        missing_dirs,
+        existing_dirs,
+        missing_files,
+        existing_file_conflicts,
+        type_collisions,
+        bytes_needed_for_missing,
+        bytes_needed_full: manifest.total_bytes,
+        target_avail_bytes,
+        has_space_for_missing,
+        has_space_for_new_dir,
+        allow_in_place_policies: !restricted_in_place,
+        in_place_policy_reason,
+        conflict_preview,
+    }))
+}
+
+fn commit_file_noreplace(
+    parent_fd: libc::c_int,
+    tmp_c: &CStr,
+    final_c: &CStr,
+) -> Result<(), std::io::Error> {
+    // Tier 1: atomic kernel RENAME_NOREPLACE
+    let rc = unsafe {
+        libc::renameat2(
+            parent_fd,
+            tmp_c.as_ptr(),
+            parent_fd,
+            final_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err1 = std::io::Error::last_os_error();
+    if !matches!(
+        err1.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP)
+    ) {
+        return Err(err1);
+    }
+
+    // Tier 2: atomic POSIX linkat (fails with EEXIST without replacing) + unlinkat tmp
+    let link_rc =
+        unsafe { libc::linkat(parent_fd, tmp_c.as_ptr(), parent_fd, final_c.as_ptr(), 0) };
+    if link_rc == 0 {
+        let _ = unsafe { libc::unlinkat(parent_fd, tmp_c.as_ptr(), 0) };
+        return Ok(());
+    }
+    let err2 = std::io::Error::last_os_error();
+    if !matches!(
+        err2.raw_os_error(),
+        Some(libc::EPERM) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) | Some(libc::EXDEV)
+    ) {
+        return Err(err2);
+    }
+
+    // Tier 3: non-hardlink filesystems (FAT32/exFAT/FUSE) -> fstatat(ENOENT) + renameat
+    match fstatat_nofollow(parent_fd, final_c) {
+        Ok(_) => Err(std::io::Error::from_raw_os_error(libc::EEXIST)),
+        Err(probe_err) if probe_err.raw_os_error() == Some(libc::ENOENT) => {
+            if unsafe { libc::renameat(parent_fd, tmp_c.as_ptr(), parent_fd, final_c.as_ptr()) }
+                == 0
+            {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+        Err(probe_err) => Err(probe_err),
+    }
+}
+
+fn sanitize_restored_file_mode(rel_path: &Path, raw_mode: u32) -> libc::mode_t {
+    let is_desktop = rel_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.len() >= 8 && s[s.len() - 8..].eq_ignore_ascii_case(".desktop"))
+        .unwrap_or(false);
+    let masked = if is_desktop {
+        // Strip execute bits & group/world write bits on .desktop files
+        (raw_mode & 0o644) | 0o600
+    } else {
+        // Strip setuid/setgid/sticky (`07000`) and group/world write (`00022`), ensure owner rw (`0600`)
+        (raw_mode & 0o755) | 0o600
+    };
+    masked as libc::mode_t
+}
+
+pub fn execute_restore(
+    bundle_dir: &Path,
+    target_dir: &Path,
+    policy: RestoreConflictPolicy,
+    env: &BackupEnvConfig,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<&dyn Fn(BackupProgressInfo)>,
+) -> RestoreRunOutcome {
+    let started = Instant::now();
+    let fallback_id = bundle_dir
+        .file_name()
+        .map(|n| sanitize_display_text(&n.to_string_lossy()))
+        .unwrap_or_else(|| "snapshot".to_string());
+
+    if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+        return RestoreRunOutcome {
+            status: BackupOpStatus::Cancelled,
+            snapshot_id: fallback_id,
+            effective_target_path: None,
+            policy,
+            dirs_restored: 0,
+            files_restored: 0,
+            bytes_restored: 0,
+            files_skipped_conflict: 0,
+            failed_items: 0,
+            duration_ms: 0,
+            summary_message: "Restore cancelled before start.".to_string(),
+            skipped_paths: Vec::new(),
+            warnings_and_errors: Vec::new(),
+        };
+    }
+
+    if let Err(msg) = validate_restore_target(bundle_dir, target_dir, policy, env) {
+        return RestoreRunOutcome {
+            status: BackupOpStatus::RejectedSafety,
+            snapshot_id: fallback_id,
+            effective_target_path: None,
+            policy,
+            dirs_restored: 0,
+            files_restored: 0,
+            bytes_restored: 0,
+            files_skipped_conflict: 0,
+            failed_items: 1,
+            duration_ms: started.elapsed().as_millis() as u64,
+            summary_message: msg.clone(),
+            skipped_paths: Vec::new(),
+            warnings_and_errors: vec![msg],
+        };
+    }
+
+    let preview = match preview_restore(bundle_dir, target_dir, env, cancel) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return RestoreRunOutcome {
+                status: BackupOpStatus::Cancelled,
+                snapshot_id: fallback_id,
+                effective_target_path: None,
+                policy,
+                dirs_restored: 0,
+                files_restored: 0,
+                bytes_restored: 0,
+                files_skipped_conflict: 0,
+                failed_items: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+                summary_message: "Restore cancelled during pre-flight verification.".to_string(),
+                skipped_paths: Vec::new(),
+                warnings_and_errors: Vec::new(),
+            };
+        }
+        Err(msg) => {
+            return RestoreRunOutcome {
+                status: BackupOpStatus::Failed,
+                snapshot_id: fallback_id,
+                effective_target_path: None,
+                policy,
+                dirs_restored: 0,
+                files_restored: 0,
+                bytes_restored: 0,
+                files_skipped_conflict: 0,
+                failed_items: 1,
+                duration_ms: started.elapsed().as_millis() as u64,
+                summary_message: msg.clone(),
+                skipped_paths: Vec::new(),
+                warnings_and_errors: vec![msg],
+            };
+        }
+    };
+
+    let has_space = match policy {
+        RestoreConflictPolicy::RestoreIntoNewDirectory => preview.has_space_for_new_dir,
+        RestoreConflictPolicy::SkipExisting | RestoreConflictPolicy::RestoreOnlyMissing => {
+            preview.has_space_for_missing
+        }
+    };
+    if !has_space {
+        let req = match policy {
+            RestoreConflictPolicy::RestoreIntoNewDirectory => preview.bytes_needed_full,
+            _ => preview.bytes_needed_for_missing,
+        };
+        let msg = format!(
+            "Insufficient free space in target '{}' ({} B available; {} B + 64 MiB emergency headroom required).",
+            preview.target_display, preview.target_avail_bytes, req
+        );
+        return RestoreRunOutcome {
+            status: BackupOpStatus::Failed,
+            snapshot_id: preview.snapshot_id,
+            effective_target_path: None,
+            policy,
+            dirs_restored: 0,
+            files_restored: 0,
+            bytes_restored: 0,
+            files_skipped_conflict: 0,
+            failed_items: 1,
+            duration_ms: started.elapsed().as_millis() as u64,
+            summary_message: msg.clone(),
+            skipped_paths: Vec::new(),
+            warnings_and_errors: vec![msg],
+        };
+    }
+
+    let bundle_root = match open_validated_root(bundle_dir, RootRole::Source, env) {
+        Ok(r) => r,
+        Err(msg) => {
+            return RestoreRunOutcome {
+                status: BackupOpStatus::RejectedSafety,
+                snapshot_id: preview.snapshot_id,
+                effective_target_path: None,
+                policy,
+                dirs_restored: 0,
+                files_restored: 0,
+                bytes_restored: 0,
+                files_skipped_conflict: 0,
+                failed_items: 1,
+                duration_ms: started.elapsed().as_millis() as u64,
+                summary_message: msg.clone(),
+                skipped_paths: Vec::new(),
+                warnings_and_errors: vec![msg],
+            };
+        }
+    };
+    let target_root = match open_validated_root(target_dir, RootRole::RestoreTarget, env) {
+        Ok(r) => r,
+        Err(msg) => {
+            return RestoreRunOutcome {
+                status: BackupOpStatus::RejectedSafety,
+                snapshot_id: preview.snapshot_id,
+                effective_target_path: None,
+                policy,
+                dirs_restored: 0,
+                files_restored: 0,
+                bytes_restored: 0,
+                files_skipped_conflict: 0,
+                failed_items: 1,
+                duration_ms: started.elapsed().as_millis() as u64,
+                summary_message: msg.clone(),
+                skipped_paths: Vec::new(),
+                warnings_and_errors: vec![msg],
+            };
+        }
+    };
+
+    let (manifest, payload_fd) = match load_validated_bundle_manifest_and_payload(&bundle_root) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            return RestoreRunOutcome {
+                status: BackupOpStatus::Failed,
+                snapshot_id: preview.snapshot_id,
+                effective_target_path: None,
+                policy,
+                dirs_restored: 0,
+                files_restored: 0,
+                bytes_restored: 0,
+                files_skipped_conflict: 0,
+                failed_items: 1,
+                duration_ms: started.elapsed().as_millis() as u64,
+                summary_message: msg.clone(),
+                skipped_paths: Vec::new(),
+                warnings_and_errors: vec![msg],
+            };
+        }
+    };
+
+    // Determine effective destination root directory FD
+    let mut new_sub_holder: Option<OwnedDirFd> = None;
+    let effective_target_path: PathBuf;
+    let mount_points = parse_mount_points(&env.mounts_file);
+
+    if policy == RestoreConflictPolicy::RestoreIntoNewDirectory {
+        let mut created_sub: Option<(String, OwnedDirFd)> = None;
+        for attempt in 1..=99u32 {
+            let sub_name = if attempt == 1 {
+                format!("restored-{}", manifest.snapshot_id)
+            } else {
+                format!("restored-{}-{attempt:02}", manifest.snapshot_id)
+            };
+            let Ok(c_sub) = verify_single_normal_subfolder_name(&sub_name) else {
+                break;
+            };
+            if unsafe { libc::mkdirat(target_root.fd.0, c_sub.as_ptr(), 0o755) } == 0 {
+                let raw_sub = unsafe {
+                    libc::openat(
+                        target_root.fd.0,
+                        c_sub.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if raw_sub >= 0 {
+                    let sfd = OwnedDirFd(raw_sub);
+                    if let Ok(st) = fstat_fd(sfd.0) {
+                        let sub_abs = target_root.canonical.join(&sub_name);
+                        #[allow(clippy::unnecessary_cast)]
+                        let s_dev = effective_dev(&sub_abs, st.st_dev as u64, &env.dev_overrides);
+                        if s_dev == target_root.dev {
+                            created_sub = Some((sub_name, sfd));
+                        }
+                    }
+                }
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                break;
+            }
+        }
+        let Some((sub_name, sfd)) = created_sub else {
+            let err = std::io::Error::last_os_error();
+            let msg = format!("Failed creating new restore directory inside target: {err}");
+            return RestoreRunOutcome {
+                status: BackupOpStatus::Failed,
+                snapshot_id: manifest.snapshot_id,
+                effective_target_path: None,
+                policy,
+                dirs_restored: 0,
+                files_restored: 0,
+                bytes_restored: 0,
+                files_skipped_conflict: 0,
+                failed_items: 1,
+                duration_ms: started.elapsed().as_millis() as u64,
+                summary_message: msg.clone(),
+                skipped_paths: Vec::new(),
+                warnings_and_errors: vec![msg],
+            };
+        };
+        effective_target_path = target_root.canonical.join(sub_name);
+        new_sub_holder = Some(sfd);
+    } else {
+        effective_target_path = target_root.canonical.clone();
+    }
+
+    let base_dst_fd: &OwnedDirFd = new_sub_holder.as_ref().unwrap_or(&target_root.fd);
+
+    let mut blocked_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut created_dirs: Vec<(PathBuf, u32, i64)> = Vec::new();
+    let mut dirs_restored = 0u64;
+    let mut files_restored = 0u64;
+    let mut bytes_restored = 0u64;
+    let mut files_skipped_conflict = 0u64;
+    let mut failed_items = 0u64;
+    let mut skipped_paths: Vec<String> = Vec::new();
+    let mut warnings_and_errors: Vec<String> = Vec::new();
+    let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
+    let mut last_emit = Instant::now();
+    static RESTORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+
+    let push_err = |errs: &mut Vec<String>, msg: String| {
+        if errs.len() < MAX_DIAGNOSTIC_ISSUES {
+            errs.push(msg);
+        }
+    };
+
+    for entry in &manifest.entries {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return RestoreRunOutcome {
+                status: BackupOpStatus::Cancelled,
+                snapshot_id: manifest.snapshot_id,
+                effective_target_path: Some(effective_target_path),
+                policy,
+                dirs_restored,
+                files_restored,
+                bytes_restored,
+                files_skipped_conflict,
+                failed_items,
+                duration_ms: started.elapsed().as_millis() as u64,
+                summary_message: format!(
+                    "Restore cancelled; {} file(s) already committed remain intact, temporary in-flight file cleaned.",
+                    files_restored
+                ),
+                skipped_paths,
+                warnings_and_errors,
+            };
+        }
+
+        if has_blocked_ancestor(&entry.rel_path, &blocked_dirs) {
+            failed_items += 1;
+            push_err(
+                &mut warnings_and_errors,
+                format!(
+                    "Blocked '{}': parent target path is a symlink, file, or mount collision",
+                    sanitize_display_text(&entry.rel_path.display().to_string())
+                ),
+            );
+            continue;
+        }
+
+        match &entry.kind {
+            ManifestEntryKind::Directory => {
+                // Traverse to parent of `entry.rel_path` in `base_dst_fd` via O_NOFOLLOW
+                let mut comps = entry.rel_path.components().peekable();
+                let mut cur_holder: Option<OwnedDirFd> = None;
+                let mut cur_abs = effective_target_path.clone();
+                let mut step_failed = false;
+
+                while let Some(comp) = comps.next() {
+                    let Component::Normal(part) = comp else {
+                        step_failed = true;
+                        break;
+                    };
+                    let Ok(c_part) = os_to_cstring(part) else {
+                        step_failed = true;
+                        break;
+                    };
+                    cur_abs.push(part);
+                    let parent_raw = cur_holder.as_ref().map(|d| d.0).unwrap_or(base_dst_fd.0);
+                    let is_leaf = comps.peek().is_none();
+
+                    if is_leaf {
+                        match fstatat_nofollow(parent_raw, &c_part) {
+                            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                                // Keep 0o700 while populating children; final sanitized mode applied bottom-up
+                                if unsafe { libc::mkdirat(parent_raw, c_part.as_ptr(), 0o700) } != 0
+                                {
+                                    let err = std::io::Error::last_os_error();
+                                    failed_items += 1;
+                                    blocked_dirs.insert(entry.rel_path.clone());
+                                    push_err(
+                                        &mut warnings_and_errors,
+                                        format!(
+                                            "Failed creating directory '{}': {err}",
+                                            sanitize_display_text(
+                                                &entry.rel_path.display().to_string()
+                                            )
+                                        ),
+                                    );
+                                    step_failed = true;
+                                } else {
+                                    dirs_restored += 1;
+                                    created_dirs.push((
+                                        entry.rel_path.clone(),
+                                        entry.mode,
+                                        entry.mtime_secs,
+                                    ));
+                                }
+                            }
+                            Ok(st) => {
+                                #[allow(clippy::unnecessary_cast)]
+                                let s_dev =
+                                    effective_dev(&cur_abs, st.st_dev as u64, &env.dev_overrides);
+                                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                                    || s_dev != target_root.dev
+                                    || mount_points.contains(&cur_abs)
+                                {
+                                    failed_items += 1;
+                                    blocked_dirs.insert(entry.rel_path.clone());
+                                    push_err(
+                                        &mut warnings_and_errors,
+                                        format!(
+                                            "Blocked target collision at '{}': existing symlink, non-directory, or mount point",
+                                            sanitize_display_text(
+                                                &entry.rel_path.display().to_string()
+                                            )
+                                        ),
+                                    );
+                                    step_failed = true;
+                                } else {
+                                    // Also verify openat(O_NOFOLLOW | O_DIRECTORY) succeeds
+                                    let chk_raw = unsafe {
+                                        libc::openat(
+                                            parent_raw,
+                                            c_part.as_ptr(),
+                                            libc::O_RDONLY
+                                                | libc::O_NOFOLLOW
+                                                | libc::O_DIRECTORY
+                                                | libc::O_CLOEXEC,
+                                        )
+                                    };
+                                    if chk_raw < 0 {
+                                        failed_items += 1;
+                                        blocked_dirs.insert(entry.rel_path.clone());
+                                        push_err(
+                                            &mut warnings_and_errors,
+                                            format!(
+                                                "Blocked directory '{}' in target (unopenable or symlink)",
+                                                sanitize_display_text(
+                                                    &entry.rel_path.display().to_string()
+                                                )
+                                            ),
+                                        );
+                                        step_failed = true;
+                                    } else {
+                                        drop(OwnedDirFd(chk_raw));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                failed_items += 1;
+                                blocked_dirs.insert(entry.rel_path.clone());
+                                push_err(
+                                    &mut warnings_and_errors,
+                                    format!(
+                                        "Cannot inspect target directory '{}': {e}",
+                                        sanitize_display_text(
+                                            &entry.rel_path.display().to_string()
+                                        )
+                                    ),
+                                );
+                                step_failed = true;
+                            }
+                        }
+                    } else {
+                        let next_raw = unsafe {
+                            libc::openat(
+                                parent_raw,
+                                c_part.as_ptr(),
+                                libc::O_RDONLY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_DIRECTORY
+                                    | libc::O_CLOEXEC,
+                            )
+                        };
+                        if next_raw < 0 {
+                            failed_items += 1;
+                            blocked_dirs.insert(entry.rel_path.clone());
+                            step_failed = true;
+                            break;
+                        }
+                        let nfd = OwnedDirFd(next_raw);
+                        let Ok(nst) = fstat_fd(nfd.0) else {
+                            failed_items += 1;
+                            blocked_dirs.insert(entry.rel_path.clone());
+                            step_failed = true;
+                            break;
+                        };
+                        #[allow(clippy::unnecessary_cast)]
+                        let ndev = effective_dev(&cur_abs, nst.st_dev as u64, &env.dev_overrides);
+                        if ndev != target_root.dev || mount_points.contains(&cur_abs) {
+                            failed_items += 1;
+                            blocked_dirs.insert(entry.rel_path.clone());
+                            step_failed = true;
+                            break;
+                        }
+                        cur_holder = Some(nfd);
+                    }
+                }
+                let _ = step_failed;
+            }
+            ManifestEntryKind::RegularFile { size, sha256, .. } => {
+                // 1. Open target parent directory via O_NOFOLLOW
+                let mut comps = entry.rel_path.components().peekable();
+                let mut dst_parent_holder: Option<OwnedDirFd> = None;
+                let mut leaf_c_opt: Option<CString> = None;
+                let mut cur_abs = effective_target_path.clone();
+                let mut parent_err: Option<String> = None;
+
+                while let Some(comp) = comps.next() {
+                    let Component::Normal(part) = comp else {
+                        parent_err = Some("Invalid path segment".to_string());
+                        break;
+                    };
+                    let Ok(c_part) = os_to_cstring(part) else {
+                        parent_err = Some("NUL in path segment".to_string());
+                        break;
+                    };
+                    if comps.peek().is_none() {
+                        leaf_c_opt = Some(c_part);
+                        break;
+                    }
+                    cur_abs.push(part);
+                    let p_raw = dst_parent_holder
+                        .as_ref()
+                        .map(|d| d.0)
+                        .unwrap_or(base_dst_fd.0);
+                    let next_raw = unsafe {
+                        libc::openat(
+                            p_raw,
+                            c_part.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                        )
+                    };
+                    if next_raw < 0 {
+                        let err = std::io::Error::last_os_error();
+                        parent_err = Some(format!("Blocked parent directory in target: {err}"));
+                        break;
+                    }
+                    let nfd = OwnedDirFd(next_raw);
+                    let Ok(nst) = fstat_fd(nfd.0) else {
+                        parent_err = Some("Cannot stat target parent directory".to_string());
+                        break;
+                    };
+                    #[allow(clippy::unnecessary_cast)]
+                    let ndev = effective_dev(&cur_abs, nst.st_dev as u64, &env.dev_overrides);
+                    if ndev != target_root.dev || mount_points.contains(&cur_abs) {
+                        parent_err =
+                            Some("Target parent crosses filesystem mount boundary".to_string());
+                        break;
+                    }
+                    dst_parent_holder = Some(nfd);
+                }
+
+                if let Some(why) = parent_err {
+                    failed_items += 1;
+                    push_err(
+                        &mut warnings_and_errors,
+                        format!(
+                            "Cannot restore '{}': {why}",
+                            sanitize_display_text(&entry.rel_path.display().to_string())
+                        ),
+                    );
+                    continue;
+                }
+                let Some(leaf_c) = leaf_c_opt else {
+                    failed_items += 1;
+                    continue;
+                };
+                let dst_parent_raw = dst_parent_holder
+                    .as_ref()
+                    .map(|d| d.0)
+                    .unwrap_or(base_dst_fd.0);
+
+                // 2. Check existing target entry via AT_SYMLINK_NOFOLLOW
+                match fstatat_nofollow(dst_parent_raw, &leaf_c) {
+                    Ok(existing_st) => {
+                        let disp = sanitize_display_text(&entry.rel_path.display().to_string());
+                        match policy {
+                            RestoreConflictPolicy::SkipExisting
+                            | RestoreConflictPolicy::RestoreOnlyMissing => {
+                                files_skipped_conflict += 1;
+                                if skipped_paths.len() < MAX_CONFLICT_PREVIEW_ITEMS {
+                                    skipped_paths.push(disp.clone());
+                                }
+                                if (existing_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                                    push_err(
+                                        &mut warnings_and_errors,
+                                        format!(
+                                            "Skipped '{disp}': existing non-regular entry in target"
+                                        ),
+                                    );
+                                }
+                                continue;
+                            }
+                            RestoreConflictPolicy::RestoreIntoNewDirectory => {
+                                failed_items += 1;
+                                push_err(
+                                    &mut warnings_and_errors,
+                                    format!(
+                                        "Unexpected existing entry '{disp}' in new restore folder"
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                    Err(e) => {
+                        failed_items += 1;
+                        push_err(
+                            &mut warnings_and_errors,
+                            format!(
+                                "Cannot inspect target file '{}': {e}",
+                                sanitize_display_text(&entry.rel_path.display().to_string())
+                            ),
+                        );
+                        continue;
+                    }
+                }
+
+                // 3. Open source file inside `payload/` via O_NONBLOCK | O_NOFOLLOW
+                let (src_parent_holder, src_leaf_c) =
+                    match open_rel_parent_nofollow(&payload_fd, bundle_root.dev, &entry.rel_path) {
+                        Ok(pair) => pair,
+                        Err(why) => {
+                            failed_items += 1;
+                            push_err(&mut warnings_and_errors, why);
+                            continue;
+                        }
+                    };
+                let src_parent_raw = src_parent_holder
+                    .as_ref()
+                    .map(|d| d.0)
+                    .unwrap_or(payload_fd.0);
+                let raw_src_f = unsafe {
+                    libc::openat(
+                        src_parent_raw,
+                        src_leaf_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if raw_src_f < 0 {
+                    let err = std::io::Error::last_os_error();
+                    failed_items += 1;
+                    push_err(
+                        &mut warnings_and_errors,
+                        format!(
+                            "Cannot open snapshot payload file '{}': {err}",
+                            sanitize_display_text(&entry.rel_path.display().to_string())
+                        ),
+                    );
+                    continue;
+                }
+                let src_f = OwnedFileFd(raw_src_f);
+                let Ok(src_st) = fstat_fd(src_f.0) else {
+                    failed_items += 1;
+                    continue;
+                };
+                #[allow(clippy::unnecessary_cast)]
+                if (src_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                    || (src_st.st_dev as u64) != bundle_root.dev
+                {
+                    failed_items += 1;
+                    push_err(
+                        &mut warnings_and_errors,
+                        format!(
+                            "Snapshot payload entry '{}' is not a valid regular file",
+                            sanitize_display_text(&entry.rel_path.display().to_string())
+                        ),
+                    );
+                    continue;
+                }
+                let fl = unsafe { libc::fcntl(src_f.0, libc::F_GETFL) };
+                if fl >= 0 {
+                    let _ = unsafe { libc::fcntl(src_f.0, libc::F_SETFL, fl & !libc::O_NONBLOCK) };
+                }
+
+                // 4. Create temporary `.banyux-restore-<pid>-<seq>.tmp` in target parent dir
+                let mut tmp_pair: Option<(CString, OwnedFileFd)> = None;
+                for _ in 0..32 {
+                    let seq = RESTORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tname = format!(".banyux-restore-{pid}-{seq}.tmp");
+                    let Ok(c_tmp) = CString::new(tname.as_bytes()) else {
+                        break;
+                    };
+                    let raw_tmp = unsafe {
+                        libc::openat(
+                            dst_parent_raw,
+                            c_tmp.as_ptr(),
+                            libc::O_WRONLY
+                                | libc::O_CREAT
+                                | libc::O_EXCL
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                            0o600,
+                        )
+                    };
+                    if raw_tmp >= 0 {
+                        tmp_pair = Some((c_tmp, OwnedFileFd(raw_tmp)));
+                        break;
+                    }
+                    if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                        break;
+                    }
+                }
+                let Some((tmp_c, tmp_fd)) = tmp_pair else {
+                    let err = std::io::Error::last_os_error();
+                    failed_items += 1;
+                    push_err(
+                        &mut warnings_and_errors,
+                        format!(
+                            "Cannot create temporary restore file for '{}': {err}",
+                            sanitize_display_text(&entry.rel_path.display().to_string())
+                        ),
+                    );
+                    continue;
+                };
+
+                // 5. Stream 64 KiB chunks while computing SHA-256
+                let mut hasher = Sha256::new();
+                let mut read_bytes = 0u64;
+                let mut stream_err: Option<(bool, String)> = None;
+
+                loop {
+                    if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                        drop(tmp_fd);
+                        let _ = unsafe { libc::unlinkat(dst_parent_raw, tmp_c.as_ptr(), 0) };
+                        return RestoreRunOutcome {
+                            status: BackupOpStatus::Cancelled,
+                            snapshot_id: manifest.snapshot_id,
+                            effective_target_path: Some(effective_target_path),
+                            policy,
+                            dirs_restored,
+                            files_restored,
+                            bytes_restored,
+                            files_skipped_conflict,
+                            failed_items,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            summary_message: format!(
+                                "Restore cancelled; {} file(s) already committed remain intact, in-flight temporary file removed.",
+                                files_restored
+                            ),
+                            skipped_paths,
+                            warnings_and_errors,
+                        };
+                    }
+
+                    let n = match read_fd_retry(src_f.0, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) => {
+                            stream_err = Some((
+                                false,
+                                format!(
+                                    "Read error on payload '{}': {e}",
+                                    sanitize_display_text(&entry.rel_path.display().to_string())
+                                ),
+                            ));
+                            break;
+                        }
+                    };
+
+                    if let Some(limit) = env.max_write_bytes_for_test {
+                        if bytes_restored
+                            .saturating_add(read_bytes)
+                            .saturating_add(n as u64)
+                            > limit
+                        {
+                            stream_err = Some((
+                                true,
+                                format!(
+                                    "No space left on target device while restoring '{}' (ENOSPC).",
+                                    sanitize_display_text(&entry.rel_path.display().to_string())
+                                ),
+                            ));
+                            break;
+                        }
+                    }
+
+                    if let Err(e) = write_all_fd_retry(tmp_fd.0, &buf[..n]) {
+                        let fatal_space = matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENOSPC) | Some(libc::EDQUOT) | Some(libc::EIO)
+                        );
+                        stream_err = Some((
+                            fatal_space,
+                            format!(
+                                "Write error restoring '{}': {e}",
+                                sanitize_display_text(&entry.rel_path.display().to_string())
+                            ),
+                        ));
+                        break;
+                    }
+
+                    hasher.update(&buf[..n]);
+                    read_bytes = read_bytes.saturating_add(n as u64);
+
+                    if let Some(cb) = on_progress {
+                        if last_emit.elapsed().as_millis() >= 80 {
+                            last_emit = Instant::now();
+                            cb(BackupProgressInfo {
+                                phase: BackupProgressPhase::Restoring,
+                                files_done: files_restored,
+                                files_total: Some(manifest.file_count),
+                                bytes_done: bytes_restored.saturating_add(read_bytes),
+                                bytes_total: Some(manifest.total_bytes),
+                                current_item: sanitize_display_text(
+                                    &entry.rel_path.display().to_string(),
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                if let Some((abort_all, msg)) = stream_err {
+                    drop(tmp_fd);
+                    let _ = unsafe { libc::unlinkat(dst_parent_raw, tmp_c.as_ptr(), 0) };
+                    failed_items += 1;
+                    push_err(&mut warnings_and_errors, msg);
+                    if abort_all {
+                        break;
+                    }
+                    continue;
+                }
+
+                // 6. Pre-commit SHA-256 & exact byte-length verification BEFORE touching final filename!
+                let digest = hasher.finalize();
+                if read_bytes != *size || &digest != sha256 {
+                    drop(tmp_fd);
+                    let _ = unsafe { libc::unlinkat(dst_parent_raw, tmp_c.as_ptr(), 0) };
+                    failed_items += 1;
+                    push_err(
+                        &mut warnings_and_errors,
+                        format!(
+                            "Integrity check failed restoring '{}': corrupt payload (SHA-256 or size mismatch); temporary file discarded and target untouched.",
+                            sanitize_display_text(&entry.rel_path.display().to_string())
+                        ),
+                    );
+                    continue;
+                }
+
+                let safe_mode = sanitize_restored_file_mode(&entry.rel_path, entry.mode);
+                best_effort_fchmod(tmp_fd.0, safe_mode);
+                best_effort_futimens_secs(tmp_fd.0, entry.mtime_secs);
+                drop(tmp_fd);
+
+                // 7. Non-replacing commit to final destination filename
+                match commit_file_noreplace(dst_parent_raw, &tmp_c, &leaf_c) {
+                    Ok(()) => {
+                        files_restored += 1;
+                        bytes_restored = bytes_restored.saturating_add(read_bytes);
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                        let _ = unsafe { libc::unlinkat(dst_parent_raw, tmp_c.as_ptr(), 0) };
+                        files_skipped_conflict += 1;
+                        let disp = sanitize_display_text(&entry.rel_path.display().to_string());
+                        if skipped_paths.len() < MAX_CONFLICT_PREVIEW_ITEMS {
+                            skipped_paths.push(disp);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = unsafe { libc::unlinkat(dst_parent_raw, tmp_c.as_ptr(), 0) };
+                        failed_items += 1;
+                        push_err(
+                            &mut warnings_and_errors,
+                            format!(
+                                "Failed committing restored file '{}': {e}",
+                                sanitize_display_text(&entry.rel_path.display().to_string())
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Bottom-up directory permission & mtime restoration on newly created directories
+    for (rel_dir, orig_mode, mtime_secs) in created_dirs.iter().rev() {
+        if let Ok((parent_holder, leaf_c)) =
+            open_rel_parent_nofollow(base_dst_fd, target_root.dev, rel_dir)
+        {
+            let p_raw = parent_holder.as_ref().map(|d| d.0).unwrap_or(base_dst_fd.0);
+            let dir_raw = unsafe {
+                libc::openat(
+                    p_raw,
+                    leaf_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if dir_raw >= 0 {
+                let dfd = OwnedDirFd(dir_raw);
+                let safe_dir_mode = ((orig_mode & 0o755) | 0o700) as libc::mode_t;
+                best_effort_fchmod(dfd.0, safe_dir_mode);
+            }
+            best_effort_utimensat_dir_secs(p_raw, &leaf_c, *mtime_secs);
+        }
+    }
+
+    if (files_restored > 0 || dirs_restored > 0) && unsafe { libc::syncfs(base_dst_fd.0) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+        ) {
+            failed_items += 1;
+            push_err(
+                &mut warnings_and_errors,
+                format!("Filesystem writeback failed finalizing restore: {err}"),
+            );
+        }
+    }
+    best_effort_fsync_dir(base_dst_fd.0);
+
+    let status = if failed_items > 0 {
+        if files_restored > 0 || dirs_restored > 0 {
+            BackupOpStatus::PartialFailure
+        } else {
+            BackupOpStatus::Failed
+        }
+    } else if policy == RestoreConflictPolicy::SkipExisting && files_skipped_conflict > 0 {
+        BackupOpStatus::CompletedWithWarnings
+    } else {
+        BackupOpStatus::Completed
+    };
+
+    let target_disp = env.abbreviate_path(&effective_target_path);
+    let summary_message = match status {
+        BackupOpStatus::Completed => {
+            if files_skipped_conflict > 0 {
+                format!(
+                    "Restored {} missing file(s) ({} B) into '{}'; {} existing file(s) kept untouched.",
+                    files_restored, bytes_restored, target_disp, files_skipped_conflict
+                )
+            } else {
+                format!(
+                    "Restored {} file(s) and {} dir(s) ({} B) into '{}'.",
+                    files_restored, dirs_restored, bytes_restored, target_disp
+                )
+            }
+        }
+        BackupOpStatus::CompletedWithWarnings => format!(
+            "Restored {} file(s) ({} B) into '{}'; skipped {} existing conflict(s).",
+            files_restored, bytes_restored, target_disp, files_skipped_conflict
+        ),
+        BackupOpStatus::PartialFailure => format!(
+            "Partial failure restoring into '{}': {} file(s) restored, {} item(s) failed, {} skipped.",
+            target_disp, files_restored, failed_items, files_skipped_conflict
+        ),
+        _ => {
+            let first = warnings_and_errors
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Restore failed.".to_string());
+            format!("Restore failed: {first}")
+        }
+    };
+
+    RestoreRunOutcome {
+        status,
+        snapshot_id: manifest.snapshot_id,
+        effective_target_path: Some(effective_target_path),
+        policy,
+        dirs_restored,
+        files_restored,
+        bytes_restored,
+        files_skipped_conflict,
+        failed_items,
+        duration_ms: started.elapsed().as_millis() as u64,
+        summary_message,
+        skipped_paths,
+        warnings_and_errors,
+    }
+}
+
+struct WorkerInFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerInFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn reap_finished_worker_handles(handles: &mut Vec<JoinHandle<()>>) {
+    let mut i = 0;
+    while i < handles.len() {
+        if handles[i].is_finished() {
+            let h = handles.swap_remove(i);
+            let _ = h.join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+struct BackupWorkerSlot {
+    source_preview_cancel: Option<Arc<AtomicBool>>,
+    restore_preview_cancel: Option<Arc<AtomicBool>>,
+    active_job_cancel: Option<Arc<AtomicBool>>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+fn history_hms_now(env: &BackupEnvConfig) -> String {
+    let (_, display) = format_timestamp_pair(current_unix_secs(env));
+    display.split(' ').nth(1).unwrap_or(&display).to_string()
+}
+
+pub struct BackupRecoveryWorker {
+    next_epoch: AtomicU64,
+    dest_list_epoch: Arc<AtomicU64>,
+    source_preview_epoch: Arc<AtomicU64>,
+    restore_preview_epoch: Arc<AtomicU64>,
+    job_epoch: Arc<AtomicU64>,
+    job_mutex: Arc<Mutex<()>>,
+    in_flight_threads: Arc<AtomicUsize>,
+    in_flight_jobs: Arc<AtomicUsize>,
+    on_event: Arc<dyn Fn(BackupWorkerEvent) + Send + Sync>,
+    slot: Mutex<BackupWorkerSlot>,
+}
+
+impl BackupRecoveryWorker {
+    pub fn new<F>(on_event: F) -> Self
+    where
+        F: Fn(BackupWorkerEvent) + Send + Sync + 'static,
+    {
+        Self {
+            next_epoch: AtomicU64::new(1),
+            dest_list_epoch: Arc::new(AtomicU64::new(0)),
+            source_preview_epoch: Arc::new(AtomicU64::new(0)),
+            restore_preview_epoch: Arc::new(AtomicU64::new(0)),
+            job_epoch: Arc::new(AtomicU64::new(0)),
+            job_mutex: Arc::new(Mutex::new(())),
+            in_flight_threads: Arc::new(AtomicUsize::new(0)),
+            in_flight_jobs: Arc::new(AtomicUsize::new(0)),
+            on_event: Arc::new(on_event),
+            slot: Mutex::new(BackupWorkerSlot {
+                source_preview_cancel: None,
+                restore_preview_cancel: None,
+                active_job_cancel: None,
+                handles: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn active_dest_list_epoch(&self) -> u64 {
+        self.dest_list_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn active_source_preview_epoch(&self) -> u64 {
+        self.source_preview_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn active_restore_preview_epoch(&self) -> u64 {
+        self.restore_preview_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn active_job_epoch(&self) -> u64 {
+        self.job_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn request_destination_refresh(&self, dest_parent: PathBuf) -> u64 {
+        self.request_destination_refresh_with_env(dest_parent, BackupEnvConfig::live_default())
+    }
+
+    pub fn request_destination_refresh_with_env(
+        &self,
+        dest_parent: PathBuf,
+        env: BackupEnvConfig,
+    ) -> u64 {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        reap_finished_worker_handles(&mut guard.handles);
+
+        let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        self.dest_list_epoch.store(ep, Ordering::SeqCst);
+
+        let dest_ep = self.dest_list_epoch.clone();
+        let cb = self.on_event.clone();
+        self.in_flight_threads.fetch_add(1, Ordering::SeqCst);
+        let t_guard = WorkerInFlightGuard(self.in_flight_threads.clone());
+
+        match thread::Builder::new()
+            .name("banyux-br-list".to_string())
+            .spawn(move || {
+                let _tg = t_guard;
+                if dest_ep.load(Ordering::SeqCst) != ep {
+                    return;
+                }
+                let res = list_destination_backups(&dest_parent, &env);
+                if dest_ep.load(Ordering::SeqCst) == ep {
+                    let (avail_bytes, result) = match res {
+                        Ok((avail, list)) => (avail, Ok(list)),
+                        Err(e) => (0, Err(e)),
+                    };
+                    cb(BackupWorkerEvent::DestinationListed {
+                        epoch: ep,
+                        dest_path: dest_parent,
+                        avail_bytes,
+                        result,
+                    });
+                }
+            }) {
+            Ok(h) => {
+                guard.handles.push(h);
+                ep
+            }
+            Err(_) => {
+                let _ = self.dest_list_epoch.compare_exchange(
+                    ep,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                0
+            }
+        }
+    }
+
+    pub fn request_source_preview(&self, source: PathBuf, dest_parent: PathBuf) -> u64 {
+        self.request_source_preview_with_env(source, dest_parent, BackupEnvConfig::live_default())
+    }
+
+    pub fn request_source_preview_with_env(
+        &self,
+        source: PathBuf,
+        dest_parent: PathBuf,
+        env: BackupEnvConfig,
+    ) -> u64 {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        reap_finished_worker_handles(&mut guard.handles);
+
+        if let Some(prev) = guard.source_preview_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+
+        let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        self.source_preview_epoch.store(ep, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        guard.source_preview_cancel = Some(cancel.clone());
+
+        let sp_ep = self.source_preview_epoch.clone();
+        let cb = self.on_event.clone();
+        self.in_flight_threads.fetch_add(1, Ordering::SeqCst);
+        let t_guard = WorkerInFlightGuard(self.in_flight_threads.clone());
+
+        match thread::Builder::new()
+            .name("banyux-br-srcprev".to_string())
+            .spawn(move || {
+                let _tg = t_guard;
+                if cancel.load(Ordering::Relaxed) || sp_ep.load(Ordering::SeqCst) != ep {
+                    return;
+                }
+                let result =
+                    preview_backup_source(&source, &dest_parent, &env, Some(&cancel), None)
+                        .map(|opt| opt.map(Box::new));
+                if sp_ep.load(Ordering::SeqCst) == ep {
+                    cb(BackupWorkerEvent::SourcePreviewReady { epoch: ep, result });
+                }
+            }) {
+            Ok(h) => {
+                guard.handles.push(h);
+                ep
+            }
+            Err(_) => {
+                let _ = self.source_preview_epoch.compare_exchange(
+                    ep,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                0
+            }
+        }
+    }
+
+    pub fn request_restore_preview(&self, bundle_dir: PathBuf, target_dir: PathBuf) -> u64 {
+        self.request_restore_preview_with_env(
+            bundle_dir,
+            target_dir,
+            BackupEnvConfig::live_default(),
+        )
+    }
+
+    pub fn request_restore_preview_with_env(
+        &self,
+        bundle_dir: PathBuf,
+        target_dir: PathBuf,
+        env: BackupEnvConfig,
+    ) -> u64 {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        reap_finished_worker_handles(&mut guard.handles);
+
+        if let Some(prev) = guard.restore_preview_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+
+        let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        self.restore_preview_epoch.store(ep, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        guard.restore_preview_cancel = Some(cancel.clone());
+
+        let rp_ep = self.restore_preview_epoch.clone();
+        let cb = self.on_event.clone();
+        self.in_flight_threads.fetch_add(1, Ordering::SeqCst);
+        let t_guard = WorkerInFlightGuard(self.in_flight_threads.clone());
+
+        match thread::Builder::new()
+            .name("banyux-br-rstprev".to_string())
+            .spawn(move || {
+                let _tg = t_guard;
+                if cancel.load(Ordering::Relaxed) || rp_ep.load(Ordering::SeqCst) != ep {
+                    return;
+                }
+                let result = preview_restore(&bundle_dir, &target_dir, &env, Some(&cancel))
+                    .map(|opt| opt.map(Box::new));
+                if rp_ep.load(Ordering::SeqCst) == ep {
+                    cb(BackupWorkerEvent::RestorePreviewReady {
+                        epoch: ep,
+                        bundle_path: bundle_dir,
+                        target_path: target_dir,
+                        result,
+                    });
+                }
+            }) {
+            Ok(h) => {
+                guard.handles.push(h);
+                ep
+            }
+            Err(_) => {
+                let _ = self.restore_preview_epoch.compare_exchange(
+                    ep,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                0
+            }
+        }
+    }
+
+    pub fn request_backup(&self, source: PathBuf, dest_parent: PathBuf) -> u64 {
+        self.request_backup_with_env(source, dest_parent, BackupEnvConfig::live_default())
+    }
+
+    pub fn request_backup_with_env(
+        &self,
+        source: PathBuf,
+        dest_parent: PathBuf,
+        env: BackupEnvConfig,
+    ) -> u64 {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        reap_finished_worker_handles(&mut guard.handles);
+
+        if self.in_flight_jobs.load(Ordering::SeqCst) > 0 {
+            return 0;
+        }
+        if let Some(c) = guard.source_preview_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+
+        let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        self.job_epoch.store(ep, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        guard.active_job_cancel = Some(cancel.clone());
+
+        let j_ep = self.job_epoch.clone();
+        let j_lock = self.job_mutex.clone();
+        let cb = self.on_event.clone();
+        self.in_flight_threads.fetch_add(1, Ordering::SeqCst);
+        let t_guard = WorkerInFlightGuard(self.in_flight_threads.clone());
+        self.in_flight_jobs.fetch_add(1, Ordering::SeqCst);
+        let j_guard = WorkerInFlightGuard(self.in_flight_jobs.clone());
+
+        match thread::Builder::new()
+            .name("banyux-backup".to_string())
+            .spawn(move || {
+                let _tg = t_guard;
+                let _jg = j_guard;
+                let _serial = j_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+                let cb_prog = cb.clone();
+                let j_ep_prog = j_ep.clone();
+                let on_prog = move |progress: BackupProgressInfo| {
+                    if j_ep_prog.load(Ordering::SeqCst) == ep {
+                        cb_prog(BackupWorkerEvent::JobProgress {
+                            epoch: ep,
+                            progress,
+                        });
+                    }
+                };
+
+                let outcome =
+                    execute_backup(&source, &dest_parent, &env, Some(&cancel), Some(&on_prog));
+                let history = BackupHistoryRecord {
+                    timestamp_hms: history_hms_now(&env),
+                    kind: OperationKind::Backup,
+                    status: outcome.status,
+                    snapshot_id: outcome
+                        .snapshot_id
+                        .clone()
+                        .unwrap_or_else(|| "—".to_string()),
+                    target_display: env.abbreviate_path(&dest_parent),
+                    items_succeeded: outcome.files_copied,
+                    items_skipped: outcome.exclusions.total(),
+                    items_failed: outcome.failed_items,
+                    bytes_processed: outcome.bytes_copied,
+                    duration_ms: outcome.duration_ms,
+                    summary_message: outcome.summary_message.clone(),
+                    diagnostics: outcome.warnings_and_errors.clone(),
+                };
+
+                drop(_serial);
+                drop(_jg);
+
+                if j_ep.load(Ordering::SeqCst) != 0 {
+                    cb(BackupWorkerEvent::JobCompleted(Box::new(
+                        BackupJobCompletion {
+                            epoch: ep,
+                            history,
+                            backup: Some(outcome),
+                            verify: None,
+                            restore: None,
+                        },
+                    )));
+                }
+            }) {
+            Ok(h) => {
+                guard.handles.push(h);
+                ep
+            }
+            Err(_) => {
+                let _ = self
+                    .job_epoch
+                    .compare_exchange(ep, 0, Ordering::SeqCst, Ordering::SeqCst);
+                0
+            }
+        }
+    }
+
+    pub fn request_verify(&self, bundle_dir: PathBuf) -> u64 {
+        self.request_verify_with_env(bundle_dir, BackupEnvConfig::live_default())
+    }
+
+    pub fn request_verify_with_env(&self, bundle_dir: PathBuf, env: BackupEnvConfig) -> u64 {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        reap_finished_worker_handles(&mut guard.handles);
+
+        if self.in_flight_jobs.load(Ordering::SeqCst) > 0 {
+            return 0;
+        }
+
+        let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        self.job_epoch.store(ep, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        guard.active_job_cancel = Some(cancel.clone());
+
+        let j_ep = self.job_epoch.clone();
+        let j_lock = self.job_mutex.clone();
+        let cb = self.on_event.clone();
+        self.in_flight_threads.fetch_add(1, Ordering::SeqCst);
+        let t_guard = WorkerInFlightGuard(self.in_flight_threads.clone());
+        self.in_flight_jobs.fetch_add(1, Ordering::SeqCst);
+        let j_guard = WorkerInFlightGuard(self.in_flight_jobs.clone());
+
+        match thread::Builder::new()
+            .name("banyux-verify".to_string())
+            .spawn(move || {
+                let _tg = t_guard;
+                let _jg = j_guard;
+                let _serial = j_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+                let cb_prog = cb.clone();
+                let j_ep_prog = j_ep.clone();
+                let on_prog = move |progress: BackupProgressInfo| {
+                    if j_ep_prog.load(Ordering::SeqCst) == ep {
+                        cb_prog(BackupWorkerEvent::JobProgress {
+                            epoch: ep,
+                            progress,
+                        });
+                    }
+                };
+
+                let report = verify_backup_bundle(&bundle_dir, &env, Some(&cancel), Some(&on_prog));
+                let op_status = match report.status {
+                    IntegrityStatus::Verified => BackupOpStatus::Completed,
+                    IntegrityStatus::Unchecked => BackupOpStatus::Cancelled,
+                    IntegrityStatus::Failed
+                    | IntegrityStatus::Incomplete
+                    | IntegrityStatus::Unsupported => BackupOpStatus::Failed,
+                };
+                let history = BackupHistoryRecord {
+                    timestamp_hms: history_hms_now(&env),
+                    kind: OperationKind::Verify,
+                    status: op_status,
+                    snapshot_id: report.snapshot_id.clone(),
+                    target_display: env.abbreviate_path(&bundle_dir),
+                    items_succeeded: report.files_verified,
+                    items_skipped: 0,
+                    items_failed: report.issues.len() as u64,
+                    bytes_processed: report.bytes_verified,
+                    duration_ms: report.duration_ms,
+                    summary_message: report.summary_message.clone(),
+                    diagnostics: report.issues.clone(),
+                };
+
+                drop(_serial);
+                drop(_jg);
+
+                if j_ep.load(Ordering::SeqCst) != 0 {
+                    cb(BackupWorkerEvent::JobCompleted(Box::new(
+                        BackupJobCompletion {
+                            epoch: ep,
+                            history,
+                            backup: None,
+                            verify: Some(report),
+                            restore: None,
+                        },
+                    )));
+                }
+            }) {
+            Ok(h) => {
+                guard.handles.push(h);
+                ep
+            }
+            Err(_) => {
+                let _ = self
+                    .job_epoch
+                    .compare_exchange(ep, 0, Ordering::SeqCst, Ordering::SeqCst);
+                0
+            }
+        }
+    }
+
+    pub fn request_restore(
+        &self,
+        bundle_dir: PathBuf,
+        target_dir: PathBuf,
+        policy: RestoreConflictPolicy,
+    ) -> u64 {
+        self.request_restore_with_env(
+            bundle_dir,
+            target_dir,
+            policy,
+            BackupEnvConfig::live_default(),
+        )
+    }
+
+    pub fn request_restore_with_env(
+        &self,
+        bundle_dir: PathBuf,
+        target_dir: PathBuf,
+        policy: RestoreConflictPolicy,
+        env: BackupEnvConfig,
+    ) -> u64 {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        reap_finished_worker_handles(&mut guard.handles);
+
+        if self.in_flight_jobs.load(Ordering::SeqCst) > 0 {
+            return 0;
+        }
+        if let Some(c) = guard.restore_preview_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+
+        let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        self.job_epoch.store(ep, Ordering::SeqCst);
+        let cancel = Arc::new(AtomicBool::new(false));
+        guard.active_job_cancel = Some(cancel.clone());
+
+        let j_ep = self.job_epoch.clone();
+        let j_lock = self.job_mutex.clone();
+        let cb = self.on_event.clone();
+        self.in_flight_threads.fetch_add(1, Ordering::SeqCst);
+        let t_guard = WorkerInFlightGuard(self.in_flight_threads.clone());
+        self.in_flight_jobs.fetch_add(1, Ordering::SeqCst);
+        let j_guard = WorkerInFlightGuard(self.in_flight_jobs.clone());
+
+        match thread::Builder::new()
+            .name("banyux-restore".to_string())
+            .spawn(move || {
+                let _tg = t_guard;
+                let _jg = j_guard;
+                let _serial = j_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+                let cb_prog = cb.clone();
+                let j_ep_prog = j_ep.clone();
+                let on_prog = move |progress: BackupProgressInfo| {
+                    if j_ep_prog.load(Ordering::SeqCst) == ep {
+                        cb_prog(BackupWorkerEvent::JobProgress {
+                            epoch: ep,
+                            progress,
+                        });
+                    }
+                };
+
+                let outcome = execute_restore(
+                    &bundle_dir,
+                    &target_dir,
+                    policy,
+                    &env,
+                    Some(&cancel),
+                    Some(&on_prog),
+                );
+                let tgt_disp = outcome
+                    .effective_target_path
+                    .as_deref()
+                    .map(|p| env.abbreviate_path(p))
+                    .unwrap_or_else(|| env.abbreviate_path(&target_dir));
+                let history = BackupHistoryRecord {
+                    timestamp_hms: history_hms_now(&env),
+                    kind: OperationKind::Restore,
+                    status: outcome.status,
+                    snapshot_id: outcome.snapshot_id.clone(),
+                    target_display: tgt_disp,
+                    items_succeeded: outcome.files_restored,
+                    items_skipped: outcome.files_skipped_conflict,
+                    items_failed: outcome.failed_items,
+                    bytes_processed: outcome.bytes_restored,
+                    duration_ms: outcome.duration_ms,
+                    summary_message: outcome.summary_message.clone(),
+                    diagnostics: outcome.warnings_and_errors.clone(),
+                };
+
+                drop(_serial);
+                drop(_jg);
+
+                if j_ep.load(Ordering::SeqCst) != 0 {
+                    cb(BackupWorkerEvent::JobCompleted(Box::new(
+                        BackupJobCompletion {
+                            epoch: ep,
+                            history,
+                            backup: None,
+                            verify: None,
+                            restore: Some(outcome),
+                        },
+                    )));
+                }
+            }) {
+            Ok(h) => {
+                guard.handles.push(h);
+                ep
+            }
+            Err(_) => {
+                let _ = self
+                    .job_epoch
+                    .compare_exchange(ep, 0, Ordering::SeqCst, Ordering::SeqCst);
+                0
+            }
+        }
+    }
+
+    pub fn cancel_previews(&self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        self.source_preview_epoch.store(0, Ordering::SeqCst);
+        self.restore_preview_epoch.store(0, Ordering::SeqCst);
+        if let Some(c) = guard.source_preview_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = guard.restore_preview_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        reap_finished_worker_handles(&mut guard.handles);
+    }
+
+    pub fn cancel_active(&self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = guard.source_preview_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(c) = guard.restore_preview_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        // Keep `job_epoch` non-zero so the terminal `JobCompleted` event is delivered cleanly!
+        if let Some(c) = guard.active_job_cancel.as_ref() {
+            c.store(true, Ordering::Relaxed);
+        }
+        reap_finished_worker_handles(&mut guard.handles);
+    }
+
+    pub fn has_job_in_flight(&self) -> bool {
+        self.in_flight_jobs.load(Ordering::SeqCst) > 0
+    }
+
+    pub fn is_worker_spawned(&self) -> bool {
+        if let Ok(mut guard) = self.slot.lock() {
+            reap_finished_worker_handles(&mut guard.handles);
+            !guard.handles.is_empty() || self.in_flight_threads.load(Ordering::SeqCst) > 0
+        } else {
+            self.in_flight_threads.load(Ordering::SeqCst) > 0
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let handles = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            self.dest_list_epoch.store(0, Ordering::SeqCst);
+            self.source_preview_epoch.store(0, Ordering::SeqCst);
+            self.restore_preview_epoch.store(0, Ordering::SeqCst);
+            self.job_epoch.store(0, Ordering::SeqCst);
+            if let Some(c) = guard.source_preview_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            if let Some(c) = guard.restore_preview_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            if let Some(c) = guard.active_job_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            std::mem::take(&mut guard.handles)
+        };
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for BackupRecoveryWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5084,6 +7286,478 @@ mod tests {
         assert_eq!(
             verify_backup_bundle(&missing_mf, &env, None, None).status,
             IntegrityStatus::Incomplete
+        );
+    }
+
+    #[test]
+    fn restore_target_guards_block_forbidden_roots_overlaps_insufficient_space_and_home_dotdir_inplace_policies(
+    ) {
+        let sb = TempSandbox::new("restore_guards");
+        let home = sb.root.join("home_user");
+        let src = home.join("Docs");
+        let dst = sb.root.join("Vault");
+        let safe_target = home.join("Restored");
+        let dot_config = home.join(".config/myapp");
+        let dot_ssh = home.join(".ssh");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(&safe_target).unwrap();
+        std::fs::create_dir_all(&dot_config).unwrap();
+        std::fs::create_dir_all(&dot_ssh).unwrap();
+        std::fs::write(src.join("report.txt"), vec![b'R'; 4096]).unwrap();
+
+        let env = test_env(&home);
+        let run = execute_backup(&src, &dst, &env, None, None);
+        let bundle = run.bundle_path.unwrap();
+
+        // Safe target passes all 3 policies
+        for pol in [
+            RestoreConflictPolicy::SkipExisting,
+            RestoreConflictPolicy::RestoreOnlyMissing,
+            RestoreConflictPolicy::RestoreIntoNewDirectory,
+        ] {
+            assert!(
+                validate_restore_target(&bundle, &safe_target, pol, &env).is_ok(),
+                "safe target should allow {pol:?}"
+            );
+        }
+
+        // Forbidden system roots & parent-symlink escape
+        for bad in [
+            Path::new("/"),
+            Path::new("/home"),
+            Path::new("/root"),
+            Path::new("/etc"),
+            Path::new("/usr"),
+        ] {
+            assert!(validate_restore_target(
+                &bundle,
+                bad,
+                RestoreConflictPolicy::RestoreIntoNewDirectory,
+                &env
+            )
+            .is_err());
+        }
+        let p_link = sb.root.join("p_root");
+        std::os::unix::fs::symlink("/", &p_link).unwrap();
+        assert!(validate_restore_target(
+            &bundle,
+            &p_link.join("etc"),
+            RestoreConflictPolicy::RestoreIntoNewDirectory,
+            &env
+        )
+        .is_err());
+
+        // Overlap with bundle_dir
+        assert!(validate_restore_target(
+            &bundle,
+            &bundle,
+            RestoreConflictPolicy::RestoreIntoNewDirectory,
+            &env
+        )
+        .is_err());
+        assert!(validate_restore_target(
+            &bundle,
+            &bundle.join("payload"),
+            RestoreConflictPolicy::RestoreIntoNewDirectory,
+            &env
+        )
+        .is_err());
+
+        // $HOME and $HOME/.* (`~/.config/myapp`, `~/.ssh`) MUST block SkipExisting & RestoreOnlyMissing,
+        // while allowing RestoreIntoNewDirectory!
+        for restricted in [&home, &dot_config, &dot_ssh] {
+            let prev = preview_restore(&bundle, restricted, &env, None)
+                .unwrap()
+                .unwrap();
+            assert!(
+                !prev.allow_in_place_policies,
+                "in-place policies must be disabled on {restricted:?}"
+            );
+            assert!(validate_restore_target(
+                &bundle,
+                restricted,
+                RestoreConflictPolicy::SkipExisting,
+                &env
+            )
+            .is_err());
+            assert!(validate_restore_target(
+                &bundle,
+                restricted,
+                RestoreConflictPolicy::RestoreOnlyMissing,
+                &env
+            )
+            .is_err());
+            assert!(validate_restore_target(
+                &bundle,
+                restricted,
+                RestoreConflictPolicy::RestoreIntoNewDirectory,
+                &env
+            )
+            .is_ok());
+        }
+
+        // Insufficient free space (< required + 64 MiB headroom) rejected on restore!
+        let mut low_space_env = env.clone();
+        low_space_env.avail_bytes_override = Some(10 * 1024 * 1024);
+        let low_prev = preview_restore(&bundle, &safe_target, &low_space_env, None)
+            .unwrap()
+            .unwrap();
+        assert!(!low_prev.has_space_for_missing);
+        assert!(!low_prev.has_space_for_new_dir);
+        let low_out = execute_restore(
+            &bundle,
+            &safe_target,
+            RestoreConflictPolicy::RestoreIntoNewDirectory,
+            &low_space_env,
+            None,
+            None,
+        );
+        assert_eq!(low_out.status, BackupOpStatus::Failed);
+    }
+
+    #[test]
+    fn preview_restore_and_all_three_conflict_policies_preserve_existing_files_and_handle_blocked_subtrees(
+    ) {
+        let sb = TempSandbox::new("restore_policies");
+        let home = sb.root.join("home_user");
+        let src = home.join("SourceWork");
+        let dst = sb.root.join("Vault");
+        std::fs::create_dir_all(src.join("docs")).unwrap();
+        std::fs::create_dir_all(src.join("blocked_sub")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        std::fs::write(src.join("keep.txt"), b"from-backup-keep").unwrap();
+        std::fs::write(src.join("docs/missing.txt"), b"from-backup-missing").unwrap();
+        std::fs::write(src.join("blocked_sub/child.txt"), b"under-blocked").unwrap();
+
+        let env = test_env(&home);
+        let bundle = execute_backup(&src, &dst, &env, None, None)
+            .bundle_path
+            .unwrap();
+
+        // Prepare target1 with existing `keep.txt`, broken symlink `docs/broken_sym`, and regular file `blocked_sub`!
+        let target1 = home.join("TargetSkip");
+        std::fs::create_dir_all(target1.join("docs")).unwrap();
+        std::fs::write(
+            target1.join("keep.txt"),
+            b"USER-LOCAL-EDITS-DO-NOT-OVERWRITE",
+        )
+        .unwrap();
+        std::fs::write(target1.join("blocked_sub"), b"regular-file-blocking-dir").unwrap();
+        std::os::unix::fs::symlink(
+            "/nonexistent/nowhere",
+            target1.join("docs/unrelated_broken"),
+        )
+        .unwrap();
+
+        let prev1 = preview_restore(&bundle, &target1, &env, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prev1.existing_file_conflicts, 1, "keep.txt conflicts");
+        assert_eq!(
+            prev1.missing_files, 1,
+            "only docs/missing.txt is restorable"
+        );
+        assert_eq!(
+            prev1.type_collisions, 2,
+            "blocked_sub dir + blocked_sub/child.txt must both count as type_collisions"
+        );
+
+        // Policy 1: SkipExisting on clean conflict (without blocked_sub collision)
+        let target_skip = home.join("TargetCleanSkip");
+        std::fs::create_dir_all(&target_skip).unwrap();
+        std::fs::write(target_skip.join("keep.txt"), b"LOCAL-KEEP").unwrap();
+        let out_skip = execute_restore(
+            &bundle,
+            &target_skip,
+            RestoreConflictPolicy::SkipExisting,
+            &env,
+            None,
+            None,
+        );
+        assert_eq!(out_skip.status, BackupOpStatus::CompletedWithWarnings);
+        assert_eq!(out_skip.files_restored, 2);
+        assert_eq!(out_skip.files_skipped_conflict, 1);
+        assert_eq!(
+            std::fs::read(target_skip.join("keep.txt")).unwrap(),
+            b"LOCAL-KEEP"
+        );
+        assert_eq!(
+            std::fs::read(target_skip.join("docs/missing.txt")).unwrap(),
+            b"from-backup-missing"
+        );
+
+        // Policy 2: RestoreOnlyMissing
+        let target_missing = home.join("TargetOnlyMissing");
+        std::fs::create_dir_all(&target_missing).unwrap();
+        std::fs::write(target_missing.join("keep.txt"), b"LOCAL-KEEP-2").unwrap();
+        let out_missing = execute_restore(
+            &bundle,
+            &target_missing,
+            RestoreConflictPolicy::RestoreOnlyMissing,
+            &env,
+            None,
+            None,
+        );
+        assert_eq!(out_missing.status, BackupOpStatus::Completed);
+        assert_eq!(out_missing.files_restored, 2);
+        assert_eq!(out_missing.files_skipped_conflict, 1);
+        assert_eq!(
+            std::fs::read(target_missing.join("keep.txt")).unwrap(),
+            b"LOCAL-KEEP-2"
+        );
+
+        // Policy 3: RestoreIntoNewDirectory
+        let out_new = execute_restore(
+            &bundle,
+            &target_missing,
+            RestoreConflictPolicy::RestoreIntoNewDirectory,
+            &env,
+            None,
+            None,
+        );
+        assert_eq!(out_new.status, BackupOpStatus::Completed);
+        assert_eq!(out_new.files_restored, 3);
+        assert_eq!(out_new.files_skipped_conflict, 0);
+        let created_sub = out_new.effective_target_path.unwrap();
+        assert!(created_sub.starts_with(&target_missing));
+        assert_eq!(
+            std::fs::read(created_sub.join("keep.txt")).unwrap(),
+            b"from-backup-keep"
+        );
+    }
+
+    #[test]
+    fn restore_adversarial_safety_blocks_corrupt_payload_target_symlink_escape_unsafe_modes_and_enospc(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sb = TempSandbox::new("restore_adv");
+        let home = sb.root.join("home_user");
+        let src = home.join("AdvSrc");
+        let dst = sb.root.join("AdvVault");
+        let outside = sb.root.join("OutsideSecret");
+        std::fs::create_dir_all(src.join("notes")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(src.join("good.txt"), vec![b'G'; 40_000]).unwrap();
+        std::fs::write(src.join("corrupt_me.txt"), vec![b'C'; 40_000]).unwrap();
+        std::fs::write(src.join("notes/inside.txt"), b"do-not-escape").unwrap();
+        std::fs::write(src.join("evil.desktop"), b"[Desktop Entry]\nExec=sh\n").unwrap();
+        std::fs::set_permissions(
+            src.join("evil.desktop"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        std::fs::set_permissions(src.join("good.txt"), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+
+        let env = test_env(&home);
+        let bundle = execute_backup(&src, &dst, &env, None, None)
+            .bundle_path
+            .unwrap();
+
+        // Corrupt 1 byte in `payload/corrupt_me.txt`
+        let p_corrupt = bundle.join("payload/corrupt_me.txt");
+        let mut raw_c = std::fs::read(&p_corrupt).unwrap();
+        raw_c[10] ^= 0xFF;
+        std::fs::write(&p_corrupt, raw_c).unwrap();
+
+        // Plant symlink `target/notes -> outside` inside target directory!
+        let target = home.join("AdvTarget");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&outside, target.join("notes")).unwrap();
+
+        let out = execute_restore(
+            &bundle,
+            &target,
+            RestoreConflictPolicy::SkipExisting,
+            &env,
+            None,
+            None,
+        );
+        assert_eq!(
+            out.status,
+            BackupOpStatus::PartialFailure,
+            "partial restore with corrupt file + blocked symlink must report PartialFailure"
+        );
+        assert!(out.failed_items >= 2);
+
+        // ZERO corrupt or `.tmp` files in target, ZERO escaped files in `outside`!
+        assert!(!target.join("corrupt_me.txt").exists());
+        assert!(!outside.join("inside.txt").exists());
+        for ent in std::fs::read_dir(&target).unwrap().flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".banyux-restore-"),
+                "leftover tmp: {name}"
+            );
+        }
+
+        // Permission sanitization: `good.txt` stripped of `0o022` (`0o755`), `evil.desktop` stripped of `+x` (`0o644`)!
+        let good_mode = std::fs::symlink_metadata(target.join("good.txt"))
+            .unwrap()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            good_mode & 0o7022,
+            0,
+            "no setuid/setgid/sticky/group-write/world-write"
+        );
+        let desktop_mode = std::fs::symlink_metadata(target.join("evil.desktop"))
+            .unwrap()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            desktop_mode & 0o7133,
+            0,
+            ".desktop file must never be restored executable or group/world writable: 0o{desktop_mode:04o}"
+        );
+
+        // Simulated ENOSPC during restore cleans up `.banyux-restore-*.tmp`
+        let target_enospc = home.join("AdvTargetEnospc");
+        std::fs::create_dir_all(&target_enospc).unwrap();
+        let mut enospc_env = env.clone();
+        enospc_env.max_write_bytes_for_test = Some(10_000);
+        let out_enospc = execute_restore(
+            &bundle,
+            &target_enospc,
+            RestoreConflictPolicy::SkipExisting,
+            &enospc_env,
+            None,
+            None,
+        );
+        assert!(matches!(
+            out_enospc.status,
+            BackupOpStatus::Failed | BackupOpStatus::PartialFailure
+        ));
+        for ent in std::fs::read_dir(&target_enospc).unwrap().flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            assert!(!name.starts_with(".banyux-restore-"));
+        }
+    }
+
+    #[test]
+    fn large_16mib_and_1200_file_roundtrip_multi_epoch_worker_and_zero_unwrap_static_audit() {
+        let sb = TempSandbox::new("scale_worker");
+        let home = sb.root.join("home_user");
+        let src = home.join("Dataset");
+        let dst = sb.root.join("Vault");
+        let restored = home.join("RestoredDataset");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(&restored).unwrap();
+
+        // 16 MiB deterministic binary file + 1,200 small files across 12 subdirectories
+        let large_bytes: Vec<u8> = (0usize..(16 * 1024 * 1024))
+            .map(|i| (i.wrapping_mul(131).wrapping_add(17) & 0xFF) as u8)
+            .collect();
+        std::fs::write(src.join("large_16mib.bin"), &large_bytes).unwrap();
+        for d in 0..12 {
+            let sub = src.join(format!("batch_{d:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for f in 0..100 {
+                std::fs::write(
+                    sub.join(format!("item_{f:03}.txt")),
+                    format!("payload-{d}-{f}"),
+                )
+                .unwrap();
+            }
+        }
+
+        let env = test_env(&home);
+        let (tx, rx) = std::sync::mpsc::channel::<BackupWorkerEvent>();
+        let worker = BackupRecoveryWorker::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+
+        // Multi-epoch preview + backup + verify + restore through BackupRecoveryWorker
+        let p_ep = worker.request_source_preview_with_env(src.clone(), dst.clone(), env.clone());
+        assert!(p_ep > 0);
+        let mut saw_preview = false;
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            if let BackupWorkerEvent::SourcePreviewReady { epoch, result } = ev {
+                if epoch == p_ep {
+                    let prev = result.unwrap().unwrap();
+                    assert_eq!(prev.file_count, 1201);
+                    saw_preview = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_preview);
+
+        let b_ep = worker.request_backup_with_env(src.clone(), dst.clone(), env.clone());
+        assert!(b_ep > 0);
+        let mut bundle_path = None;
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            if let BackupWorkerEvent::JobCompleted(done) = ev {
+                if done.epoch == b_ep {
+                    let out = done.backup.unwrap();
+                    assert_eq!(out.status, BackupOpStatus::Completed);
+                    assert_eq!(out.files_copied, 1201);
+                    assert_eq!(done.history.kind, OperationKind::Backup);
+                    bundle_path = out.bundle_path;
+                    break;
+                }
+            }
+        }
+        let bundle = bundle_path.expect("bundle created");
+
+        let v_ep = worker.request_verify_with_env(bundle.clone(), env.clone());
+        let mut verified_ok = false;
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            if let BackupWorkerEvent::JobCompleted(done) = ev {
+                if done.epoch == v_ep {
+                    let rep = done.verify.unwrap();
+                    assert_eq!(rep.status, IntegrityStatus::Verified);
+                    assert_eq!(rep.files_verified, 1201);
+                    verified_ok = true;
+                    break;
+                }
+            }
+        }
+        assert!(verified_ok);
+
+        let r_ep = worker.request_restore_with_env(
+            bundle.clone(),
+            restored.clone(),
+            RestoreConflictPolicy::SkipExisting,
+            env.clone(),
+        );
+        let mut restored_ok = false;
+        while let Ok(ev) = rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            if let BackupWorkerEvent::JobCompleted(done) = ev {
+                if done.epoch == r_ep {
+                    let out = done.restore.unwrap();
+                    assert_eq!(out.status, BackupOpStatus::Completed);
+                    assert_eq!(out.files_restored, 1201);
+                    restored_ok = true;
+                    break;
+                }
+            }
+        }
+        assert!(restored_ok);
+        assert_eq!(
+            std::fs::read(restored.join("large_16mib.bin")).unwrap(),
+            large_bytes
+        );
+        assert_eq!(
+            std::fs::read_to_string(restored.join("batch_11/item_099.txt")).unwrap(),
+            "payload-11-99"
+        );
+
+        worker.shutdown();
+        assert!(!worker.is_worker_spawned());
+
+        // Static audit: zero `.unwrap(` or `.expect(` in production Stage 8 code!
+        let sys_src = include_str!("backup_recovery.rs");
+        let prod_sys = sys_src.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            !prod_sys.contains(".unwrap(") && !prod_sys.contains(".expect("),
+            "production src/system/backup_recovery.rs must contain zero .unwrap() or .expect()"
         );
     }
 }
