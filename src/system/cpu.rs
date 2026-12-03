@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mukutist
+
+use crate::config::MIN_CPU_SAMPLE_GAP_MS;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
+use sysinfo::{CpuRefreshKind, System};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CpuUsage {
+    Calibrating,
+    Ready(f32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CpuSnapshot {
+    pub usage: CpuUsage,
+    pub logical_cores: usize,
+    pub temperature_celsius: Option<f32>,
+}
+
+#[derive(Debug, Default)]
+pub struct CpuCollector {
+    last_sample_at: Option<Instant>,
+    last_ready_pct: Option<f32>,
+}
+
+impl CpuCollector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sample(&mut self, sys: &mut System) -> CpuSnapshot {
+        let now = Instant::now();
+        let kind = CpuRefreshKind::new().with_cpu_usage();
+
+        let usage = match self.last_sample_at {
+            None => {
+                sys.refresh_cpu_specifics(kind);
+                self.last_sample_at = Some(now);
+                CpuUsage::Calibrating
+            }
+            Some(prev)
+                if now.duration_since(prev) < Duration::from_millis(MIN_CPU_SAMPLE_GAP_MS) =>
+            {
+                self.last_ready_pct
+                    .map_or(CpuUsage::Calibrating, CpuUsage::Ready)
+            }
+            Some(_) => {
+                sys.refresh_cpu_specifics(kind);
+                let pct = sys.global_cpu_usage().clamp(0.0, 100.0);
+                self.last_sample_at = Some(now);
+                self.last_ready_pct = Some(pct);
+                CpuUsage::Ready(pct)
+            }
+        };
+
+        let logical_cores = sys.cpus().len().max(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+        );
+
+        let temperature_celsius = read_cpu_temperature_from_roots(
+            Path::new("/sys/class/hwmon"),
+            Path::new("/sys/class/thermal"),
+        );
+
+        CpuSnapshot {
+            usage,
+            logical_cores,
+            temperature_celsius,
+        }
+    }
+}
+
+pub fn read_cpu_temperature_from_roots(hwmon_root: &Path, thermal_root: &Path) -> Option<f32> {
+    if let Some(temp) = scan_hwmon_cpu_temp(hwmon_root) {
+        return Some(temp);
+    }
+    scan_thermal_zone_cpu_temp(thermal_root)
+}
+
+fn driver_priority(name: &str) -> Option<u8> {
+    match name {
+        "k10temp" | "zenpower" | "zenpower3" | "coretemp" | "x86_pkg_temp" => Some(0),
+        "cpu_thermal" | "cpu-thermal" | "soc_thermal" => Some(1),
+        "thinkpad" | "acpitz" => Some(2),
+        _ => None,
+    }
+}
+
+fn parse_valid_millidegrees(raw: &str) -> Option<f32> {
+    let millis: i64 = raw.trim().parse().ok()?;
+    if (1..150_000).contains(&millis) {
+        Some(millis as f32 / 1000.0)
+    } else {
+        None
+    }
+}
+
+fn scan_hwmon_cpu_temp(hwmon_root: &Path) -> Option<f32> {
+    let entries = fs::read_dir(hwmon_root).ok()?;
+    let mut best: Option<(u8, u8, f32)> = None;
+
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(raw_name) = fs::read_to_string(dir.join("name")) else {
+            continue;
+        };
+        let Some(drv_prio) = driver_priority(raw_name.trim()) else {
+            continue;
+        };
+
+        let Ok(files) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let fname = file.file_name();
+            let Some(fname_str) = fname.to_str() else {
+                continue;
+            };
+            if !fname_str.starts_with("temp") || !fname_str.ends_with("_input") {
+                continue;
+            }
+            let Ok(raw_val) = fs::read_to_string(file.path()) else {
+                continue;
+            };
+            let Some(celsius) = parse_valid_millidegrees(&raw_val) else {
+                continue;
+            };
+
+            let prefix = &fname_str[..fname_str.len() - "_input".len()];
+            let label = fs::read_to_string(dir.join(format!("{prefix}_label")))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let label_prio =
+                if label.contains("package") || label.contains("tctl") || label.contains("tdie") {
+                    0
+                } else if prefix == "temp1" {
+                    1
+                } else {
+                    2
+                };
+
+            let candidate = (drv_prio, label_prio, celsius);
+            if best.is_none_or(|cur| (candidate.0, candidate.1) < (cur.0, cur.1)) {
+                best = Some(candidate);
+            }
+        }
+    }
+
+    best.map(|(_, _, c)| c)
+}
+
+fn scan_thermal_zone_cpu_temp(thermal_root: &Path) -> Option<f32> {
+    let entries = fs::read_dir(thermal_root).ok()?;
+    let mut best: Option<(u8, f32)> = None;
+
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("thermal_zone") {
+            continue;
+        }
+        let Ok(zone_type) = fs::read_to_string(dir.join("type")) else {
+            continue;
+        };
+        let prio = match zone_type.trim() {
+            "x86_pkg_temp" | "TCPU" => 0,
+            "cpu-thermal" | "cpu_thermal" | "soc_thermal" => 1,
+            "acpitz" => 2,
+            _ => continue,
+        };
+        let Ok(raw_temp) = fs::read_to_string(dir.join("temp")) else {
+            continue;
+        };
+        let Some(celsius) = parse_valid_millidegrees(&raw_temp) else {
+            continue;
+        };
+        if best.is_none_or(|cur| prio < cur.0) {
+            best = Some((prio, celsius));
+        }
+    }
+
+    best.map(|(_, c)| c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "banyux_cpu_test_{}_{}_{}",
+                prefix,
+                std::process::id(),
+                id
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn first_cpu_sample_calibrates_then_settles_after_interval() {
+        let mut sys = System::new();
+        let mut cpu = CpuCollector::new();
+        let first = cpu.sample(&mut sys);
+        assert_eq!(first.usage, CpuUsage::Calibrating);
+        assert!(first.logical_cores >= 1);
+
+        let rapid = cpu.sample(&mut sys);
+        assert_eq!(rapid.usage, CpuUsage::Calibrating);
+
+        std::thread::sleep(Duration::from_millis(220));
+        let settled = cpu.sample(&mut sys);
+        match settled.usage {
+            CpuUsage::Ready(pct) => assert!((0.0..=100.0).contains(&pct)),
+            CpuUsage::Calibrating => panic!("expected Ready CPU usage after >= 200ms baseline"),
+        }
+    }
+
+    #[test]
+    fn thermal_reader_handles_missing_non_cpu_and_bogus_firmware_values() {
+        let tmp = TestDir::new("thermal_bogus");
+        let hwmon0 = tmp.path().join("hwmon/hwmon0");
+        fs::create_dir_all(&hwmon0).unwrap();
+        fs::write(hwmon0.join("name"), "acpitz\n").unwrap();
+        fs::write(hwmon0.join("temp1_input"), "-273150\n").unwrap();
+        fs::write(hwmon0.join("temp2_input"), "2147483647\n").unwrap();
+
+        // Non-CPU NVMe sensor must be ignored so SSD temp is never shown as CPU temp
+        let hwmon_nvme = tmp.path().join("hwmon/hwmon_nvme");
+        fs::create_dir_all(&hwmon_nvme).unwrap();
+        fs::write(hwmon_nvme.join("name"), "nvme\n").unwrap();
+        fs::write(hwmon_nvme.join("temp1_input"), "39000\n").unwrap();
+
+        assert_eq!(
+            read_cpu_temperature_from_roots(
+                &tmp.path().join("hwmon"),
+                &tmp.path().join("thermal")
+            ),
+            None
+        );
+
+        let hwmon1 = tmp.path().join("hwmon/hwmon1");
+        fs::create_dir_all(&hwmon1).unwrap();
+        fs::write(hwmon1.join("name"), "k10temp\n").unwrap();
+        fs::write(hwmon1.join("temp1_label"), "Tctl\n").unwrap();
+        fs::write(hwmon1.join("temp1_input"), "46500\n").unwrap();
+        let temp = read_cpu_temperature_from_roots(
+            &tmp.path().join("hwmon"),
+            &tmp.path().join("thermal"),
+        );
+        assert_eq!(temp, Some(46.5));
+    }
+}
