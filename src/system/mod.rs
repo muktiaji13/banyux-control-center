@@ -3,14 +3,17 @@
 
 pub mod advisories;
 pub mod cpu;
+pub mod health;
 pub mod host;
 pub mod memory;
 pub mod network;
 pub mod process;
 pub mod storage;
 
+use crate::config::HealthThresholds;
 use advisories::{evaluate_advisories, AdvisoryPaths, OverallStatus, SystemAdvisory};
 use cpu::{CpuCollector, CpuSnapshot};
+use health::{evaluate_device_health, DeviceHealthReport};
 use host::{collect_host_summary, HostSummary};
 use memory::{collect_memory, MemorySnapshot};
 use network::{NetworkCollector, NetworkState};
@@ -29,6 +32,16 @@ pub struct DashboardSnapshot {
     pub kernel_tasks: Option<u32>,
     pub advisories: Vec<SystemAdvisory>,
     pub overall: OverallStatus,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceHealthSnapshot {
+    pub sampled_time_hms: String,
+    pub host: HostSummary,
+    pub cpu: CpuSnapshot,
+    pub memory: MemorySnapshot,
+    pub root_storage: Option<RootStorageSnapshot>,
+    pub report: DeviceHealthReport,
 }
 
 pub struct DashboardCollector {
@@ -64,14 +77,8 @@ impl DashboardCollector {
 
         let eval = evaluate_advisories(&cpu, &memory, root_storage.as_ref(), &self.advisory_paths);
 
-        let sampled_time_hms = gtk4::glib::DateTime::now_local()
-            .ok()
-            .and_then(|dt| dt.format("%H:%M:%S").ok())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "--:--:--".to_string());
-
         DashboardSnapshot {
-            sampled_time_hms,
+            sampled_time_hms: current_time_hms(),
             host,
             cpu,
             memory,
@@ -83,6 +90,23 @@ impl DashboardCollector {
         }
     }
 
+    pub fn collect_device_health(&mut self, thresholds: &HealthThresholds) -> DeviceHealthSnapshot {
+        let host = collect_host_summary();
+        let cpu = self.cpu.sample(&mut self.sys);
+        let memory = collect_memory(&mut self.sys);
+        let root_storage = collect_root_storage();
+        let report = evaluate_device_health(&cpu, &memory, root_storage.as_ref(), thresholds);
+
+        DeviceHealthSnapshot {
+            sampled_time_hms: current_time_hms(),
+            host,
+            cpu,
+            memory,
+            root_storage,
+            report,
+        }
+    }
+
     pub fn debug_tracked_process_count(&self) -> usize {
         self.sys.processes().len()
     }
@@ -91,4 +115,12 @@ impl DashboardCollector {
         self.cpu.reset_baseline();
         self.network.reset_baseline();
     }
+}
+
+fn current_time_hms() -> String {
+    gtk4::glib::DateTime::now_local()
+        .ok()
+        .and_then(|dt| dt.format("%H:%M:%S").ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "--:--:--".to_string())
 }

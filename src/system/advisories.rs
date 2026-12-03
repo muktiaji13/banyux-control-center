@@ -81,10 +81,11 @@ pub fn evaluate_advisories(
     root_storage: Option<&RootStorageSnapshot>,
     paths: &AdvisoryPaths,
 ) -> AdvisoryEvaluation {
+    let thresholds = HealthThresholds::default();
     let mut advisories = Vec::new();
 
     if let Some(root) = root_storage {
-        if root.usage_percent >= 95.0 {
+        if root.usage_percent >= thresholds.storage_critical_pct {
             advisories.push(SystemAdvisory {
                 severity: AdvisorySeverity::Critical,
                 title: format!(
@@ -99,7 +100,7 @@ pub fn evaluate_advisories(
                 action_label: "Inspect",
                 target: AdvisoryTarget::StorageAnalyzer,
             });
-        } else if root.usage_percent >= 85.0 {
+        } else if root.usage_percent >= thresholds.storage_warning_pct {
             advisories.push(SystemAdvisory {
                 severity: AdvisorySeverity::Warning,
                 title: format!(
@@ -117,7 +118,7 @@ pub fn evaluate_advisories(
         }
     }
 
-    if memory.usage_percent >= 92.0 {
+    if memory.usage_percent >= thresholds.ram_critical_pct {
         advisories.push(SystemAdvisory {
             severity: AdvisorySeverity::Critical,
             title: format!(
@@ -130,7 +131,7 @@ pub fn evaluate_advisories(
             action_label: "Inspect",
             target: AdvisoryTarget::TaskManager,
         });
-    } else if memory.usage_percent >= 85.0 {
+    } else if memory.usage_percent >= thresholds.ram_warning_pct {
         advisories.push(SystemAdvisory {
             severity: AdvisorySeverity::Warning,
             title: format!(
@@ -145,7 +146,7 @@ pub fn evaluate_advisories(
     }
 
     if let Some(temp) = cpu.temperature_celsius {
-        if temp >= 90.0 {
+        if temp >= thresholds.cpu_temp_critical_c {
             advisories.push(SystemAdvisory {
                 severity: AdvisorySeverity::Critical,
                 title: format!("CPU temperature is critical ({})", format_temp_celsius(temp)),
@@ -155,14 +156,17 @@ pub fn evaluate_advisories(
                 action_label: "Inspect",
                 target: AdvisoryTarget::DeviceHealth,
             });
-        } else if temp >= 80.0 {
+        } else if temp >= thresholds.cpu_temp_warning_c {
             advisories.push(SystemAdvisory {
                 severity: AdvisorySeverity::Warning,
                 title: format!(
                     "CPU temperature is elevated ({})",
                     format_temp_celsius(temp)
                 ),
-                description: "Processor temperature is above 80°C under current load.".to_string(),
+                description: format!(
+                    "Processor temperature is above {:.0}°C under current load.",
+                    thresholds.cpu_temp_warning_c
+                ),
                 action_label: "Inspect",
                 target: AdvisoryTarget::DeviceHealth,
             });
