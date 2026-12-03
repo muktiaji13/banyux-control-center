@@ -1,9 +1,94 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
+pub mod advisories;
 pub mod cpu;
 pub mod host;
 pub mod memory;
 pub mod network;
 pub mod process;
 pub mod storage;
+
+use advisories::{evaluate_advisories, AdvisoryPaths, OverallStatus, SystemAdvisory};
+use cpu::{CpuCollector, CpuSnapshot};
+use host::{collect_host_summary, HostSummary};
+use memory::{collect_memory, MemorySnapshot};
+use network::{NetworkCollector, NetworkState};
+use process::read_kernel_task_count;
+use storage::{collect_root_storage, RootStorageSnapshot};
+use sysinfo::System;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DashboardSnapshot {
+    pub sampled_time_hms: String,
+    pub host: HostSummary,
+    pub cpu: CpuSnapshot,
+    pub memory: MemorySnapshot,
+    pub root_storage: Option<RootStorageSnapshot>,
+    pub network: NetworkState,
+    pub kernel_tasks: Option<u32>,
+    pub advisories: Vec<SystemAdvisory>,
+    pub overall: OverallStatus,
+}
+
+pub struct DashboardCollector {
+    sys: System,
+    cpu: CpuCollector,
+    network: NetworkCollector,
+    advisory_paths: AdvisoryPaths,
+}
+
+impl Default for DashboardCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DashboardCollector {
+    pub fn new() -> Self {
+        Self {
+            sys: System::new(),
+            cpu: CpuCollector::new(),
+            network: NetworkCollector::new(),
+            advisory_paths: AdvisoryPaths::default(),
+        }
+    }
+
+    pub fn collect(&mut self) -> DashboardSnapshot {
+        let host = collect_host_summary();
+        let cpu = self.cpu.sample(&mut self.sys);
+        let memory = collect_memory(&mut self.sys);
+        let root_storage = collect_root_storage();
+        let network = self.network.sample();
+        let kernel_tasks = read_kernel_task_count();
+
+        let eval = evaluate_advisories(
+            &cpu,
+            &memory,
+            root_storage.as_ref(),
+            &self.advisory_paths,
+        );
+
+        let sampled_time_hms = gtk4::glib::DateTime::now_local()
+            .ok()
+            .and_then(|dt| dt.format("%H:%M:%S").ok())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "--:--:--".to_string());
+
+        DashboardSnapshot {
+            sampled_time_hms,
+            host,
+            cpu,
+            memory,
+            root_storage,
+            network,
+            kernel_tasks,
+            advisories: eval.advisories,
+            overall: eval.overall,
+        }
+    }
+
+    pub fn debug_tracked_process_count(&self) -> usize {
+        self.sys.processes().len()
+    }
+}
