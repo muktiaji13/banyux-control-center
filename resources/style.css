@@ -1,0 +1,424 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* BANYUX Control Center — Stitch Native GTK4 Stylesheet */
+
+window.banyux-window {
+    background-color: #111827;
+    color: #F9FAFB;
+    font-family: "Instrument Sans", "Ubuntu", "Inter", "Cantarell", sans-serif;
+    font-size: 14px;
+}
+
+.banyux-canvas {
+    background-color: #111827;
+    color: #F9FAFB;
+}
+
+/* Persistent 220px Left Sidebar */
+.banyux-sidebar {
+    background-color: #0B1220;
+    color: #F9FAFB;
+    border-right: 1px solid #1E293B;
+    padding: 16px;
+}
+
+.brand-logo-box {
+    background-color: #00354A;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    min-width: 32px;
+    min-height: 32px;
+}
+
+.brand-title {
+    font-family: "Red Hat Display", "Ubuntu", "Inter", "Cantarell", sans-serif;
+    font-size: 15px;
+    font-weight: 600;
+    color: #F9FAFB;
+}
+
+.brand-subtitle {
+    font-size: 11px;
+    font-weight: 500;
+    color: #9CA3AF;
+    letter-spacing: 0.2px;
+}
+
+.sidebar-footer {
+    border-top: 1px solid #1E293B;
+    padding-top: 16px;
+}
+
+.sidebar-nav-separator {
+    border-top: 1px solid #1E293B;
+    margin-top: 6px;
+    padding-top: 6px;
+}
+
+button.nav-item {
+    background-image: none;
+    background-color: transparent;
+    color: #9CA3AF;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 8px 12px;
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background-color 100ms ease-out, border-color 100ms ease-out, color 100ms ease-out;
+}
+
+button.nav-item:hover {
+    background-color: #1F2937;
+    color: #F9FAFB;
+}
+
+button.nav-item.active {
+    background-color: #273449;
+    color: #F9FAFB;
+    border-color: #334155;
+}
+
+button.nav-item.active label {
+    color: #F9FAFB;
+}
+
+/* Typography Tokens */
+.headline-lg {
+    font-family: "Red Hat Display", "Ubuntu", "Inter", "Cantarell", sans-serif;
+    font-size: 24px;
+    font-weight: 600;
+    color: #F9FAFB;
+    letter-spacing: -0.25px;
+}
+
+.headline-md {
+    font-family: "Red Hat Display", "Ubuntu", "Inter", "Cantarell", sans-serif;
+    font-size: 18px;
+    font-weight: 600;
+    color: #F9FAFB;
+    letter-spacing: -0.1px;
+}
+
+.title-md {
+    font-size: 15px;
+    font-weight: 600;
+    color: #F9FAFB;
+}
+
+.title-sm {
+    font-size: 13px;
+    font-weight: 600;
+    color: #F9FAFB;
+}
+
+.title-sm-muted {
+    font-size: 13px;
+    font-weight: 600;
+    color: #9CA3AF;
+}
+
+.body-md {
+    font-size: 14px;
+    font-weight: 400;
+    color: #F9FAFB;
+}
+
+.body-sm-muted {
+    font-size: 13px;
+    font-weight: 400;
+    color: #9CA3AF;
+}
+
+.label-lg {
+    font-size: 13px;
+    font-weight: 500;
+    color: #F9FAFB;
+}
+
+.label-md-muted {
+    font-size: 12px;
+    font-weight: 500;
+    color: #9CA3AF;
+    letter-spacing: 0.1px;
+}
+
+.label-sm-muted {
+    font-size: 11px;
+    font-weight: 500;
+    color: #9CA3AF;
+    letter-spacing: 0.2px;
+}
+
+.mono-md {
+    font-family: "Source Code Pro", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+    font-size: 13px;
+    font-weight: 500;
+    color: #F9FAFB;
+}
+
+.mono-md-muted {
+    font-family: "Source Code Pro", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+    font-size: 13px;
+    font-weight: 500;
+    color: #9CA3AF;
+}
+
+.mono-sm {
+    font-family: "Source Code Pro", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
+    font-weight: 400;
+    color: #F9FAFB;
+}
+
+.mono-sm-muted {
+    font-family: "Source Code Pro", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
+    font-weight: 400;
+    color: #9CA3AF;
+}
+
+.tabular-nums {
+    font-variant-numeric: tabular-nums;
+}
+
+.tone-success {
+    color: #22C55E;
+}
+
+.tone-warning {
+    color: #F59E0B;
+}
+
+.tone-danger {
+    color: #EF4444;
+}
+
+.tone-primary {
+    color: #38BDF8;
+}
+
+.tone-muted {
+    color: #9CA3AF;
+}
+
+/* Surfaces, Dividers, and Cards */
+.page-header-bar {
+    border-bottom: 1px solid #1E293B;
+    padding-bottom: 16px;
+}
+
+.surface-card {
+    background-color: #1F2937;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 16px;
+}
+
+.surface-panel {
+    background-color: #1F2937;
+    border: 1px solid #334155;
+    border-radius: 8px;
+}
+
+.panel-header {
+    border-bottom: 1px solid #1E293B;
+    padding: 12px 16px;
+}
+
+.alert-row {
+    padding: 16px;
+    border-bottom: 1px solid #1E293B;
+}
+
+.alert-row-last {
+    padding: 16px;
+}
+
+/* FlowBox Cleanup so GTK FlowBoxChild adds zero extra chrome */
+flowbox.metrics-grid > flowboxchild {
+    padding: 0;
+    margin: 0;
+    background-color: transparent;
+    border: none;
+    outline: none;
+}
+
+/* Buttons & Interactive Cards */
+button.btn-secondary {
+    background-image: none;
+    background-color: #1F2937;
+    color: #F9FAFB;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 8px 12px;
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 500;
+    transition: border-color 100ms ease-out, background-color 100ms ease-out;
+}
+
+button.btn-secondary:hover {
+    border-color: #38BDF8;
+    background-color: #273449;
+}
+
+button.btn-elevated {
+    background-image: none;
+    background-color: #273449;
+    color: #F9FAFB;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 8px 12px;
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 500;
+    transition: border-color 100ms ease-out;
+}
+
+button.btn-elevated:hover {
+    border-color: #38BDF8;
+}
+
+button.btn-link-action {
+    background-image: none;
+    background-color: transparent;
+    color: #38BDF8;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 4px 8px;
+    box-shadow: none;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+button.btn-link-action:hover {
+    background-color: #00354A;
+    color: #C4E7FF;
+}
+
+button.quick-access-card {
+    background-image: none;
+    background-color: #1F2937;
+    color: #F9FAFB;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 12px;
+    box-shadow: none;
+    transition: background-color 100ms ease-out, border-color 100ms ease-out;
+}
+
+button.quick-access-card:hover {
+    background-color: #273449;
+    border-color: #38BDF8;
+}
+
+/* Icon Boxes */
+.icon-box-primary {
+    background-color: #00354A;
+    border-radius: 6px;
+    min-width: 36px;
+    min-height: 36px;
+}
+
+.status-icon-box-healthy {
+    background-color: #003915;
+    border-radius: 6px;
+    min-width: 40px;
+    min-height: 40px;
+}
+
+.status-icon-box-warning {
+    background-color: #472A00;
+    border-radius: 6px;
+    min-width: 40px;
+    min-height: 40px;
+}
+
+.status-icon-box-danger {
+    background-color: #68000A;
+    border-radius: 6px;
+    min-width: 40px;
+    min-height: 40px;
+}
+
+/* Semantic Status Badges */
+.status-badge {
+    border-radius: 4px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 500;
+}
+
+.badge-success {
+    background-color: #003915;
+    color: #6BFF8F;
+}
+
+.badge-warning {
+    background-color: #472A00;
+    color: #FFDDB8;
+}
+
+.badge-danger {
+    background-color: #68000A;
+    color: #FFDAD7;
+}
+
+.badge-info {
+    background-color: #00354A;
+    color: #C4E7FF;
+}
+
+.badge-muted {
+    background-color: #273449;
+    color: #9CA3AF;
+}
+
+.badge-dot {
+    min-width: 6px;
+    min-height: 6px;
+    border-radius: 9999px;
+}
+
+.dot-success {
+    background-color: #22C55E;
+}
+
+.dot-warning {
+    background-color: #F59E0B;
+}
+
+.dot-danger {
+    background-color: #EF4444;
+}
+
+.dot-info {
+    background-color: #38BDF8;
+}
+
+.dot-muted {
+    background-color: #9CA3AF;
+}
+
+/* Metric ProgressBars */
+progressbar.metric-bar > trough {
+    background-color: #111827;
+    border-radius: 9999px;
+    min-height: 6px;
+    border: none;
+}
+
+progressbar.metric-bar > trough > progress {
+    background-color: #38BDF8;
+    border-radius: 9999px;
+    min-height: 6px;
+    border: none;
+}
+
+progressbar.metric-bar.bar-warning > trough > progress {
+    background-color: #F59E0B;
+}
+
+progressbar.metric-bar.bar-danger > trough > progress {
+    background-color: #EF4444;
+}
