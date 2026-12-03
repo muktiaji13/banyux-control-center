@@ -4,14 +4,15 @@
 use crate::config::{AppConfig, HealthThresholds, APP_NAME, CPU_WARMUP_MS};
 use crate::system::current_time_hms;
 use crate::system::host::{collect_host_summary, HostSummary};
+use crate::system::network_monitor::{NetworkMonitorSnapshot, NetworkMonitorWorker};
 use crate::system::process::ProcessRefreshWorker;
 use crate::system::storage::collect_mounted_volumes;
 use crate::system::storage_scan::{ScanOptions, ScanWorkerEvent, StorageScanWorker};
 use crate::system::DashboardCollector;
 use crate::ui::pages::{
-    backup_recovery, dashboard::DashboardPage, device_health::DeviceHealthPage, network_monitor,
-    settings, startup_manager, storage_analyzer::StorageAnalyzerPage, system_care,
-    task_manager::TaskManagerPage,
+    backup_recovery, dashboard::DashboardPage, device_health::DeviceHealthPage,
+    network_monitor::NetworkMonitorPage, settings, startup_manager,
+    storage_analyzer::StorageAnalyzerPage, system_care, task_manager::TaskManagerPage,
 };
 use crate::ui::sidebar::SidebarView;
 use crate::ui::{load_css_provider, PageId};
@@ -51,15 +52,25 @@ impl Drop for ActiveTimers {
     }
 }
 
+struct NetControlState {
+    live_enabled: bool,
+    interval_secs: u32,
+}
+
 struct LazyPageRegistry {
     host: HostSummary,
     thresholds: HealthThresholds,
     collector: Rc<RefCell<DashboardCollector>>,
     proc_worker: Rc<ProcessRefreshWorker>,
     storage_worker: Rc<StorageScanWorker>,
+    net_worker: Rc<NetworkMonitorWorker>,
+    net_ctrl: Rc<RefCell<NetControlState>>,
+    timers_weak: Weak<RefCell<ActiveTimers>>,
+    stack_weak: glib::WeakRef<gtk4::Stack>,
     device_health: Rc<RefCell<Option<DeviceHealthPage>>>,
     task_manager: Rc<RefCell<Option<TaskManagerPage>>>,
     storage_analyzer: Rc<RefCell<Option<StorageAnalyzerPage>>>,
+    network_monitor: Rc<RefCell<Option<NetworkMonitorPage>>>,
     containers: HashMap<PageId, gtk4::Box>,
     built: HashMap<PageId, bool>,
 }
@@ -164,7 +175,100 @@ impl LazyPageRegistry {
                 slot_box.append(sa_page.widget());
                 *self.storage_analyzer.borrow_mut() = Some(sa_page);
             }
-            PageId::NetworkMonitor => slot_box.append(&network_monitor::build_page()),
+            PageId::NetworkMonitor => {
+                let init_iv = self.net_ctrl.borrow().interval_secs;
+                let init_live = self.net_ctrl.borrow().live_enabled;
+
+                let wk_ref = Rc::downgrade(&self.net_worker);
+                let nm_ref = Rc::downgrade(&self.network_monitor);
+                let on_refresh: Rc<dyn Fn()> = Rc::new(move || {
+                    let Some(worker) = wk_ref.upgrade() else {
+                        return;
+                    };
+                    if let Some(nm_rc) = nm_ref.upgrade() {
+                        if let Some(p) = nm_rc.borrow().as_ref() {
+                            p.set_refreshing(true);
+                        }
+                    }
+                    let mut ep = worker.active_epoch();
+                    if ep == 0 {
+                        ep = worker.activate_new_epoch();
+                    }
+                    worker.request_refresh(ep);
+                });
+
+                let wk_live = Rc::downgrade(&self.net_worker);
+                let nm_live = Rc::downgrade(&self.network_monitor);
+                let ctrl_live = Rc::downgrade(&self.net_ctrl);
+                let timers_live = self.timers_weak.clone();
+                let stack_live = self.stack_weak.clone();
+                let on_toggle_live: Rc<dyn Fn(bool)> = Rc::new(move |enabled| {
+                    let Some(ctrl_rc) = ctrl_live.upgrade() else {
+                        return;
+                    };
+                    let iv = {
+                        let mut c = ctrl_rc.borrow_mut();
+                        c.live_enabled = enabled;
+                        c.interval_secs
+                    };
+                    let on_net_page = stack_live
+                        .upgrade()
+                        .and_then(|s| s.visible_child_name())
+                        .and_then(|n| PageId::from_stack_name(&n))
+                        == Some(PageId::NetworkMonitor);
+                    if !on_net_page {
+                        return;
+                    }
+                    if let (Some(timers_rc), Some(worker)) =
+                        (timers_live.upgrade(), wk_live.upgrade())
+                    {
+                        if enabled {
+                            if let Some(nm_rc) = nm_live.upgrade() {
+                                activate_network_monitoring(&timers_rc, &worker, &nm_rc, iv);
+                            }
+                        } else {
+                            timers_rc.borrow_mut().stop_all();
+                            worker.deactivate_and_reset();
+                        }
+                    }
+                });
+
+                let wk_iv = Rc::downgrade(&self.net_worker);
+                let nm_iv = Rc::downgrade(&self.network_monitor);
+                let ctrl_iv = Rc::downgrade(&self.net_ctrl);
+                let timers_iv = self.timers_weak.clone();
+                let stack_iv = self.stack_weak.clone();
+                let on_change_iv: Rc<dyn Fn(u32)> = Rc::new(move |secs| {
+                    let Some(ctrl_rc) = ctrl_iv.upgrade() else {
+                        return;
+                    };
+                    let is_live = {
+                        let mut c = ctrl_rc.borrow_mut();
+                        c.interval_secs = secs;
+                        c.live_enabled
+                    };
+                    let on_net_page = stack_iv
+                        .upgrade()
+                        .and_then(|s| s.visible_child_name())
+                        .and_then(|n| PageId::from_stack_name(&n))
+                        == Some(PageId::NetworkMonitor);
+                    if on_net_page && is_live {
+                        if let (Some(timers_rc), Some(worker), Some(nm_rc)) =
+                            (timers_iv.upgrade(), wk_iv.upgrade(), nm_iv.upgrade())
+                        {
+                            reschedule_network_monitoring(&timers_rc, &worker, &nm_rc, secs);
+                        }
+                    }
+                });
+
+                let nm_page =
+                    NetworkMonitorPage::new(init_iv, on_refresh, on_toggle_live, on_change_iv);
+                if !init_live {
+                    nm_page.sync_live_monitoring_ui(false);
+                }
+                slot_box.append(nm_page.widget());
+                *self.network_monitor.borrow_mut() = Some(nm_page);
+            }
             PageId::StartupManager => slot_box.append(&startup_manager::build_page()),
             PageId::SystemCare => slot_box.append(&system_care::build_page()),
             PageId::BackupRecovery => slot_box.append(&backup_recovery::build_page()),
@@ -183,7 +287,10 @@ pub struct BanyuxShell {
     timers: Rc<RefCell<ActiveTimers>>,
     proc_worker: Rc<ProcessRefreshWorker>,
     storage_worker: Rc<StorageScanWorker>,
+    net_worker: Rc<NetworkMonitorWorker>,
+    net_ctrl: Rc<RefCell<NetControlState>>,
     storage_analyzer_slot: Rc<RefCell<Option<StorageAnalyzerPage>>>,
+    network_monitor_slot: Rc<RefCell<Option<NetworkMonitorPage>>>,
 }
 
 impl BanyuxShell {
@@ -218,6 +325,12 @@ impl BanyuxShell {
         let task_manager_slot: Rc<RefCell<Option<TaskManagerPage>>> = Rc::new(RefCell::new(None));
         let storage_analyzer_slot: Rc<RefCell<Option<StorageAnalyzerPage>>> =
             Rc::new(RefCell::new(None));
+        let network_monitor_slot: Rc<RefCell<Option<NetworkMonitorPage>>> =
+            Rc::new(RefCell::new(None));
+        let net_ctrl = Rc::new(RefCell::new(NetControlState {
+            live_enabled: true,
+            interval_secs: config.refresh.network_monitor_secs.max(1),
+        }));
 
         // Non-blocking Task Manager worker marshaling snapshots onto GTK main thread
         let tm_for_worker = Rc::downgrade(&task_manager_slot);
@@ -245,6 +358,19 @@ impl BanyuxShell {
 
         let sa_drain_id =
             register_storage_receiver(Rc::downgrade(&storage_worker), sa_for_worker, sa_rx);
+
+        // Non-blocking Network Monitor worker marshaling snapshots onto GTK main thread
+        let nm_for_worker = Rc::downgrade(&network_monitor_slot);
+        let (nm_tx, nm_rx) = std::sync::mpsc::channel::<(u64, NetworkMonitorSnapshot)>();
+        let nm_rx = Rc::new(RefCell::new(nm_rx));
+
+        let net_worker = Rc::new(NetworkMonitorWorker::new(move |epoch, snap| {
+            let _ = nm_tx.send((epoch, snap));
+            glib::MainContext::default().invoke(dispatch_pending_worker_snapshots);
+        }));
+
+        let nm_drain_id =
+            register_network_receiver(Rc::downgrade(&net_worker), nm_for_worker, nm_rx);
 
         let collector_dash_manual = collector.clone();
         let dash_manual = Rc::downgrade(&dashboard_slot);
@@ -283,9 +409,14 @@ impl BanyuxShell {
             collector: collector.clone(),
             proc_worker: proc_worker.clone(),
             storage_worker: storage_worker.clone(),
+            net_worker: net_worker.clone(),
+            net_ctrl: net_ctrl.clone(),
+            timers_weak: Rc::downgrade(&timers),
+            stack_weak: stack.downgrade(),
             device_health: device_health_slot.clone(),
             task_manager: task_manager_slot.clone(),
             storage_analyzer: storage_analyzer_slot.clone(),
+            network_monitor: network_monitor_slot.clone(),
             containers,
             built,
         }));
@@ -310,16 +441,19 @@ impl BanyuxShell {
         let collector_for_notify = collector.clone();
         let worker_for_notify = proc_worker.clone();
         let storage_worker_for_notify = storage_worker.clone();
+        let net_worker_for_notify = net_worker.clone();
+        let net_ctrl_for_notify = net_ctrl.clone();
         let dash_for_notify = dashboard_slot.clone();
         let dh_for_notify = device_health_slot;
         let tm_for_notify = task_manager_slot;
         let sa_for_notify = storage_analyzer_slot.clone();
+        let nm_for_notify = network_monitor_slot.clone();
         let dashboard_interval = config.refresh.dashboard_secs.max(1);
         let device_health_interval = config.refresh.device_health_secs.max(1);
         let task_manager_interval = config.refresh.task_manager_secs.max(1);
 
         stack.connect_visible_child_name_notify(move |stk| {
-            let _keep_drain_registration = (&drain_id, &sa_drain_id);
+            let _keep_drain_registration = (&drain_id, &sa_drain_id, &nm_drain_id);
             let Some(timers_rc) = timers_weak.upgrade() else {
                 return;
             };
@@ -343,6 +477,9 @@ impl BanyuxShell {
                         sa.mark_scan_cancelled();
                     }
                 }
+            }
+            if active != PageId::NetworkMonitor {
+                net_worker_for_notify.deactivate_and_reset();
             }
 
             match active {
@@ -369,6 +506,20 @@ impl BanyuxShell {
                     // Refresh volume overview via lightweight statvfs only; never auto-start a filesystem scan.
                     refresh_storage_volumes_once(&sa_for_notify);
                 }
+                PageId::NetworkMonitor => {
+                    let (live, iv) = {
+                        let c = net_ctrl_for_notify.borrow();
+                        (c.live_enabled, c.interval_secs)
+                    };
+                    if live {
+                        activate_network_monitoring(
+                            &timers_rc,
+                            &net_worker_for_notify,
+                            &nm_for_notify,
+                            iv,
+                        );
+                    }
+                }
                 _ => {}
             }
         });
@@ -385,7 +536,10 @@ impl BanyuxShell {
             timers,
             proc_worker,
             storage_worker,
+            net_worker,
+            net_ctrl,
             storage_analyzer_slot,
+            network_monitor_slot,
         }
     }
 
@@ -413,6 +567,58 @@ impl BanyuxShell {
         self.storage_worker.is_worker_spawned()
     }
 
+    pub fn is_network_worker_spawned(&self) -> bool {
+        self.net_worker.is_worker_spawned()
+    }
+
+    pub fn set_network_live_monitoring(&self, enabled: bool) {
+        let iv = {
+            let mut c = self.net_ctrl.borrow_mut();
+            c.live_enabled = enabled;
+            c.interval_secs
+        };
+        if let Some(page) = self.network_monitor_slot.borrow().as_ref() {
+            page.sync_live_monitoring_ui(enabled);
+        }
+        if self.active_page() == PageId::NetworkMonitor {
+            if enabled {
+                activate_network_monitoring(
+                    &self.timers,
+                    &self.net_worker,
+                    &self.network_monitor_slot,
+                    iv,
+                );
+            } else {
+                self.timers.borrow_mut().stop_all();
+                self.net_worker.deactivate_and_reset();
+            }
+        }
+    }
+
+    pub fn set_network_interval_secs(&self, secs: u32) {
+        let clamped = match secs {
+            1 => 1,
+            5 => 5,
+            _ => 2,
+        };
+        let is_live = {
+            let mut c = self.net_ctrl.borrow_mut();
+            c.interval_secs = clamped;
+            c.live_enabled
+        };
+        if let Some(page) = self.network_monitor_slot.borrow().as_ref() {
+            page.sync_interval_secs_ui(clamped);
+        }
+        if self.active_page() == PageId::NetworkMonitor && is_live {
+            reschedule_network_monitoring(
+                &self.timers,
+                &self.net_worker,
+                &self.network_monitor_slot,
+                clamped,
+            );
+        }
+    }
+
     pub fn start_storage_scan_for_path(&self, target: std::path::PathBuf) {
         self.navigate_to(PageId::StorageAnalyzer);
         let scan_id = self
@@ -427,6 +633,7 @@ impl BanyuxShell {
         self.timers.borrow_mut().stop_all();
         self.proc_worker.deactivate_and_reset();
         self.storage_worker.clear_active_scan();
+        self.net_worker.deactivate_and_reset();
     }
 
     pub fn debug_weak_stack(&self) -> glib::WeakRef<gtk4::Stack> {
@@ -542,6 +749,45 @@ fn register_storage_receiver(
                     page.handle_worker_event(cur_id, fin);
                 } else if let Some(prog) = latest_progress {
                     page.handle_worker_event(cur_id, prog);
+                }
+            }),
+        );
+    });
+
+    DrainGuard(id)
+}
+
+fn register_network_receiver(
+    worker_weak: Weak<NetworkMonitorWorker>,
+    nm_weak: Weak<RefCell<Option<NetworkMonitorPage>>>,
+    rx: Rc<RefCell<std::sync::mpsc::Receiver<(u64, NetworkMonitorSnapshot)>>>,
+) -> DrainGuard {
+    let id = next_drain_handler_id();
+
+    DRAIN_HANDLERS.with(|map| {
+        map.borrow_mut().insert(
+            id,
+            Rc::new(move || {
+                let Some(worker) = worker_weak.upgrade() else {
+                    while rx.borrow().try_recv().is_ok() {}
+                    return;
+                };
+                let cur_epoch = worker.active_epoch();
+                let mut latest = None;
+                {
+                    let rx_guard = rx.borrow();
+                    while let Ok((epoch, snap)) = rx_guard.try_recv() {
+                        if cur_epoch != 0 && epoch == cur_epoch {
+                            latest = Some(snap);
+                        }
+                    }
+                }
+                if let Some(snap) = latest {
+                    if let Some(nm_rc) = nm_weak.upgrade() {
+                        if let Some(page) = nm_rc.borrow().as_ref() {
+                            page.apply_snapshot(snap);
+                        }
+                    }
                 }
             }),
         );
@@ -685,6 +931,58 @@ fn activate_task_manager_monitoring(
     );
 }
 
+fn activate_network_monitoring(
+    timers: &Rc<RefCell<ActiveTimers>>,
+    worker: &Rc<NetworkMonitorWorker>,
+    network_monitor: &Rc<RefCell<Option<NetworkMonitorPage>>>,
+    interval_secs: u32,
+) {
+    let epoch = worker.activate_new_epoch();
+    schedule_network_for_epoch(timers, worker, network_monitor, epoch, interval_secs);
+}
+
+fn reschedule_network_monitoring(
+    timers: &Rc<RefCell<ActiveTimers>>,
+    worker: &Rc<NetworkMonitorWorker>,
+    network_monitor: &Rc<RefCell<Option<NetworkMonitorPage>>>,
+    interval_secs: u32,
+) {
+    let mut epoch = worker.active_epoch();
+    if epoch == 0 {
+        epoch = worker.activate_new_epoch();
+    }
+    schedule_network_for_epoch(timers, worker, network_monitor, epoch, interval_secs);
+}
+
+fn schedule_network_for_epoch(
+    timers: &Rc<RefCell<ActiveTimers>>,
+    worker: &Rc<NetworkMonitorWorker>,
+    network_monitor: &Rc<RefCell<Option<NetworkMonitorPage>>>,
+    epoch: u64,
+    interval_secs: u32,
+) {
+    let wk = Rc::downgrade(worker);
+    let nm = Rc::downgrade(network_monitor);
+    schedule_page_timers(
+        timers,
+        interval_secs,
+        Rc::new(move || {
+            let Some(worker_rc) = wk.upgrade() else {
+                return;
+            };
+            if worker_rc.active_epoch() != epoch {
+                return;
+            }
+            if let Some(nm_rc) = nm.upgrade() {
+                if let Some(page) = nm_rc.borrow().as_ref() {
+                    page.set_refreshing(true);
+                }
+            }
+            worker_rc.request_refresh(epoch);
+        }),
+    );
+}
+
 static CSS_INSTALLED: Once = Once::new();
 
 fn ensure_display_stylesheet() {
@@ -725,6 +1023,9 @@ pub fn build_application_window(
         if let Some(page) = PageId::from_stack_name(initial.trim()) {
             shell.navigate_to(page);
         }
+    }
+    if std::env::var("BANYUX_NET_PAUSED").ok().as_deref() == Some("1") {
+        shell.set_network_live_monitoring(false);
     }
     if let Ok(scan_path) = std::env::var("BANYUX_SA_SCAN_PATH") {
         let trimmed = scan_path.trim();

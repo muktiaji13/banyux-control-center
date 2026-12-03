@@ -793,3 +793,59 @@ button.sa-open-btn:hover {
     font-weight: 500;
     color: #9CA3AF;
 }
+
+/* Stage 5: Network Monitor Controls, Cairo Chart Canvas & Details */
+.nm-chart-frame {
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 6px;
+    padding: 2px;
+}
+
+.nm-legend-rx {
+    background-color: #38BDF8;
+    min-width: 12px;
+    min-height: 3px;
+    border-radius: 2px;
+}
+
+.nm-legend-tx {
+    background-color: #22C55E;
+    min-width: 12px;
+    min-height: 3px;
+    border-radius: 2px;
+}
+
+button.nm-live-btn {
+    background-image: none;
+    background-color: #1F2937;
+    color: #9CA3AF;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 5px 12px;
+    box-shadow: none;
+    font-size: 12px;
+    font-weight: 600;
+    transition: background-color 100ms ease-out, border-color 100ms ease-out, color 100ms ease-out;
+}
+
+button.nm-live-btn label {
+    color: inherit;
+}
+
+button.nm-live-btn:hover {
+    border-color: #38BDF8;
+    color: #F9FAFB;
+}
+
+button.nm-live-btn.active {
+    background-color: #003915;
+    border-color: #22C55E;
+    color: #6BFF8F;
+}
+
+.nm-detail-row {
+    border-bottom: 1px solid #1E293B;
+    padding-top: 5px;
+    padding-bottom: 5px;
+}

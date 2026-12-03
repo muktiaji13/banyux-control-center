@@ -34,8 +34,9 @@ fn main() {
     verify_device_health_page_in_place_updates();
     verify_task_manager_page_sorting_filtering_and_inspector();
     verify_storage_analyzer_volumes_explorer_large_files_and_scan_lifecycle();
+    verify_network_monitor_interfaces_selection_fallback_chart_and_controls();
     verify_dashboard_and_page_scoped_timers();
-    println!("gtk_lifecycle: all Stage 0–4 GTK4 UI, virtualization, and lifecycle checks ok");
+    println!("gtk_lifecycle: all Stage 0–5 GTK4 UI, virtualization, and lifecycle checks ok");
 }
 
 fn verify_stylesheet_and_icons() {
@@ -75,13 +76,12 @@ fn verify_sidebar_and_placeholders() {
     sidebar.set_active(PageId::Dashboard);
 
     let placeholders = [
-        network_monitor::build_page(),
         startup_manager::build_page(),
         system_care::build_page(),
         backup_recovery::build_page(),
         settings::build_page(),
     ];
-    assert_eq!(placeholders.len(), 5);
+    assert_eq!(placeholders.len(), 4);
 }
 
 fn verify_device_health_page_in_place_updates() {
@@ -710,6 +710,272 @@ fn verify_storage_analyzer_volumes_explorer_large_files_and_scan_lifecycle() {
     );
 }
 
+fn verify_network_monitor_interfaces_selection_fallback_chart_and_controls() {
+    use banyux_control_center::system::network_monitor::{
+        AdminState, DevCounters, DnsConfig, InterfaceAssessment, InterfaceKind, InterfaceLocality,
+        InterfaceSnapshot, InternetReachability, IpConfigState, LinkState, NetworkMonitorSnapshot,
+        RouteEntry, SystemConnectivity, ThroughputState, TrafficPoint,
+    };
+
+    let last_live = Rc::new(Cell::new(true));
+    let last_interval = Rc::new(Cell::new(2u32));
+    let live_cb = last_live.clone();
+    let iv_cb = last_interval.clone();
+
+    let page = network_monitor::NetworkMonitorPage::new(
+        2,
+        Rc::new(|| {}),
+        Rc::new(move |on| live_cb.set(on)),
+        Rc::new(move |secs| iv_cb.set(secs)),
+    );
+
+    let mk_iface = |name: &str,
+                    kind: InterfaceKind,
+                    loc: InterfaceLocality,
+                    routed: bool,
+                    rx_bps: u64,
+                    tx_bps: u64| InterfaceSnapshot {
+        name: name.to_string(),
+        kind,
+        locality: loc,
+        admin_state: AdminState::Up,
+        link_state: if kind == InterfaceKind::Loopback {
+            LinkState::Loopback
+        } else {
+            LinkState::Connected
+        },
+        operstate_raw: "up".to_string(),
+        mac_address: (kind != InterfaceKind::Loopback).then(|| "A4:5E:60:C1:8B:09".to_string()),
+        mtu: Some(1500),
+        speed_mbps: (kind == InterfaceKind::Ethernet).then_some(1000),
+        driver: (loc == InterfaceLocality::Physical).then(|| "iwlwifi".to_string()),
+        ipv4_addrs: vec![if routed {
+            "192.168.1.42/24".to_string()
+        } else {
+            "10.0.0.8/24".to_string()
+        }],
+        ipv6_addrs: vec!["fe80::1/64".to_string()],
+        default_gateway: routed.then(|| "192.168.1.1".to_string()),
+        routes: vec![],
+        counters: Some(DevCounters {
+            rx_bytes: 50_000_000,
+            rx_packets: 42_000,
+            rx_errs: 0,
+            rx_drop: 0,
+            tx_bytes: 12_000_000,
+            tx_packets: 18_000,
+            tx_errs: 0,
+            tx_drop: 0,
+        }),
+        throughput: ThroughputState::Active {
+            rx_bytes_per_sec: rx_bps,
+            tx_bytes_per_sec: tx_bps,
+            rx_packets_per_sec: 120,
+            tx_packets_per_sec: 45,
+        },
+        history: (0..30)
+            .map(|i| TrafficPoint {
+                rx_bytes_per_sec: rx_bps / 2 + i * 1024,
+                tx_bytes_per_sec: tx_bps / 2 + i * 512,
+            })
+            .collect(),
+        peak_rx_bps: rx_bps,
+        peak_tx_bps: tx_bps,
+        assessment: InterfaceAssessment {
+            interface_up: true,
+            link_connected: true,
+            ip_state: IpConfigState::GlobalAddressing,
+            default_route_present: routed,
+            internet_reachability: if routed {
+                InternetReachability::NotVerifiedPassive
+            } else {
+                InternetReachability::NoDefaultRoute
+            },
+        },
+    };
+
+    let snap1 = NetworkMonitorSnapshot {
+        sampled_time_hms: "18:20:00".to_string(),
+        connectivity: SystemConnectivity::RoutedActive,
+        primary_iface: Some("wlp2s0".to_string()),
+        default_route: Some(RouteEntry {
+            iface: "wlp2s0".to_string(),
+            destination: "0.0.0.0/0".to_string(),
+            gateway: Some("192.168.1.1".to_string()),
+            metric: 600,
+            is_default: true,
+            is_ipv6: false,
+        }),
+        dns: DnsConfig {
+            nameservers: vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()],
+            search_domains: vec!["banyux.local".to_string()],
+            uses_systemd_stub: true,
+        },
+        interfaces: vec![
+            mk_iface(
+                "wlp2s0",
+                InterfaceKind::Wifi,
+                InterfaceLocality::Physical,
+                true,
+                1_488_978,
+                245_760,
+            ),
+            mk_iface(
+                "usb0",
+                InterfaceKind::Ethernet,
+                InterfaceLocality::Physical,
+                false,
+                40_960,
+                10_240,
+            ),
+            mk_iface(
+                "lo",
+                InterfaceKind::Loopback,
+                InterfaceLocality::Virtual,
+                false,
+                0,
+                0,
+            ),
+        ],
+    };
+
+    page.apply_snapshot(snap1);
+    assert_eq!(page.selected_iface_name().as_deref(), Some("wlp2s0"));
+    assert_eq!(page.connectivity_badge_text(), "Routed Network Active");
+    assert!(page.reachability_text().contains("passive"));
+    assert_eq!(page.download_rate_text(), "1.42 MB/s");
+    assert_eq!(page.upload_rate_text(), "240 KB/s");
+
+    // Switch live view to usb0 (local-only, no default route)
+    assert!(page.select_interface("usb0"));
+    assert_eq!(page.selected_iface_name().as_deref(), Some("usb0"));
+    assert!(page.reachability_text().contains("no default route"));
+    assert_eq!(page.download_rate_text(), "40 KB/s");
+
+    // usb0 disappears on next snapshot -> selection falls back cleanly to primary wlp2s0
+    let snap2 = NetworkMonitorSnapshot {
+        sampled_time_hms: "18:20:02".to_string(),
+        connectivity: SystemConnectivity::RoutedActive,
+        primary_iface: Some("wlp2s0".to_string()),
+        default_route: None,
+        dns: DnsConfig::default(),
+        interfaces: vec![
+            mk_iface(
+                "wlp2s0",
+                InterfaceKind::Wifi,
+                InterfaceLocality::Physical,
+                true,
+                512_000,
+                128_000,
+            ),
+            mk_iface(
+                "lo",
+                InterfaceKind::Loopback,
+                InterfaceLocality::Virtual,
+                false,
+                0,
+                0,
+            ),
+        ],
+    };
+    page.apply_snapshot(snap2);
+    assert_eq!(page.selected_iface_name().as_deref(), Some("wlp2s0"));
+
+    // Controls: Live Monitoring toggle & Sampling Interval
+    page.set_live_monitoring(false);
+    assert!(!last_live.get());
+    assert!(page.sampling_status_text().contains("Paused"));
+    page.set_interval_secs(5);
+    assert_eq!(last_interval.get(), 5);
+
+    // Realized 1280x800 GTK4 window performance + Cairo graph draw + 32-interface scroll recycling
+    let perf_page = network_monitor::NetworkMonitorPage::new(
+        2,
+        Rc::new(|| {}),
+        Rc::new(|_| {}),
+        Rc::new(|_| {}),
+    );
+    let win = gtk4::Window::builder()
+        .default_width(1280)
+        .default_height(800)
+        .child(perf_page.widget())
+        .build();
+    win.present();
+    let ctx = glib::MainContext::default();
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+
+    let many_a: Vec<InterfaceSnapshot> = (0..32u32)
+        .map(|i| {
+            mk_iface(
+                &format!("veth_{i:02}"),
+                InterfaceKind::Virtual,
+                InterfaceLocality::Virtual,
+                i == 0,
+                (i as u64 + 1) * 8192,
+                (i as u64 + 1) * 4096,
+            )
+        })
+        .collect();
+    let many_b: Vec<InterfaceSnapshot> = (0..32u32)
+        .map(|i| {
+            mk_iface(
+                &format!("veth_{i:02}"),
+                InterfaceKind::Virtual,
+                InterfaceLocality::Virtual,
+                i == 0,
+                (32 - i as u64) * 16384,
+                (32 - i as u64) * 4096,
+            )
+        })
+        .collect();
+
+    perf_page.apply_snapshot(NetworkMonitorSnapshot {
+        sampled_time_hms: "18:25:00".to_string(),
+        connectivity: SystemConnectivity::RoutedActive,
+        primary_iface: Some("veth_00".to_string()),
+        default_route: None,
+        dns: DnsConfig::default(),
+        interfaces: many_a,
+    });
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+
+    let t_refresh = Instant::now();
+    perf_page.apply_snapshot(NetworkMonitorSnapshot {
+        sampled_time_hms: "18:25:02".to_string(),
+        connectivity: SystemConnectivity::RoutedActive,
+        primary_iface: Some("veth_00".to_string()),
+        default_route: None,
+        dns: DnsConfig::default(),
+        interfaces: many_b,
+    });
+    let elapsed_ms = t_refresh.elapsed().as_secs_f64() * 1000.0;
+
+    perf_page.scroll_interfaces_to_bottom_for_test();
+    for _ in 0..10 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    let tail_ifaces = perf_page.bound_iface_row_names_for_test();
+    assert!(
+        tail_ifaces.iter().any(|n| n == "veth_31"),
+        "expected scrolled interface ListView to hydrate tail veth_31, got {tail_ifaces:?}"
+    );
+    win.close();
+    assert!(
+        elapsed_ms < 25.0,
+        "32-interface NetworkMonitor UI refresh stalled main thread for {elapsed_ms:.2} ms (must be < 25 ms)"
+    );
+}
+
 fn verify_dashboard_and_page_scoped_timers() {
     let shell = BanyuxShell::new(AppConfig::default());
     assert_eq!(shell.active_page(), PageId::Dashboard);
@@ -754,10 +1020,26 @@ fn verify_dashboard_and_page_scoped_timers() {
     assert_eq!(shell.active_page(), PageId::TaskManager);
     assert_eq!(shell.active_timer_count(), 2);
 
-    // Switching to Settings also keeps 0 active timers
+    // Switching to NetworkMonitor starts warmup + periodic timers, supports pause/interval, and cleans up on exit
+    assert!(!shell.is_network_worker_spawned());
+    shell.navigate_to(PageId::NetworkMonitor);
+    assert_eq!(shell.active_page(), PageId::NetworkMonitor);
+    assert_eq!(shell.active_timer_count(), 2);
+
+    shell.set_network_live_monitoring(false);
+    assert_eq!(shell.active_timer_count(), 0);
+    assert!(!shell.is_network_worker_spawned());
+
+    shell.set_network_live_monitoring(true);
+    assert_eq!(shell.active_timer_count(), 2);
+    shell.set_network_interval_secs(5);
+    assert_eq!(shell.active_timer_count(), 2);
+
+    // Switching to Settings stops all NetworkMonitor timers and exits the network worker
     shell.navigate_to(PageId::Settings);
     assert_eq!(shell.active_page(), PageId::Settings);
     assert_eq!(shell.active_timer_count(), 0);
+    assert!(!shell.is_network_worker_spawned());
 
     // Re-entering DeviceHealth restarts warmup + periodic timers cleanly
     shell.navigate_to(PageId::DeviceHealth);
@@ -769,10 +1051,11 @@ fn verify_dashboard_and_page_scoped_timers() {
     shell.shutdown();
     assert_eq!(shell.active_timer_count(), 0);
 
-    // Dropping BanyuxShell after visiting TaskManager and StorageAnalyzer without explicit shutdown() must release GtkStack
+    // Dropping BanyuxShell after visiting TaskManager, StorageAnalyzer, and NetworkMonitor without explicit shutdown() must release GtkStack
     let leak_probe_shell = BanyuxShell::new(AppConfig::default());
     leak_probe_shell.navigate_to(PageId::TaskManager);
     leak_probe_shell.navigate_to(PageId::StorageAnalyzer);
+    leak_probe_shell.navigate_to(PageId::NetworkMonitor);
     let weak_stack = leak_probe_shell.debug_weak_stack();
     drop(leak_probe_shell);
     while ctx.iteration(false) {}
