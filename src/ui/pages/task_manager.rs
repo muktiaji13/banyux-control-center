@@ -37,7 +37,7 @@ struct RenderedRowState {
     cpu_calibrated: bool,
     cpu_tenths: i32,
     cpu_tone: u8,
-    mem_kib: u64,
+    memory_bytes: u64,
     mem_pct_tenths: u16,
     mem_tier: ProcessMemoryTier,
     state: ProcessState,
@@ -763,30 +763,30 @@ impl TaskManagerInner {
             self.syncing_model.set(false);
         }
 
-        self.refresh_bound_rows_in_place();
-
         if reset_scroll {
             self.table_scroll.vadjustment().set_value(0.0);
         }
+
+        self.refresh_bound_rows_in_place();
 
         self.update_inspector();
     }
 
     fn visible_slot_window(&self, total_len: usize) -> std::ops::Range<usize> {
-        if total_len <= 36 {
+        if total_len <= 64 {
             return 0..total_len;
         }
         let vadj = self.table_scroll.vadjustment();
         let upper = vadj.upper();
         let page = vadj.page_size();
         if upper <= 1.0 || page <= 1.0 {
-            return 0..total_len.min(32);
+            return 0..total_len.min(64);
         }
         let val = vadj.value().max(0.0);
         let first = ((val / upper) * (total_len as f64)).floor() as usize;
-        let span = (((page / upper) * (total_len as f64)).ceil() as usize).max(16);
-        let start = first.saturating_sub(6);
-        let end = (first + span + 10).min(total_len);
+        let span = (((page / upper) * (total_len as f64)).ceil() as usize).max(20);
+        let start = first.saturating_sub(14);
+        let end = (first + span + 22).min(total_len);
         start..end
     }
 
@@ -1315,8 +1315,25 @@ fn wire_controls(
     end_proc_btn: &gtk4::Button,
     table_scroll: &gtk4::ScrolledWindow,
 ) {
+    let vadj = table_scroll.vadjustment();
     let w = Rc::downgrade(inner);
-    table_scroll.vadjustment().connect_value_changed(move |_| {
+    vadj.connect_value_changed(move |_| {
+        if let Some(rc) = w.upgrade() {
+            if !rc.syncing_model.get() {
+                rc.refresh_bound_rows_in_place();
+            }
+        }
+    });
+    let w = Rc::downgrade(inner);
+    vadj.connect_page_size_notify(move |_| {
+        if let Some(rc) = w.upgrade() {
+            if !rc.syncing_model.get() {
+                rc.refresh_bound_rows_in_place();
+            }
+        }
+    });
+    let w = Rc::downgrade(inner);
+    vadj.connect_upper_notify(move |_| {
         if let Some(rc) = w.upgrade() {
             if !rc.syncing_model.get() {
                 rc.refresh_bound_rows_in_place();
@@ -1419,11 +1436,11 @@ fn populate_row_widgets(
     } else {
         -1
     };
-    let cpu_tone = if !cpu_calibrated || cpu_tenths == 0 {
+    let cpu_tone = if !cpu_calibrated || cpu_tenths <= 0 {
         0u8
-    } else if proc_entry.cpu_percent >= 25.0 {
+    } else if cpu_tenths >= 250 {
         2u8
-    } else if proc_entry.cpu_percent >= 5.0 {
+    } else if cpu_tenths >= 50 {
         1u8
     } else {
         3u8
@@ -1431,7 +1448,7 @@ fn populate_row_widgets(
 
     let (mem_pct, mem_tier) = classify_process_memory(proc_entry.memory_bytes, total_memory_bytes);
     let mem_pct_tenths = (mem_pct * 10.0).round() as u16;
-    let mem_kib = proc_entry.memory_bytes >> 10;
+    let memory_bytes = proc_entry.memory_bytes;
 
     let mut cache = widgets.rendered.borrow_mut();
     let prev = cache.as_ref();
@@ -1497,7 +1514,9 @@ fn populate_row_widgets(
     }
 
     if prev.map_or(true, |p| {
-        p.mem_kib != mem_kib || p.mem_pct_tenths != mem_pct_tenths || p.mem_tier != mem_tier
+        p.memory_bytes != memory_bytes
+            || p.mem_pct_tenths != mem_pct_tenths
+            || p.mem_tier != mem_tier
     }) {
         widgets
             .mem_lbl
@@ -1526,7 +1545,7 @@ fn populate_row_widgets(
         cpu_calibrated,
         cpu_tenths,
         cpu_tone,
-        mem_kib,
+        memory_bytes,
         mem_pct_tenths,
         mem_tier,
         state: proc_entry.state,

@@ -537,9 +537,9 @@ pub fn classify_process_memory(
         0.0
     };
 
-    let tier = if pct >= 12.0 || (total_memory_bytes == 0 && memory_bytes >= 1024 * 1024 * 1024) {
+    let tier = if pct >= 12.0 || memory_bytes >= 1024 * 1024 * 1024 {
         ProcessMemoryTier::High
-    } else if pct >= 4.0 || (total_memory_bytes == 0 && memory_bytes >= 384 * 1024 * 1024) {
+    } else if pct >= 4.0 || memory_bytes >= 384 * 1024 * 1024 {
         ProcessMemoryTier::Moderate
     } else {
         ProcessMemoryTier::Low
@@ -549,14 +549,14 @@ pub fn classify_process_memory(
 }
 
 enum WorkerMsg {
-    Collect,
-    ResetAndShrink,
+    Wake,
     Shutdown,
 }
 
 struct WorkerSync {
+    next_epoch: AtomicU64,
     active_epoch: AtomicU64,
-    requested_epoch: AtomicU64,
+    pending_refresh: AtomicBool,
     in_flight: AtomicBool,
 }
 
@@ -574,8 +574,9 @@ impl ProcessRefreshWorker {
     ) -> Self {
         Self {
             sync: Arc::new(WorkerSync {
+                next_epoch: AtomicU64::new(1),
                 active_epoch: AtomicU64::new(0),
-                requested_epoch: AtomicU64::new(0),
+                pending_refresh: AtomicBool::new(false),
                 in_flight: AtomicBool::new(false),
             }),
             callback: Arc::new(on_snapshot),
@@ -583,7 +584,18 @@ impl ProcessRefreshWorker {
         }
     }
 
+    pub fn activate_new_epoch(&self) -> u64 {
+        let ep = self.sync.next_epoch.fetch_add(1, Ordering::AcqRel);
+        self.sync.pending_refresh.store(false, Ordering::Release);
+        self.sync.active_epoch.store(ep, Ordering::Release);
+        ep
+    }
+
     pub fn set_active_epoch(&self, epoch: u64) {
+        if epoch > 0 {
+            let _ = self.sync.next_epoch.fetch_max(epoch + 1, Ordering::AcqRel);
+        }
+        self.sync.pending_refresh.store(false, Ordering::Release);
         self.sync.active_epoch.store(epoch, Ordering::Release);
     }
 
@@ -591,15 +603,11 @@ impl ProcessRefreshWorker {
         self.sync.active_epoch.load(Ordering::Acquire)
     }
 
-    pub fn is_in_flight(&self) -> bool {
-        self.sync.in_flight.load(Ordering::Acquire)
-    }
-
     pub fn request_refresh(&self, epoch: u64) {
         if epoch == 0 || self.sync.active_epoch.load(Ordering::Acquire) != epoch {
             return;
         }
-        self.sync.requested_epoch.store(epoch, Ordering::Release);
+        self.sync.pending_refresh.store(true, Ordering::Release);
         if self
             .sync
             .in_flight
@@ -607,20 +615,33 @@ impl ProcessRefreshWorker {
             .is_ok()
         {
             let sender = self.ensure_sender();
-            if sender.send(WorkerMsg::Collect).is_err() {
+            if sender.send(WorkerMsg::Wake).is_err() {
                 self.sync.in_flight.store(false, Ordering::Release);
             }
         }
     }
 
-    pub fn deactivate_and_reset(&self) -> u64 {
-        let next = self.sync.active_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Ok(guard) = self.thread_slot.lock() {
+    pub fn deactivate_and_reset(&self) {
+        self.sync.active_epoch.store(0, Ordering::Release);
+        self.sync.pending_refresh.store(false, Ordering::Release);
+        if self
+            .sync
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let guard = self
+                .thread_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some((tx, _)) = guard.as_ref() {
-                let _ = tx.send(WorkerMsg::ResetAndShrink);
+                if tx.send(WorkerMsg::Wake).is_err() {
+                    self.sync.in_flight.store(false, Ordering::Release);
+                }
+            } else {
+                self.sync.in_flight.store(false, Ordering::Release);
             }
         }
-        next
     }
 
     fn ensure_sender(&self) -> mpsc::Sender<WorkerMsg> {
@@ -639,26 +660,68 @@ impl ProcessRefreshWorker {
             .name("banyux-proc".to_string())
             .spawn(move || {
                 let mut collector = ProcessCollector::new();
+                let mut worker_epoch = 0u64;
                 let tid = thread::current().id();
                 while let Ok(msg) = rx.recv() {
                     match msg {
-                        WorkerMsg::Collect => {
-                            let target_epoch = sync.requested_epoch.load(Ordering::Acquire);
-                            if target_epoch != 0
-                                && sync.active_epoch.load(Ordering::Acquire) == target_epoch
-                            {
-                                let snap = collector.collect();
+                        WorkerMsg::Wake => loop {
+                            let cur_ep = sync.active_epoch.load(Ordering::Acquire);
+                            if cur_ep == 0 {
+                                if worker_epoch != 0 {
+                                    collector.reset_and_shrink();
+                                    worker_epoch = 0;
+                                }
+                                sync.pending_refresh.store(false, Ordering::Release);
                                 sync.in_flight.store(false, Ordering::Release);
+                                if sync.active_epoch.load(Ordering::Acquire) != 0
+                                    && sync.pending_refresh.load(Ordering::Acquire)
+                                    && sync
+                                        .in_flight
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .is_ok()
+                                {
+                                    continue;
+                                }
+                                break;
+                            }
+
+                            while sync.pending_refresh.swap(false, Ordering::AcqRel) {
+                                let target_epoch = sync.active_epoch.load(Ordering::Acquire);
+                                if target_epoch == 0 {
+                                    break;
+                                }
+                                if worker_epoch != target_epoch {
+                                    collector.reset_baseline();
+                                    worker_epoch = target_epoch;
+                                }
+                                let snap = collector.collect();
                                 if sync.active_epoch.load(Ordering::Acquire) == target_epoch {
                                     cb(target_epoch, tid, snap);
                                 }
-                            } else {
-                                sync.in_flight.store(false, Ordering::Release);
                             }
-                        }
-                        WorkerMsg::ResetAndShrink => {
-                            collector.reset_and_shrink();
-                        }
+
+                            sync.in_flight.store(false, Ordering::Release);
+                            if sync.pending_refresh.load(Ordering::Acquire)
+                                && sync.active_epoch.load(Ordering::Acquire) != 0
+                                && sync
+                                    .in_flight
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_ok()
+                            {
+                                continue;
+                            }
+                            break;
+                        },
                         WorkerMsg::Shutdown => break,
                     }
                 }
@@ -674,11 +737,14 @@ impl ProcessRefreshWorker {
 impl Drop for ProcessRefreshWorker {
     fn drop(&mut self) {
         self.sync.active_epoch.store(0, Ordering::Release);
-        if let Ok(mut guard) = self.thread_slot.lock() {
-            if let Some((tx, handle)) = guard.take() {
-                let _ = tx.send(WorkerMsg::Shutdown);
-                let _ = handle.join();
-            }
+        self.sync.pending_refresh.store(false, Ordering::Release);
+        let mut guard = self
+            .thread_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((tx, handle)) = guard.take() {
+            let _ = tx.send(WorkerMsg::Shutdown);
+            let _ = handle.join();
         }
     }
 }
@@ -1628,5 +1694,29 @@ mod tests {
         assert_eq!(ep2, 2, "stale epoch 1 snapshot must not be emitted");
         assert_eq!(tid1, tid2, "worker must reuse the same background thread");
         assert!(snap2.total_processes >= 2);
+
+        // Deactivation must zero active_epoch so off-page callbacks cannot trigger scans
+        worker.deactivate_and_reset();
+        assert_eq!(worker.active_epoch(), 0);
+
+        // Rapid deactivate -> activate_new_epoch must preserve baseline calibration for the new epoch
+        let ep3 = worker.activate_new_epoch();
+        assert!(ep3 > ep2);
+        assert_eq!(worker.active_epoch(), ep3);
+        worker.request_refresh(ep3);
+        let (_, _, snap3_first) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ep3 baseline sample");
+        assert!(!snap3_first.cpu_calibrated);
+
+        std::thread::sleep(Duration::from_millis(220));
+        worker.request_refresh(ep3);
+        let (_, _, snap3_second) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ep3 calibrated sample");
+        assert!(
+            snap3_second.cpu_calibrated,
+            "new epoch baseline must not be wiped by prior deactivation"
+        );
     }
 }

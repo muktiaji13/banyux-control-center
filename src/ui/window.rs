@@ -349,13 +349,21 @@ fn register_main_thread_receiver(
         map.borrow_mut().insert(
             id,
             Rc::new(move || {
-                while let Ok((epoch, snap)) = rx.borrow().try_recv() {
-                    let Some(worker) = worker_weak.upgrade() else {
-                        continue;
-                    };
-                    if worker.active_epoch() != epoch {
-                        continue;
+                let Some(worker) = worker_weak.upgrade() else {
+                    while rx.borrow().try_recv().is_ok() {}
+                    return;
+                };
+                let cur_epoch = worker.active_epoch();
+                let mut latest = None;
+                {
+                    let rx_guard = rx.borrow();
+                    while let Ok((epoch, snap)) = rx_guard.try_recv() {
+                        if cur_epoch != 0 && epoch == cur_epoch {
+                            latest = Some(snap);
+                        }
                     }
+                }
+                if let Some(snap) = latest {
                     if let Some(tm_rc) = tm_weak.upgrade() {
                         if let Some(page) = tm_rc.borrow().as_ref() {
                             page.apply_snapshot(snap);
@@ -472,8 +480,7 @@ fn activate_task_manager_monitoring(
     task_manager: &Rc<RefCell<Option<TaskManagerPage>>>,
     interval_secs: u32,
 ) {
-    let epoch = worker.deactivate_and_reset() + 1;
-    worker.set_active_epoch(epoch);
+    let epoch = worker.activate_new_epoch();
 
     let wk = Rc::downgrade(worker);
     let tm = Rc::downgrade(task_manager);
