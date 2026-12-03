@@ -31,8 +31,9 @@ fn main() {
 
     verify_stylesheet_and_icons();
     verify_sidebar_and_placeholders();
+    verify_device_health_page_in_place_updates();
     verify_dashboard_and_page_scoped_timers();
-    println!("gtk_lifecycle: all Stage 0 & Stage 1 GTK4 UI and timer lifecycle checks ok");
+    println!("gtk_lifecycle: all Stage 0, Stage 1 & Stage 2 GTK4 UI and timer lifecycle checks ok");
 }
 
 fn verify_stylesheet_and_icons() {
@@ -82,6 +83,62 @@ fn verify_sidebar_and_placeholders() {
         settings::build_page(),
     ];
     assert_eq!(placeholders.len(), 8);
+}
+
+fn verify_device_health_page_in_place_updates() {
+    use banyux_control_center::config::HealthThresholds;
+    use banyux_control_center::system::cpu::{CpuSnapshot, CpuUsage};
+    use banyux_control_center::system::health::evaluate_device_health;
+    use banyux_control_center::system::memory::MemorySnapshot;
+    use banyux_control_center::system::DeviceHealthSnapshot;
+
+    let host = collect_host_summary();
+    let page = device_health::DeviceHealthPage::new(&host, Rc::new(|| {}));
+    let thresholds = HealthThresholds::default();
+
+    let cpu = CpuSnapshot {
+        model_name: None,
+        usage: CpuUsage::Ready(18.5),
+        logical_cores: 2,
+        temperature_celsius: None,
+    };
+    let memory = MemorySnapshot::from_raw(
+        8 * 1024 * 1024 * 1024,
+        3 * 1024 * 1024 * 1024,
+        5 * 1024 * 1024 * 1024,
+        0,
+        0,
+    );
+    let report = evaluate_device_health(&cpu, &memory, None, &thresholds);
+    let snap = DeviceHealthSnapshot {
+        sampled_time_hms: "13:15:00".to_string(),
+        host: host.clone(),
+        cpu,
+        memory,
+        root_storage: None,
+        report,
+    };
+    page.apply_snapshot(&snap);
+    assert_eq!(page.headline_text(), "Device Status: Healthy");
+
+    let empty_cpu = CpuSnapshot {
+        model_name: None,
+        usage: CpuUsage::Calibrating,
+        logical_cores: 2,
+        temperature_celsius: None,
+    };
+    let empty_mem = MemorySnapshot::from_raw(0, 0, 0, 0, 0);
+    let unavail_report = evaluate_device_health(&empty_cpu, &empty_mem, None, &thresholds);
+    let unavail_snap = DeviceHealthSnapshot {
+        sampled_time_hms: "13:15:04".to_string(),
+        host,
+        cpu: empty_cpu,
+        memory: empty_mem,
+        root_storage: None,
+        report: unavail_report,
+    };
+    page.apply_snapshot(&unavail_snap);
+    assert_eq!(page.headline_text(), "Device Status: Unavailable");
 }
 
 fn verify_dashboard_and_page_scoped_timers() {

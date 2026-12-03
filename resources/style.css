@@ -341,6 +341,30 @@ button.quick-access-card:hover {
     min-height: 40px;
 }
 
+.status-icon-box-muted {
+    background-color: #273449;
+    border-radius: 6px;
+    min-width: 40px;
+    min-height: 40px;
+}
+
+.health-strip-divider {
+    border-top: 1px solid #1E293B;
+    padding-top: 12px;
+}
+
+.health-inset-pill {
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 6px;
+    padding: 10px 12px;
+}
+
+.subsystem-card-header {
+    border-bottom: 1px solid #1E293B;
+    padding-bottom: 10px;
+}
+
 /* Semantic Status Badges */
 .status-badge {
     border-radius: 4px;
