@@ -163,6 +163,7 @@ pub struct StartupEntry {
     pub command_display: Option<String>,
     pub raw_exec: Option<String>,
     pub source_path: PathBuf,
+    pub source_readable: bool,
     pub overridden_system_path: Option<PathBuf>,
     pub state_reason: String,
     pub eligibility: ActionEligibility,
@@ -260,10 +261,12 @@ impl StartupDiscoveryPaths {
     pub fn live_default() -> Self {
         let home = std::env::var_os("HOME")
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
         let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .or_else(|| home.as_ref().map(|h| h.join(".config")));
 
         let user_autostart_dir = xdg_config_home.as_ref().map(|c| c.join("autostart"));
@@ -274,7 +277,11 @@ impl StartupDiscoveryPaths {
         for part in xdg_config_dirs_raw.split(':') {
             let trimmed = part.trim();
             if !trimmed.is_empty() {
-                let candidate = PathBuf::from(trimmed).join("autostart");
+                let base = PathBuf::from(trimmed);
+                if !base.is_absolute() {
+                    continue;
+                }
+                let candidate = base.join("autostart");
                 if !system_autostart_dirs.iter().any(|p| p == &candidate) {
                     system_autostart_dirs.push(candidate);
                 }
@@ -286,7 +293,8 @@ impl StartupDiscoveryPaths {
 
         let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
 
         let mut user_systemd_dirs = Vec::new();
         if let Some(cfg) = &xdg_config_home {
@@ -295,6 +303,7 @@ impl StartupDiscoveryPaths {
         user_systemd_dirs.push(PathBuf::from("/etc/systemd/user"));
         if let Some(rt) = &xdg_runtime {
             user_systemd_dirs.push(rt.join("systemd/user"));
+            user_systemd_dirs.push(rt.join("systemd/transient"));
             user_systemd_dirs.push(rt.join("systemd/generator"));
             user_systemd_dirs.push(rt.join("systemd/generator.early"));
             user_systemd_dirs.push(rt.join("systemd/generator.late"));
@@ -305,6 +314,7 @@ impl StartupDiscoveryPaths {
         let system_systemd_dirs = vec![
             PathBuf::from("/etc/systemd/system"),
             PathBuf::from("/run/systemd/system"),
+            PathBuf::from("/run/systemd/transient"),
             PathBuf::from("/run/systemd/generator"),
             PathBuf::from("/run/systemd/generator.early"),
             PathBuf::from("/run/systemd/generator.late"),
@@ -326,7 +336,12 @@ impl StartupDiscoveryPaths {
             }
         }
         if let Ok(user_name) = std::env::var("USER") {
-            if !user_name.is_empty() {
+            let safe_user = !user_name.is_empty()
+                && !user_name.contains('/')
+                && !user_name.contains('\\')
+                && !user_name.contains('\0')
+                && !user_name.contains("..");
+            if safe_user {
                 for base in ["/var/spool/cron/crontabs", "/var/spool/cron"] {
                     let up = Path::new(base).join(&user_name);
                     if up.is_file() {
@@ -416,6 +431,7 @@ impl StartupDiscoveryPaths {
 pub enum StartupActionRequest {
     SetXdgEnabled { desktop_id: String, enable: bool },
     RestoreXdgDefault { desktop_id: String },
+    UndoXdgOverride(XdgUndoToken),
     SetSystemdUserEnabled { unit_name: String, enable: bool },
 }
 
@@ -474,6 +490,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
 fn is_sensitive_key_name(key: &str) -> bool {
     let k = key
         .trim_start_matches('-')
+        .trim_end_matches(':')
         .to_ascii_lowercase()
         .replace('_', "-");
     matches!(
@@ -481,6 +498,7 @@ fn is_sensitive_key_name(key: &str) -> bool {
         "password"
             | "passwd"
             | "pass"
+            | "pwd"
             | "token"
             | "access-token"
             | "refresh-token"
@@ -489,39 +507,129 @@ fn is_sensitive_key_name(key: &str) -> bool {
             | "apikey"
             | "gui-apikey"
             | "secret"
+            | "secret-key"
             | "client-secret"
             | "private-key"
             | "bearer"
     ) || k.ends_with("-password")
+        || k.ends_with("-passwd")
+        || k.ends_with("-pass")
+        || k.ends_with("-pwd")
         || k.ends_with("-token")
         || k.ends_with("-apikey")
         || k.ends_with("-api-key")
         || k.ends_with("-secret")
+        || k.ends_with("-key")
+}
+
+fn split_shell_like_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_tok = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == q {
+                    quote = None;
+                } else if q == '"' && ch == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        cur.push(escaped);
+                    }
+                }
+            }
+            None => {
+                if ch.is_whitespace() {
+                    if in_tok {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_tok = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    in_tok = true;
+                    quote = Some(ch);
+                    cur.push(ch);
+                } else if ch == '\\' {
+                    in_tok = true;
+                    cur.push(ch);
+                    if let Some(escaped) = chars.next() {
+                        cur.push(escaped);
+                    }
+                } else {
+                    in_tok = true;
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    if in_tok {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn redact_url_userinfo(tok: &str) -> String {
+    let Some(scheme_sep) = tok.find("://") else {
+        return tok.to_string();
+    };
+    let after_scheme = &tok[scheme_sep + 3..];
+    let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return tok.to_string();
+    };
+    let userinfo = &authority[..at_pos];
+    if !userinfo.contains(':') {
+        return tok.to_string();
+    }
+    format!(
+        "{}[REDACTED]@{}",
+        &tok[..scheme_sep + 3],
+        &after_scheme[at_pos + 1..]
+    )
 }
 
 pub fn redact_sensitive_command(raw: &str) -> String {
-    let mut out = Vec::new();
+    let tokens = split_shell_like_tokens(raw);
+    let mut out = Vec::with_capacity(tokens.len());
     let mut redact_next = false;
 
-    for tok in raw.split_whitespace() {
+    for tok in tokens {
         if redact_next {
             out.push("[REDACTED]".to_string());
             redact_next = false;
             continue;
         }
-        if let Some((lhs, _rhs)) = tok.split_once('=') {
-            let clean_lhs = lhs.trim_matches(|c: char| c == '"' || c == '\'');
+        let unquoted = tok.trim_matches(|c: char| c == '"' || c == '\'');
+        if let Some((lhs_raw, _rhs)) = unquoted.split_once('=') {
+            let clean_lhs = lhs_raw.trim().trim_matches(|c: char| c == '"' || c == '\'');
             if !clean_lhs.is_empty() && is_sensitive_key_name(clean_lhs) {
-                out.push(format!("{lhs}=[REDACTED]"));
+                let prefix = tok.split_once('=').map(|(l, _)| l).unwrap_or(clean_lhs);
+                let quote_suffix = if (tok.starts_with('"') && !prefix.starts_with('"'))
+                    || (prefix.starts_with('"') && tok.ends_with('"'))
+                {
+                    if prefix.starts_with('"') {
+                        "\""
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                };
+                out.push(format!("{prefix}=[REDACTED]{quote_suffix}"));
                 continue;
             }
         }
-        if tok.starts_with('-') && is_sensitive_key_name(tok) {
-            out.push(tok.to_string());
+        if (unquoted.starts_with('-') && is_sensitive_key_name(unquoted))
+            || unquoted.eq_ignore_ascii_case("bearer")
+        {
+            out.push(tok);
             redact_next = true;
             continue;
         }
-        out.push(tok.to_string());
+        out.push(redact_url_userinfo(&tok));
     }
 
     out.join(" ")
@@ -542,28 +650,40 @@ pub fn read_source_preview(path: &Path) -> Result<String, String> {
     let mut sanitized = String::with_capacity(raw.len());
     for line in raw.lines() {
         let trimmed = line.trim_start();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with(';')
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        {
+            sanitized.push_str(line);
+            sanitized.push('\n');
+            continue;
+        }
+        if let Some(export_rest) = trimmed.strip_prefix("export ") {
+            sanitized.push_str("export ");
+            sanitized.push_str(&redact_sensitive_command(export_rest));
+            sanitized.push('\n');
+            continue;
+        }
         if let Some((k, v)) = trimmed.split_once('=') {
             let key_clean = k.trim();
-            if matches!(
-                key_clean,
-                "Exec" | "ExecStart" | "ExecStartPre" | "ExecStartPost" | "Environment"
-            ) || is_sensitive_key_name(key_clean)
-            {
+            if !key_clean.contains(char::is_whitespace) {
                 if is_sensitive_key_name(key_clean) {
                     sanitized.push_str(&format!("{key_clean}=[REDACTED]\n"));
-                } else {
+                } else if matches!(
+                    key_clean,
+                    "Exec" | "ExecStart" | "ExecStartPre" | "ExecStartPost" | "Environment"
+                ) {
                     sanitized.push_str(&format!("{key_clean}={}\n", redact_sensitive_command(v)));
+                } else {
+                    sanitized.push_str(line);
+                    sanitized.push('\n');
                 }
                 continue;
             }
         }
-        if trimmed.starts_with("@reboot") {
-            sanitized.push_str(&redact_sensitive_command(line));
-            sanitized.push('\n');
-        } else {
-            sanitized.push_str(line);
-            sanitized.push('\n');
-        }
+        sanitized.push_str(&redact_sensitive_command(line));
+        sanitized.push('\n');
     }
     if meta.len() as usize > MAX_SOURCE_PREVIEW_BYTES {
         sanitized.push_str("\n# [Preview truncated at 16 KiB]\n");
@@ -585,6 +705,7 @@ struct DesktopFields {
     hidden: Option<bool>,
     gnome_enabled: Option<bool>,
     mate_enabled: Option<bool>,
+    kde_enabled: Option<bool>,
     only_show_in: Option<Vec<String>>,
     not_show_in: Option<Vec<String>>,
 }
@@ -671,6 +792,7 @@ fn parse_desktop_fields(content: &str) -> DesktopFields {
             "Hidden" => fields.hidden = parse_desktop_bool(&val),
             "X-GNOME-Autostart-enabled" => fields.gnome_enabled = parse_desktop_bool(&val),
             "X-MATE-Autostart-enabled" => fields.mate_enabled = parse_desktop_bool(&val),
+            "X-KDE-autostart-enabled" => fields.kde_enabled = parse_desktop_bool(&val),
             "OnlyShowIn" => fields.only_show_in = Some(parse_semicolon_list(&val)),
             "NotShowIn" => fields.not_show_in = Some(parse_semicolon_list(&val)),
             _ => {}
@@ -684,6 +806,12 @@ fn merge_desktop_override(user: DesktopFields, vendor: Option<&DesktopFields>) -
     let Some(v) = vendor else {
         return user;
     };
+    // Per FreeDesktop Autostart Spec: a full user `.desktop` file (defining its own `Exec=`) completely
+    // replaces the shadowed vendor entry; only partial/minimal overrides (`user.exec.is_none()`, e.g.
+    // `[Desktop Entry]\nHidden=true`) inherit display/execution fields from the vendor entry.
+    if user.exec.is_some() {
+        return user;
+    }
     DesktopFields {
         has_desktop_entry_header: user.has_desktop_entry_header,
         entry_type: user.entry_type.or_else(|| v.entry_type.clone()),
@@ -699,6 +827,7 @@ fn merge_desktop_override(user: DesktopFields, vendor: Option<&DesktopFields>) -
         hidden: user.hidden.or(v.hidden),
         gnome_enabled: user.gnome_enabled.or(v.gnome_enabled),
         mate_enabled: user.mate_enabled.or(v.mate_enabled),
+        kde_enabled: user.kde_enabled.or(v.kde_enabled),
         only_show_in: user.only_show_in.or_else(|| v.only_show_in.clone()),
         not_show_in: user.not_show_in.or_else(|| v.not_show_in.clone()),
     }
@@ -848,17 +977,21 @@ fn is_generic_wrapper_binary(bin_name: &str) -> bool {
             | "zsh"
             | "ksh"
             | "fish"
+            | "pwsh"
             | "env"
             | "nohup"
             | "nice"
             | "ionice"
             | "chrt"
             | "setsid"
+            | "bwrap"
             | "python"
             | "python2"
             | "python3"
             | "perl"
             | "ruby"
+            | "php"
+            | "lua"
             | "node"
             | "nodejs"
             | "java"
@@ -878,7 +1011,12 @@ fn is_generic_wrapper_binary(bin_name: &str) -> bool {
             | "false"
             | "sleep"
             | "echo"
-    )
+    ) || bin_name.starts_with("python2.")
+        || bin_name.starts_with("python3.")
+        || bin_name.starts_with("perl5")
+        || bin_name.starts_with("ruby")
+        || bin_name.starts_with("php")
+        || bin_name.starts_with("lua")
 }
 
 fn collect_user_process_executables(proc_root: &Path, target_uid: u32) -> HashMap<String, u32> {
@@ -915,18 +1053,37 @@ fn collect_user_process_executables(proc_root: &Path, target_uid: u32) -> HashMa
         if f.take(4096).read_to_end(&mut cmd_buf).is_err() || cmd_buf.is_empty() {
             continue;
         }
-        let first_arg_end = cmd_buf
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(cmd_buf.len());
-        let arg0 = String::from_utf8_lossy(&cmd_buf[..first_arg_end]);
-        let base = Path::new(arg0.as_ref())
+        let args: Vec<String> = cmd_buf
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        let Some(arg0) = args.first() else {
+            continue;
+        };
+        let base0 = Path::new(arg0.as_str())
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(arg0.as_ref())
+            .unwrap_or(arg0.as_str())
             .trim();
-        if !base.is_empty() && !is_generic_wrapper_binary(base) {
-            by_basename.entry(base.to_string()).or_insert(pid);
+        if base0.is_empty() {
+            continue;
+        }
+        if !is_generic_wrapper_binary(base0) {
+            by_basename.entry(base0.to_string()).or_insert(pid);
+        } else if let Some(script_arg) = args
+            .iter()
+            .skip(1)
+            .find(|a| !a.starts_with('-') && !a.contains('='))
+        {
+            let script_base = Path::new(script_arg.as_str())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(script_arg.as_str())
+                .trim();
+            if !script_base.is_empty() && !is_generic_wrapper_binary(script_base) {
+                by_basename.entry(script_base.to_string()).or_insert(pid);
+            }
         }
     }
 
@@ -980,16 +1137,24 @@ fn collect_xdg_autostart_entries(
             let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if validate_safe_desktop_id(fname).is_err() || vendor_map.contains_key(fname) {
+            if validate_safe_desktop_id(fname).is_err() {
                 continue;
             }
             if let Some(raw) = read_bounded_utf8(&path, MAX_CONFIG_FILE_BYTES) {
-                vendor_map.insert(fname.to_string(), (path, parse_desktop_fields(&raw)));
+                let parsed = parse_desktop_fields(&raw);
+                if let Some((_, existing_fields)) = vendor_map.get_mut(fname) {
+                    if existing_fields.exec.is_none() {
+                        *existing_fields =
+                            merge_desktop_override(existing_fields.clone(), Some(&parsed));
+                    }
+                } else {
+                    vendor_map.insert(fname.to_string(), (path, parsed));
+                }
             }
         }
     }
 
-    let mut user_map: HashMap<String, (PathBuf, DesktopFields)> = HashMap::new();
+    let mut user_map: HashMap<String, (PathBuf, DesktopFields, bool)> = HashMap::new();
     if let Some(user_dir) = &paths.user_autostart_dir {
         if let Ok(rd) = fs::read_dir(user_dir) {
             let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
@@ -1001,8 +1166,14 @@ fn collect_xdg_autostart_entries(
                 if validate_safe_desktop_id(fname).is_err() || user_map.contains_key(fname) {
                     continue;
                 }
+                let is_symlink = fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
                 if let Some(raw) = read_bounded_utf8(&path, MAX_CONFIG_FILE_BYTES) {
-                    user_map.insert(fname.to_string(), (path, parse_desktop_fields(&raw)));
+                    user_map.insert(
+                        fname.to_string(),
+                        (path, parse_desktop_fields(&raw), is_symlink),
+                    );
                 }
             }
         }
@@ -1017,20 +1188,33 @@ fn collect_xdg_autostart_entries(
         let vendor_entry = vendor_map.get(&desktop_id);
         let user_entry = user_map.remove(&desktop_id);
 
-        let (scope, source_path, overridden_system_path, fields) = match (user_entry, vendor_entry)
-        {
-            (Some((u_path, u_fields)), Some((v_path, v_fields))) => (
-                StartupScope::User,
-                u_path,
-                Some(v_path.clone()),
-                merge_desktop_override(u_fields, Some(v_fields)),
-            ),
-            (Some((u_path, u_fields)), None) => (StartupScope::User, u_path, None, u_fields),
-            (None, Some((v_path, v_fields))) => {
-                (StartupScope::System, v_path.clone(), None, v_fields.clone())
-            }
-            (None, None) => continue,
-        };
+        let (scope, source_path, overridden_system_path, user_is_symlink, user_set_hidden, fields) =
+            match (user_entry, vendor_entry) {
+                (Some((u_path, u_fields, is_sym)), Some((v_path, v_fields))) => {
+                    let u_hidden = u_fields.hidden == Some(true);
+                    (
+                        StartupScope::User,
+                        u_path,
+                        Some(v_path.clone()),
+                        is_sym,
+                        u_hidden,
+                        merge_desktop_override(u_fields, Some(v_fields)),
+                    )
+                }
+                (Some((u_path, u_fields, is_sym)), None) => {
+                    let u_hidden = u_fields.hidden == Some(true);
+                    (StartupScope::User, u_path, None, is_sym, u_hidden, u_fields)
+                }
+                (None, Some((v_path, v_fields))) => (
+                    StartupScope::System,
+                    v_path.clone(),
+                    None,
+                    false,
+                    false,
+                    v_fields.clone(),
+                ),
+                (None, None) => continue,
+            };
 
         let display_name = fields
             .name
@@ -1042,11 +1226,7 @@ fn collect_xdg_autostart_entries(
             .clone()
             .or_else(|| fields.generic_name.clone());
 
-        let valid_type = fields
-            .entry_type
-            .as_deref()
-            .map(|t| t == "Application")
-            .unwrap_or(true);
+        let valid_type = fields.entry_type.as_deref() == Some("Application");
 
         let (command_display, primary_bin) = match &fields.exec {
             Some(exec_raw) if !exec_raw.trim().is_empty() => {
@@ -1062,16 +1242,18 @@ fn collect_xdg_autostart_entries(
         };
         let raw_exec = fields.exec.as_deref().map(redact_sensitive_command);
 
+        let mut env_or_tryexec_blocked: Option<String> = None;
+
         let (config_state, state_reason) = if !fields.has_desktop_entry_header
             || !valid_type
             || command_display.is_none()
         {
             (
                 StartupConfigState::Invalid,
-                "Malformed or incomplete [Desktop Entry] (missing header, Application type, or Exec command).".to_string(),
+                "Malformed or incomplete [Desktop Entry] (missing header, Type=Application, or Exec command).".to_string(),
             )
         } else if fields.hidden == Some(true) {
-            let origin = if overridden_system_path.is_some() {
+            let origin = if user_set_hidden && overridden_system_path.is_some() {
                 "user override (~/.config/autostart)"
             } else {
                 "desktop entry"
@@ -1090,68 +1272,73 @@ fn collect_xdg_autostart_entries(
                 StartupConfigState::Disabled,
                 "Disabled via X-MATE-Autostart-enabled=false.".to_string(),
             )
+        } else if fields.kde_enabled == Some(false) {
+            (
+                StartupConfigState::Disabled,
+                "Disabled via X-KDE-autostart-enabled=false.".to_string(),
+            )
         } else if let Some(te) = fields
             .try_exec
             .as_deref()
             .filter(|te| !check_try_exec_installed(te, &paths.path_dirs))
         {
-            (
-                StartupConfigState::Disabled,
-                format!("Inactive: TryExec binary '{te}' is not installed or not executable."),
-            )
+            let msg =
+                format!("Inactive: TryExec binary '{te}' is not installed or not executable.");
+            env_or_tryexec_blocked = Some(msg.clone());
+            (StartupConfigState::Disabled, msg)
         } else if !paths.current_desktops.is_empty() {
-            if let Some(only) = fields.only_show_in.as_ref().filter(|l| !l.is_empty()) {
-                let matched = paths
-                    .current_desktops
-                    .iter()
-                    .any(|cur| only.iter().any(|o| o.eq_ignore_ascii_case(cur)));
-                if !matched {
-                    (
-                        StartupConfigState::Disabled,
-                        format!(
-                            "Skipped in current desktop ({}); OnlyShowIn={}.",
-                            paths.current_desktops.join(":"),
-                            only.join(";")
-                        ),
-                    )
-                } else {
-                    (
-                        StartupConfigState::Enabled,
-                        format!(
-                            "Enabled for login session (matches OnlyShowIn={}).",
-                            only.join(";")
-                        ),
-                    )
-                }
-            } else if let Some(not_in) = fields.not_show_in.as_ref().filter(|l| !l.is_empty()) {
-                let excluded = paths
-                    .current_desktops
-                    .iter()
-                    .any(|cur| not_in.iter().any(|n| n.eq_ignore_ascii_case(cur)));
-                if excluded {
-                    (
-                        StartupConfigState::Disabled,
+            let only_list = fields.only_show_in.as_deref().unwrap_or(&[]);
+            let not_list = fields.not_show_in.as_deref().unwrap_or(&[]);
+
+            // Evaluate XDG_CURRENT_DESKTOP items in order per FreeDesktop Desktop Entry Spec
+            let mut explicit_decision: Option<(bool, String)> = None;
+            for cur in &paths.current_desktops {
+                if not_list.iter().any(|n| n.eq_ignore_ascii_case(cur)) {
+                    explicit_decision = Some((
+                        false,
                         format!(
                             "Excluded in current desktop ({}); NotShowIn={}.",
                             paths.current_desktops.join(":"),
-                            not_in.join(";")
+                            not_list.join(";")
                         ),
-                    )
-                } else {
-                    (
-                        StartupConfigState::Enabled,
-                        "Enabled in XDG autostart configuration.".to_string(),
-                    )
+                    ));
+                    break;
                 }
-            } else {
-                (
+                if only_list.iter().any(|o| o.eq_ignore_ascii_case(cur)) {
+                    explicit_decision = Some((
+                        true,
+                        format!(
+                            "Enabled for login session (matches OnlyShowIn={}).",
+                            only_list.join(";")
+                        ),
+                    ));
+                    break;
+                }
+            }
+
+            match explicit_decision {
+                Some((true, msg)) => (StartupConfigState::Enabled, msg),
+                Some((false, msg)) => {
+                    env_or_tryexec_blocked = Some(msg.clone());
+                    (StartupConfigState::Disabled, msg)
+                }
+                None if !only_list.is_empty() => {
+                    let msg = format!(
+                        "Skipped in current desktop ({}); OnlyShowIn={}.",
+                        paths.current_desktops.join(":"),
+                        only_list.join(";")
+                    );
+                    env_or_tryexec_blocked = Some(msg.clone());
+                    (StartupConfigState::Disabled, msg)
+                }
+                None => (
                     StartupConfigState::Enabled,
                     if overridden_system_path.is_some() {
                         "Enabled via user autostart override.".to_string()
                     } else {
                         "Enabled in XDG autostart configuration.".to_string()
                     },
-                )
+                ),
             }
         } else if let Some(only) = fields.only_show_in.as_ref().filter(|l| !l.is_empty()) {
             (
@@ -1185,20 +1372,35 @@ fn collect_xdg_autostart_entries(
             None => StartupRuntimeState::NotTracked,
         };
 
-        let eligibility = match (&paths.user_autostart_dir, config_state) {
-            (_, StartupConfigState::Invalid) => ActionEligibility::ReadOnly {
+        let eligibility = if config_state == StartupConfigState::Invalid {
+            ActionEligibility::ReadOnly {
                 reason: "Invalid desktop entry cannot be toggled automatically.".to_string(),
-            },
-            (Some(u_dir), _) => ActionEligibility::XdgToggle {
+            }
+        } else if user_is_symlink {
+            ActionEligibility::ReadOnly {
+                reason: "Read-only: user autostart entry is managed via a symbolic link."
+                    .to_string(),
+            }
+        } else if let Some(block_reason) = env_or_tryexec_blocked {
+            ActionEligibility::ReadOnly {
+                reason: format!("Read-only ({block_reason})"),
+            }
+        } else if let Some(u_dir) = &paths.user_autostart_dir {
+            ActionEligibility::XdgToggle {
                 desktop_id: desktop_id.clone(),
                 target_enable: config_state != StartupConfigState::Enabled,
                 user_override_path: u_dir.join(&desktop_id),
-            },
-            (None, _) => ActionEligibility::ReadOnly {
+            }
+        } else {
+            ActionEligibility::ReadOnly {
                 reason: "User XDG autostart directory ($HOME/.config/autostart) is unavailable."
                     .to_string(),
-            },
+            }
         };
+
+        let source_readable = fs::metadata(&source_path)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
 
         out.push(StartupEntry {
             id: format!("xdg:{desktop_id}"),
@@ -1212,6 +1414,7 @@ fn collect_xdg_autostart_entries(
             command_display,
             raw_exec,
             source_path,
+            source_readable,
             overridden_system_path,
             state_reason,
             eligibility,
@@ -1230,17 +1433,44 @@ struct ParsedUnitFile {
     aliases: Vec<String>,
 }
 
-fn parse_systemd_unit_file(content: &str) -> ParsedUnitFile {
-    let mut parsed = ParsedUnitFile::default();
-    let mut section = "";
+fn join_unit_continuations(content: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut acc = String::new();
 
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
+    for raw in content.lines() {
+        let trimmed_start = raw.trim_start();
+        if acc.is_empty() && (trimmed_start.starts_with('#') || trimmed_start.starts_with(';')) {
+            continue;
+        }
+        let trimmed_end = raw.trim_end();
+        if let Some(without_slash) = trimmed_end.strip_suffix('\\') {
+            if !acc.is_empty() {
+                acc.push(' ');
+            }
+            acc.push_str(without_slash.trim());
+        } else if !acc.is_empty() {
+            acc.push(' ');
+            acc.push_str(raw.trim());
+            logical.push(std::mem::take(&mut acc));
+        } else {
+            logical.push(raw.trim().to_string());
+        }
+    }
+    if !acc.is_empty() {
+        logical.push(acc);
+    }
+    logical
+}
+
+fn apply_unit_fragment(parsed: &mut ParsedUnitFile, content: &str) {
+    let mut section = String::new();
+
+    for line in join_unit_continuations(content) {
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            section = &line[1..line.len() - 1];
+            section = line[1..line.len() - 1].to_string();
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
@@ -1248,14 +1478,22 @@ fn parse_systemd_unit_file(content: &str) -> ParsedUnitFile {
         };
         let key = k.trim();
         let val = v.trim();
-        match (section, key) {
-            ("Unit", "Description") if !val.is_empty() => {
-                parsed.description = Some(val.to_string());
+        match (section.as_str(), key) {
+            ("Unit", "Description") => {
+                if val.is_empty() {
+                    parsed.description = None;
+                } else {
+                    parsed.description = Some(val.to_string());
+                }
             }
-            ("Service", "ExecStart") if !val.is_empty() && parsed.exec_start.is_none() => {
-                let clean = val.trim_start_matches(['-', '@', '+', '!', ':']);
-                if !clean.is_empty() {
-                    parsed.exec_start = Some(clean.to_string());
+            ("Service", "ExecStart") => {
+                if val.is_empty() {
+                    parsed.exec_start = None;
+                } else if parsed.exec_start.is_none() {
+                    let clean = val.trim_start_matches(['-', '@', '+', '!', ':']).trim();
+                    if !clean.is_empty() {
+                        parsed.exec_start = Some(clean.to_string());
+                    }
                 }
             }
             ("Install", "WantedBy") => {
@@ -1277,14 +1515,47 @@ fn parse_systemd_unit_file(content: &str) -> ParsedUnitFile {
                 }
             }
             ("Install", "Alias") => {
-                for item in val.split_whitespace() {
-                    parsed.aliases.push(item.to_string());
+                if val.is_empty() {
+                    parsed.aliases.clear();
+                } else {
+                    for item in val.split_whitespace() {
+                        parsed.aliases.push(item.to_string());
+                    }
                 }
             }
             _ => {}
         }
     }
+}
 
+fn load_unit_with_dropins(
+    base_path: &Path,
+    unit_name: &str,
+    dirs_high_to_low: &[PathBuf],
+) -> ParsedUnitFile {
+    let mut parsed = ParsedUnitFile::default();
+    if let Some(base_txt) = read_bounded_utf8(base_path, MAX_CONFIG_FILE_BYTES) {
+        apply_unit_fragment(&mut parsed, &base_txt);
+    }
+    let dropin_folder = format!("{unit_name}.d");
+    // Apply drop-ins from lowest priority to highest priority so `/etc` overrides `/usr/lib`
+    for dir in dirs_high_to_low.iter().rev() {
+        let d_path = dir.join(&dropin_folder);
+        let Ok(rd) = fs::read_dir(&d_path) else {
+            continue;
+        };
+        let mut confs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension() == Some(OsStr::new("conf")))
+            .collect();
+        confs.sort();
+        for conf in confs {
+            if let Some(txt) = read_bounded_utf8(&conf, MAX_CONFIG_FILE_BYTES) {
+                apply_unit_fragment(&mut parsed, &txt);
+            }
+        }
+    }
     parsed
 }
 
@@ -1376,9 +1647,18 @@ fn collect_systemd_scope_entries(
 
     // 1. Discover all `.wants/*.service` and `.requires/*.service` symlinks
     let mut wanted_in: HashMap<String, Vec<String>> = HashMap::new();
+    let mut global_user_wanted: HashSet<String> = HashSet::new();
     let mut instantiated_templates: HashMap<String, (String, PathBuf)> = HashMap::new();
 
     for dir in &dirs {
+        let dir_lossy = dir.to_string_lossy();
+        let is_global_user_dir = scope == StartupScope::User
+            && (dir_lossy.starts_with("/etc/")
+                || dir_lossy.starts_with("/usr/")
+                || dir_lossy.starts_with("/lib/")
+                || dir_lossy.contains("/usr/lib/systemd/user")
+                || dir_lossy.contains("/etc/systemd/user"));
+
         let Ok(rd) = fs::read_dir(dir) else {
             continue;
         };
@@ -1402,12 +1682,20 @@ fn collect_systemd_scope_entries(
                 if !unit_link_name.ends_with(".service") {
                     continue;
                 }
+                let link_target = fs::read_link(link_ent.path()).ok();
+                if link_target.as_deref() == Some(Path::new("/dev/null")) {
+                    continue;
+                }
+
                 wanted_in
                     .entry(unit_link_name.clone())
                     .or_default()
                     .push(sub_name.clone());
+                if is_global_user_dir {
+                    global_user_wanted.insert(unit_link_name.clone());
+                }
 
-                if let Ok(target) = fs::read_link(link_ent.path()) {
+                if let Some(target) = link_target {
                     if let Some(t_base) = target.file_name().and_then(|n| n.to_str()) {
                         if t_base.ends_with(".service") && t_base != unit_link_name {
                             if t_base.ends_with("@.service") && unit_link_name.contains('@') {
@@ -1419,6 +1707,9 @@ fn collect_systemd_scope_entries(
                                     .entry(t_base.to_string())
                                     .or_default()
                                     .push(sub_name.clone());
+                                if is_global_user_dir {
+                                    global_user_wanted.insert(t_base.to_string());
+                                }
                             }
                         }
                     }
@@ -1462,14 +1753,18 @@ fn collect_systemd_scope_entries(
                             .or_insert(RawUnitEntry::Masked(path));
                         continue;
                     }
-                    // Skip alias symlinks (`dbus-org.bluez.service -> bluetooth.service`) to avoid duplicate rows
+                    // Skip alias symlinks (`dbus-org.bluez.service -> bluetooth.service`) ONLY when target exists in unit dirs
                     if let Some(t_name) = target.file_name().and_then(|n| n.to_str()) {
-                        if t_name.ends_with(".service") && t_name != uname {
+                        let target_in_dirs = dirs.iter().any(|d| d.join(t_name).exists());
+                        if t_name.ends_with(".service") && t_name != uname && target_in_dirs {
                             if let Some(targets) = wanted_in.get(uname).cloned() {
                                 wanted_in
                                     .entry(t_name.to_string())
                                     .or_default()
                                     .extend(targets);
+                            }
+                            if global_user_wanted.contains(uname) {
+                                global_user_wanted.insert(t_name.to_string());
                             }
                             continue;
                         }
@@ -1549,9 +1844,7 @@ fn collect_systemd_scope_entries(
                     false,
                 ),
                 RawUnitEntry::File { path, dir } => {
-                    let content =
-                        read_bounded_utf8(&path, MAX_CONFIG_FILE_BYTES).unwrap_or_default();
-                    let parsed = parse_systemd_unit_file(&content);
+                    let parsed = load_unit_with_dropins(&path, &unit_name, &dirs);
                     let mut desc = parsed.description;
                     let mut exec = parsed.exec_start;
                     if let Some(inst) = &instance_arg {
@@ -1565,8 +1858,10 @@ fn collect_systemd_scope_entries(
 
                     let dir_str = dir.to_string_lossy();
                     let is_generator = dir_str.contains("generator");
-                    let is_runtime_only = !is_generator
-                        && (dir_str.contains("/run/systemd") || dir_str.contains("/systemd/user"));
+                    let is_transient_or_runtime = !is_generator
+                        && (dir_str.contains("/transient")
+                            || dir_str.contains("/run/systemd/")
+                            || dir_str.contains("/run/user/"));
                     let has_install =
                         !parsed.wanted_by.is_empty() || !parsed.required_by.is_empty();
 
@@ -1607,7 +1902,7 @@ fn collect_systemd_scope_entries(
                                 targets.join(", ")
                             ),
                         )
-                    } else if is_runtime_only && dir_str.contains("/run/systemd") {
+                    } else if is_transient_or_runtime {
                         (
                             StartupConfigState::Transient,
                             format!("Transient runtime unit in {}.", dir.display()),
@@ -1635,6 +1930,7 @@ fn collect_systemd_scope_entries(
         };
 
         let redacted_exec = raw_exec.as_deref().map(redact_sensitive_command);
+        let globally_wanted_user = global_user_wanted.contains(&unit_name);
 
         let eligibility = match (scope, config_state) {
             (StartupScope::System, _) => ActionEligibility::ReadOnly {
@@ -1646,6 +1942,10 @@ fn collect_systemd_scope_entries(
                 if is_protected_user_unit(&unit_name) {
                     ActionEligibility::ReadOnly {
                         reason: "Protected core desktop session service — modification disabled for session safety.".to_string(),
+                    }
+                } else if globally_wanted_user && config_state == StartupConfigState::Enabled {
+                    ActionEligibility::ReadOnly {
+                        reason: "Read-only: enabled globally for all users via system user-unit configuration (/etc or /usr/lib).".to_string(),
                     }
                 } else if !user_systemd_active {
                     ActionEligibility::ReadOnly {
@@ -1664,6 +1964,10 @@ fn collect_systemd_scope_entries(
             },
         };
 
+        let source_readable = fs::metadata(&source_path)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+
         out.push(StartupEntry {
             id: format!("{scope_prefix}:{unit_name}"),
             desktop_or_unit_id: unit_name.clone(),
@@ -1676,6 +1980,7 @@ fn collect_systemd_scope_entries(
             command_display: redacted_exec.clone(),
             raw_exec: redacted_exec,
             source_path,
+            source_readable,
             overridden_system_path: None,
             state_reason,
             eligibility,
@@ -1710,7 +2015,7 @@ fn collect_cron_reboot_entries(paths: &StartupDiscoveryPaths) -> Vec<StartupEntr
             let (owner_note, cmd_raw) = if is_system_crontab {
                 match trimmed_rest.split_once(char::is_whitespace) {
                     Some((user, cmd)) if !cmd.trim().is_empty() => (Some(user.trim()), cmd.trim()),
-                    _ => (None, trimmed_rest),
+                    _ => continue,
                 }
             } else {
                 (None, trimmed_rest)
@@ -1748,6 +2053,7 @@ fn collect_cron_reboot_entries(paths: &StartupDiscoveryPaths) -> Vec<StartupEntr
                 command_display: Some(redacted_cmd.clone()),
                 raw_exec: Some(redacted_cmd),
                 source_path: file_path.clone(),
+                source_readable: true,
                 overridden_system_path: None,
                 state_reason: format!(
                     "Scheduled via @reboot directive in {} (line {line_no}).",
@@ -1805,6 +2111,7 @@ fn collect_session_script_entries(paths: &StartupDiscoveryPaths) -> Vec<StartupE
             command_display: Some(path.display().to_string()),
             raw_exec: None,
             source_path: path.clone(),
+            source_readable: true,
             overridden_system_path: None,
             state_reason: format!(
                 "Informational source at {}; arbitrary shell logic is intentionally not parsed or modified.",
@@ -1973,8 +2280,12 @@ pub fn query_startup_entries(entries: &[StartupEntry], query: &StartupQuery) -> 
                     .unwrap_or(false)
                 || e.command_display
                     .as_deref()
-                    .map(|c| c.to_ascii_lowercase().contains(&needle))
+                    .map(|c| d_contains(&c.to_ascii_lowercase(), &needle))
                     .unwrap_or(false)
+                || e.source_path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains(&needle)
         })
         .map(|(idx, _)| idx)
         .collect();
@@ -2009,6 +2320,11 @@ pub fn query_startup_entries(entries: &[StartupEntry], query: &StartupQuery) -> 
     indices
 }
 
+#[inline]
+fn d_contains(haystack: &str, needle: &str) -> bool {
+    haystack.contains(needle)
+}
+
 fn rewrite_desktop_entry_enabled(base_content: &str, enable: bool) -> String {
     let target_hidden = if enable { "false" } else { "true" };
     let target_de_enabled = if enable { "true" } else { "false" };
@@ -2017,6 +2333,9 @@ fn rewrite_desktop_entry_enabled(base_content: &str, enable: bool) -> String {
     let mut in_main = false;
     let mut saw_main = false;
     let mut wrote_hidden = false;
+    let mut wrote_gnome = false;
+    let mut wrote_mate = false;
+    let mut wrote_kde = false;
 
     for line in base_content.lines() {
         let trimmed = line.trim();
@@ -2044,12 +2363,29 @@ fn rewrite_desktop_entry_enabled(base_content: &str, enable: bool) -> String {
                         }
                         continue;
                     }
-                    "X-GNOME-Autostart-enabled" if enable => {
-                        out.push_str(&format!("X-GNOME-Autostart-enabled={target_de_enabled}\n"));
+                    "X-GNOME-Autostart-enabled" => {
+                        if !wrote_gnome {
+                            out.push_str(&format!(
+                                "X-GNOME-Autostart-enabled={target_de_enabled}\n"
+                            ));
+                            wrote_gnome = true;
+                        }
                         continue;
                     }
-                    "X-MATE-Autostart-enabled" if enable => {
-                        out.push_str(&format!("X-MATE-Autostart-enabled={target_de_enabled}\n"));
+                    "X-MATE-Autostart-enabled" => {
+                        if !wrote_mate {
+                            out.push_str(&format!(
+                                "X-MATE-Autostart-enabled={target_de_enabled}\n"
+                            ));
+                            wrote_mate = true;
+                        }
+                        continue;
+                    }
+                    "X-KDE-autostart-enabled" => {
+                        if !wrote_kde {
+                            out.push_str(&format!("X-KDE-autostart-enabled={target_de_enabled}\n"));
+                            wrote_kde = true;
+                        }
                         continue;
                     }
                     _ => {}
@@ -2071,22 +2407,116 @@ fn rewrite_desktop_entry_enabled(base_content: &str, enable: bool) -> String {
     out
 }
 
+fn ensure_safe_autostart_parent(parent: &Path, create_if_missing: bool) -> Result<(), String> {
+    if let Some(grandparent) = parent.parent() {
+        if let Ok(gp_sym) = fs::symlink_metadata(grandparent) {
+            if gp_sym.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to modify autostart files under symlinked parent {}.",
+                    grandparent.display()
+                ));
+            }
+        }
+    }
+
+    match fs::symlink_metadata(parent) {
+        Ok(sym) => {
+            if sym.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing to write into symlinked autostart directory {}.",
+                    parent.display()
+                ));
+            }
+            if !sym.file_type().is_dir() {
+                return Err(format!(
+                    "Autostart directory path {} is not a regular directory.",
+                    parent.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if create_if_missing {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("Failed to create {}: {err}", parent.display()))?;
+                let sym = fs::symlink_metadata(parent)
+                    .map_err(|err| format!("Failed to verify {}: {err}", parent.display()))?;
+                if sym.file_type().is_symlink() || !sym.file_type().is_dir() {
+                    return Err(format!(
+                        "Autostart directory {} failed safety verification after creation.",
+                        parent.display()
+                    ));
+                }
+            }
+        }
+        Err(e) => {
+            return Err(format!("Failed to inspect {}: {e}", parent.display()));
+        }
+    }
+    Ok(())
+}
+
+fn read_regular_override_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let sym = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Failed to inspect {}: {e}", path.display())),
+    };
+
+    if sym.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to modify symlinked autostart file {}.",
+            path.display()
+        ));
+    }
+    if !sym.file_type().is_file() {
+        return Err(format!(
+            "Refusing to read non-regular autostart file {}.",
+            path.display()
+        ));
+    }
+    if sym.len() > MAX_CONFIG_FILE_BYTES as u64 {
+        return Err(format!(
+            "Refusing to modify oversized autostart file {} ({} bytes).",
+            path.display(),
+            sym.len()
+        ));
+    }
+
+    let f = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    let mut buf = Vec::with_capacity((sym.len() as usize).min(65_536));
+    f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    if buf.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(format!(
+            "Refusing to modify oversized autostart file {}.",
+            path.display()
+        ));
+    }
+    Ok(Some(buf))
+}
+
 fn atomic_write_bytes(target_path: &Path, data: &[u8]) -> Result<(), String> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let parent = target_path
         .parent()
         .ok_or_else(|| format!("Invalid target path {}.", target_path.display()))?;
 
-    if let Ok(sym) = fs::symlink_metadata(parent) {
+    ensure_safe_autostart_parent(parent, true)?;
+
+    if let Ok(sym) = fs::symlink_metadata(target_path) {
         if sym.file_type().is_symlink() {
             return Err(format!(
-                "Refusing to write into symlinked autostart directory {}.",
-                parent.display()
+                "Refusing to overwrite symlinked autostart file {}.",
+                target_path.display()
             ));
         }
-    } else {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        if !sym.file_type().is_file() {
+            return Err(format!(
+                "Refusing to overwrite non-regular file {}.",
+                target_path.display()
+            ));
+        }
     }
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2124,10 +2554,33 @@ fn atomic_write_bytes(target_path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 pub fn rollback_xdg_undo(undo: &XdgUndoToken) -> Result<(), String> {
+    let parent = undo.user_override_path.parent().ok_or_else(|| {
+        format!(
+            "Invalid override path {}.",
+            undo.user_override_path.display()
+        )
+    })?;
+    ensure_safe_autostart_parent(parent, undo.previous_bytes.is_some())?;
+
+    if let Ok(sym) = fs::symlink_metadata(&undo.user_override_path) {
+        if sym.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to modify symlinked autostart file {}.",
+                undo.user_override_path.display()
+            ));
+        }
+        if !sym.file_type().is_file() {
+            return Err(format!(
+                "Refusing to modify non-regular file {}.",
+                undo.user_override_path.display()
+            ));
+        }
+    }
+
     match &undo.previous_bytes {
         Some(bytes) => atomic_write_bytes(&undo.user_override_path, bytes),
         None => {
-            if undo.user_override_path.exists() {
+            if fs::symlink_metadata(&undo.user_override_path).is_ok() {
                 fs::remove_file(&undo.user_override_path).map_err(|e| {
                     format!(
                         "Failed to remove newly created override {}: {e}",
@@ -2151,16 +2604,10 @@ pub fn execute_startup_action(
                 "User XDG autostart directory ($HOME/.config/autostart) is not configured."
                     .to_string()
             })?;
+            ensure_safe_autostart_parent(user_dir, true)?;
             let user_path = user_dir.join(desktop_id);
 
-            let previous_bytes = if user_path.exists() {
-                Some(
-                    fs::read(&user_path)
-                        .map_err(|e| format!("Failed to read {}: {e}", user_path.display()))?,
-                )
-            } else {
-                None
-            };
+            let previous_bytes = read_regular_override_bytes(&user_path)?;
 
             let vendor_source = paths
                 .system_autostart_dirs
@@ -2197,15 +2644,24 @@ pub fn execute_startup_action(
 
             atomic_write_bytes(&user_path, updated.as_bytes())?;
 
-            // Post-write verification with automatic rollback on unexpected state
-            let verify_fields = parse_desktop_fields(&updated);
-            let expected_hidden = Some(!*enable);
-            if verify_fields.hidden != expected_hidden {
+            // Post-write on-disk effective state verification with automatic rollback on mismatch
+            let expected_state = if *enable {
+                StartupConfigState::Enabled
+            } else {
+                StartupConfigState::Disabled
+            };
+            let resolved_entries = collect_xdg_autostart_entries(paths, &HashMap::new());
+            let resolved = resolved_entries
+                .iter()
+                .find(|e| e.desktop_or_unit_id == *desktop_id);
+            if resolved.map(|e| e.config_state) != Some(expected_state) {
                 let _ = rollback_xdg_undo(&undo);
-                return Err(
-                    "Post-write verification failed; original configuration was restored."
-                        .to_string(),
-                );
+                let detail = resolved
+                    .map(|e| e.state_reason.as_str())
+                    .unwrap_or("unexpected effective configuration state");
+                return Err(format!(
+                    "Effective state did not change ({detail}); original configuration was restored."
+                ));
             }
 
             Ok(Some(undo))
@@ -2216,13 +2672,15 @@ pub fn execute_startup_action(
                 "User XDG autostart directory ($HOME/.config/autostart) is not configured."
                     .to_string()
             })?;
+            ensure_safe_autostart_parent(user_dir, false)?;
             let user_path = user_dir.join(desktop_id);
-            if !user_path.exists() {
+
+            let Some(prev) = read_regular_override_bytes(&user_path)? else {
                 return Err(format!(
                     "No user override exists at {} to remove.",
                     user_path.display()
                 ));
-            }
+            };
             let has_vendor = paths
                 .system_autostart_dirs
                 .iter()
@@ -2234,8 +2692,6 @@ pub fn execute_startup_action(
                 ));
             }
 
-            let prev = fs::read(&user_path)
-                .map_err(|e| format!("Failed to back up {}: {e}", user_path.display()))?;
             fs::remove_file(&user_path).map_err(|e| {
                 format!(
                     "Failed to remove user override {}: {e}",
@@ -2243,10 +2699,28 @@ pub fn execute_startup_action(
                 )
             })?;
 
-            Ok(Some(XdgUndoToken {
+            let undo = XdgUndoToken {
                 user_override_path: user_path,
                 previous_bytes: Some(prev),
-            }))
+            };
+
+            let resolved_entries = collect_xdg_autostart_entries(paths, &HashMap::new());
+            if !resolved_entries
+                .iter()
+                .any(|e| e.desktop_or_unit_id == *desktop_id && e.overridden_system_path.is_none())
+            {
+                let _ = rollback_xdg_undo(&undo);
+                return Err(
+                    "Post-restore verification failed to resolve vendor entry; user override was restored."
+                        .to_string(),
+                );
+            }
+
+            Ok(Some(undo))
+        }
+        StartupActionRequest::UndoXdgOverride(undo) => {
+            rollback_xdg_undo(undo)?;
+            Ok(None)
         }
         StartupActionRequest::SetSystemdUserEnabled { unit_name, enable } => {
             validate_safe_systemd_unit(unit_name)?;
@@ -2274,6 +2748,33 @@ pub fn execute_startup_action(
                     format!("systemctl --user {subcmd} failed: {err_txt}")
                 });
             }
+
+            let expected_state = if *enable {
+                StartupConfigState::Enabled
+            } else {
+                StartupConfigState::Disabled
+            };
+            let verified = collect_systemd_scope_entries(
+                StartupScope::User,
+                &paths.user_systemd_dirs,
+                paths.is_sd_booted(),
+                true,
+                None,
+            );
+            if let Some(u_entry) = verified.iter().find(|e| e.desktop_or_unit_id == *unit_name) {
+                if u_entry.config_state != expected_state {
+                    let inv_subcmd = if *enable { "disable" } else { "enable" };
+                    let _ = Command::new("systemctl")
+                        .args(["--user", inv_subcmd, "--", unit_name])
+                        .output();
+                    return Err(format!(
+                        "Effective state for '{unit_name}' remained {} ({}).",
+                        u_entry.config_state.label(),
+                        u_entry.state_reason
+                    ));
+                }
+            }
+
             Ok(None)
         }
     }
@@ -2301,8 +2802,11 @@ fn reap_finished_handles(handles: &mut Vec<JoinHandle<()>>) {
 
 pub struct StartupWorker {
     next_epoch: AtomicU64,
-    active_epoch: Arc<AtomicU64>,
+    snapshot_epoch: Arc<AtomicU64>,
+    action_epoch: Arc<AtomicU64>,
+    job_mutex: Arc<Mutex<()>>,
     in_flight_jobs: Arc<AtomicUsize>,
+    in_flight_actions: Arc<AtomicUsize>,
     on_event: Arc<dyn Fn(StartupWorkerEvent) + Send + Sync>,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -2314,61 +2818,91 @@ impl StartupWorker {
     {
         Self {
             next_epoch: AtomicU64::new(1),
-            active_epoch: Arc::new(AtomicU64::new(0)),
+            snapshot_epoch: Arc::new(AtomicU64::new(0)),
+            action_epoch: Arc::new(AtomicU64::new(0)),
+            job_mutex: Arc::new(Mutex::new(())),
             in_flight_jobs: Arc::new(AtomicUsize::new(0)),
+            in_flight_actions: Arc::new(AtomicUsize::new(0)),
             on_event: Arc::new(on_event),
             handles: Mutex::new(Vec::new()),
         }
     }
 
     pub fn request_refresh(&self) -> u64 {
+        self.request_refresh_with_paths(StartupDiscoveryPaths::live_default())
+    }
+
+    pub fn request_refresh_with_paths(&self, paths: StartupDiscoveryPaths) -> u64 {
         let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
         reap_finished_handles(&mut guard);
 
         let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
-        self.active_epoch.store(ep, Ordering::SeqCst);
+        self.snapshot_epoch.store(ep, Ordering::SeqCst);
 
-        let active_ep = self.active_epoch.clone();
+        let snap_ep = self.snapshot_epoch.clone();
+        let job_lock = self.job_mutex.clone();
         let cb = self.on_event.clone();
         self.in_flight_jobs.fetch_add(1, Ordering::SeqCst);
         let job_guard = InFlightGuard(self.in_flight_jobs.clone());
 
-        if let Ok(handle) = thread::Builder::new()
+        match thread::Builder::new()
             .name("banyux-startup".to_string())
             .spawn(move || {
                 let _g = job_guard;
-                let paths = StartupDiscoveryPaths::live_default();
+                let _serial = job_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if snap_ep.load(Ordering::SeqCst) != ep {
+                    return;
+                }
                 let snap = collect_startup_snapshot(&paths);
-                if active_ep.load(Ordering::SeqCst) == ep {
+                if snap_ep.load(Ordering::SeqCst) == ep {
                     cb(StartupWorkerEvent::Snapshot {
                         epoch: ep,
                         snapshot: snap,
                     });
                 }
-            })
-        {
-            guard.push(handle);
+            }) {
+            Ok(handle) => {
+                guard.push(handle);
+                ep
+            }
+            Err(_) => {
+                let _ =
+                    self.snapshot_epoch
+                        .compare_exchange(ep, 0, Ordering::SeqCst, Ordering::SeqCst);
+                0
+            }
         }
-        ep
     }
 
     pub fn request_action(&self, req: StartupActionRequest) -> u64 {
+        self.request_action_with_paths(StartupDiscoveryPaths::live_default(), req)
+    }
+
+    pub fn request_action_with_paths(
+        &self,
+        paths: StartupDiscoveryPaths,
+        req: StartupActionRequest,
+    ) -> u64 {
         let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
         reap_finished_handles(&mut guard);
 
         let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
-        self.active_epoch.store(ep, Ordering::SeqCst);
+        self.action_epoch.store(ep, Ordering::SeqCst);
 
-        let active_ep = self.active_epoch.clone();
+        let act_ep = self.action_epoch.clone();
+        let job_lock = self.job_mutex.clone();
         let cb = self.on_event.clone();
         self.in_flight_jobs.fetch_add(1, Ordering::SeqCst);
         let job_guard = InFlightGuard(self.in_flight_jobs.clone());
+        self.in_flight_actions.fetch_add(1, Ordering::SeqCst);
+        let action_guard = InFlightGuard(self.in_flight_actions.clone());
 
-        if let Ok(handle) = thread::Builder::new()
+        match thread::Builder::new()
             .name("banyux-startup".to_string())
             .spawn(move || {
                 let _g = job_guard;
-                let paths = StartupDiscoveryPaths::live_default();
+                let _ag = action_guard;
+                let _serial = job_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let (success, message, undo) = match execute_startup_action(&paths, &req) {
                     Ok(undo_tok) => {
                         let msg = match &req {
@@ -2385,6 +2919,10 @@ impl StartupWorker {
                             StartupActionRequest::RestoreXdgDefault { desktop_id } => {
                                 format!("Restored system vendor default for '{desktop_id}'.")
                             }
+                            StartupActionRequest::UndoXdgOverride(u) => format!(
+                                "Reverted last change to {}.",
+                                u.user_override_path.display()
+                            ),
                             StartupActionRequest::SetSystemdUserEnabled {
                                 unit_name,
                                 enable: true,
@@ -2396,10 +2934,16 @@ impl StartupWorker {
                         };
                         (true, msg, undo_tok)
                     }
-                    Err(err) => (false, err, None),
+                    Err(err) => {
+                        let preserved_undo = match req {
+                            StartupActionRequest::UndoXdgOverride(u) => Some(u),
+                            _ => None,
+                        };
+                        (false, err, preserved_undo)
+                    }
                 };
                 let snapshot = collect_startup_snapshot(&paths);
-                if active_ep.load(Ordering::SeqCst) == ep {
+                if act_ep.load(Ordering::SeqCst) == ep {
                     cb(StartupWorkerEvent::ActionCompleted {
                         epoch: ep,
                         outcome: ActionOutcome {
@@ -2410,27 +2954,51 @@ impl StartupWorker {
                         },
                     });
                 }
-            })
-        {
-            guard.push(handle);
+            }) {
+            Ok(handle) => {
+                guard.push(handle);
+                ep
+            }
+            Err(_) => {
+                let _ =
+                    self.action_epoch
+                        .compare_exchange(ep, 0, Ordering::SeqCst, Ordering::SeqCst);
+                0
+            }
         }
-        ep
     }
 
     pub fn cancel_pending(&self) {
         let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        self.active_epoch.store(0, Ordering::SeqCst);
+        self.snapshot_epoch.store(0, Ordering::SeqCst);
+        reap_finished_handles(&mut guard);
+    }
+
+    pub fn shutdown(&self) {
+        let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        self.snapshot_epoch.store(0, Ordering::SeqCst);
+        self.action_epoch.store(0, Ordering::SeqCst);
         reap_finished_handles(&mut guard);
     }
 
     pub fn active_epoch(&self) -> u64 {
-        self.active_epoch.load(Ordering::SeqCst)
+        self.snapshot_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn active_action_epoch(&self) -> u64 {
+        self.action_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn has_action_in_flight(&self) -> bool {
+        self.action_epoch.load(Ordering::SeqCst) != 0
+            && self.in_flight_actions.load(Ordering::SeqCst) > 0
     }
 
     pub fn is_worker_spawned(&self) -> bool {
         let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
         reap_finished_handles(&mut guard);
-        self.active_epoch.load(Ordering::SeqCst) != 0
+        (self.snapshot_epoch.load(Ordering::SeqCst) != 0
+            || self.action_epoch.load(Ordering::SeqCst) != 0)
             && self.in_flight_jobs.load(Ordering::SeqCst) > 0
     }
 }
@@ -2439,7 +3007,8 @@ impl Drop for StartupWorker {
     fn drop(&mut self) {
         let handles = {
             let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-            self.active_epoch.store(0, Ordering::SeqCst);
+            self.snapshot_epoch.store(0, Ordering::SeqCst);
+            self.action_epoch.store(0, Ordering::SeqCst);
             std::mem::take(&mut *guard)
         };
         for h in handles {
@@ -3065,5 +3634,343 @@ getty@tty1.service loaded active running Getty on tty1
 
         worker.cancel_pending();
         assert_eq!(worker.active_epoch(), 0);
+    }
+
+    #[test]
+    fn review_regressions_symlinks_global_user_wants_quoted_secrets_dropins_and_shebang_procs() {
+        let mut fx = TempFixture::new("review6");
+        let user_dir = fx.paths.user_autostart_dir.as_ref().unwrap().clone();
+        let sys_dir = fx.paths.system_autostart_dirs[0].clone();
+        let usr_cfg = fx.paths.user_systemd_dirs[0].clone();
+        let usr_lib = fx.paths.user_systemd_dirs[1].clone();
+        let sys_etc = fx.paths.system_systemd_dirs[0].clone();
+        let sys_lib = fx.paths.system_systemd_dirs[2].clone();
+
+        // I3: Quoted multi-word secrets, Bearer token, *_KEY/*_PASS, URL user:pass@host, and session script redaction
+        let redacted = redact_sensitive_command(
+            "/usr/bin/sync --password=\"my secret phrase\" --api-key 'two words' AWS_SECRET_ACCESS_KEY=xyz987 Authorization: Bearer jwt_tok_123 https://alice:hunter2@example.com/hook",
+        );
+        assert!(!redacted.contains("secret phrase"));
+        assert!(!redacted.contains("two words"));
+        assert!(!redacted.contains("xyz987"));
+        assert!(!redacted.contains("jwt_tok_123"));
+        assert!(!redacted.contains("hunter2"));
+        assert!(redacted.contains("example.com/hook"));
+
+        let xprofile = fx.paths.session_script_candidates[0].1.clone();
+        fs::write(
+            &xprofile,
+            "export SECRET_KEY=\"top secret value\"\nrclone mount remote: /mnt --pass swordfish99\n",
+        )
+        .unwrap();
+        let preview = read_source_preview(&xprofile).unwrap();
+        assert!(!preview.contains("top secret value"));
+        assert!(!preview.contains("swordfish99"));
+
+        // I1 & I2: Vendor Hidden=true overridden by full user .desktop (omitting Hidden) MUST be Enabled!
+        // Plus X-KDE-autostart-enabled=false and missing Type=Application -> Invalid
+        fs::write(
+            sys_dir.join("vendor-off.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Vendor Disabled App\nExec=vendor-app\nHidden=true\n",
+        )
+        .unwrap();
+        fs::write(
+            user_dir.join("vendor-off.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Vendor Disabled App\nExec=vendor-app\n",
+        )
+        .unwrap();
+        fs::write(
+            sys_dir.join("kde-disabled.desktop"),
+            "[Desktop Entry]\nType=Application\nName=KDE Disabled\nExec=kde-tool\nX-KDE-autostart-enabled=false\n",
+        )
+        .unwrap();
+        fs::write(
+            user_dir.join("notype.desktop"),
+            "[Desktop Entry]\nName=Missing Type\nExec=/usr/bin/true\n",
+        )
+        .unwrap();
+        // C3: Missing TryExec or NotShowIn desktop mismatch must be ReadOnly (not falsely toggleable!)
+        fs::write(
+            sys_dir.join("missing-try.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Missing TryExec\nTryExec=nonexistent_bin_xyz\nExec=nonexistent_bin_xyz\n",
+        )
+        .unwrap();
+
+        // C2: Symlinked user autostart file must be ReadOnly and refused by SetXdgEnabled & RestoreXdgDefault!
+        let dotfiles_target = fx.root.join("dotfiles_app.desktop");
+        fs::write(
+            &dotfiles_target,
+            "[Desktop Entry]\nType=Application\nName=Dotfiles Managed\nExec=blueman-applet\n",
+        )
+        .unwrap();
+        fs::write(
+            sys_dir.join("dotfiles.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Dotfiles Vendor\nExec=blueman-applet\n",
+        )
+        .unwrap();
+        symlink(&dotfiles_target, user_dir.join("dotfiles.desktop")).unwrap();
+
+        // I5: Shebang python3.12 process running `/usr/bin/blueman-applet` matches blueman-applet, while generic python3.12 does NOT match unrelated python3.12 scripts!
+        fx.add_proc(
+            3100,
+            1000,
+            &["/usr/bin/python3.12", "/usr/bin/blueman-applet"],
+        );
+        fs::write(
+            user_dir.join("py-generic.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Generic Python\nExec=python3.12 -m http.server\n",
+        )
+        .unwrap();
+
+        // C3: User systemd unit enabled globally in /usr/lib/systemd/user/*.wants must be ReadOnly!
+        fs::write(
+            usr_lib.join("xdg-user-dirs.service"),
+            "[Unit]\nDescription=User dirs update\n[Service]\nExecStart=/usr/bin/xdg-user-dirs-update\n[Install]\nWantedBy=default.target\n",
+        )
+        .unwrap();
+        let global_usr_wants = usr_lib.join("default.target.wants");
+        fs::create_dir_all(&global_usr_wants).unwrap();
+        symlink(
+            usr_lib.join("xdg-user-dirs.service"),
+            global_usr_wants.join("xdg-user-dirs.service"),
+        )
+        .unwrap();
+
+        // I4: systemd drop-in override (`foo.service.d/override.conf`) + `ExecStart=` empty reset + `\` line continuation + `.wants -> /dev/null` ignored
+        fs::write(
+            sys_lib.join("custom.service"),
+            "[Unit]\nDescription=Base Desc\n[Service]\nExecStart=/usr/bin/old_cmd\n",
+        )
+        .unwrap();
+        let dropin_dir = sys_etc.join("custom.service.d");
+        fs::create_dir_all(&dropin_dir).unwrap();
+        fs::write(
+            dropin_dir.join("override.conf"),
+            "[Service]\nExecStart=\nExecStart=/usr/bin/new_cmd \\\n  --flag-one --token=dropinsecret\n[Install]\nWantedBy=multi-user.target\n",
+        )
+        .unwrap();
+        let m_wants = sys_etc.join("multi-user.target.wants");
+        fs::create_dir_all(&m_wants).unwrap();
+        symlink("/dev/null", m_wants.join("custom.service")).unwrap();
+
+        // I4: User transient unit in $XDG_RUNTIME_DIR/systemd/transient
+        let usr_transient = fx.root.join("run/user/1000/systemd/transient");
+        fs::create_dir_all(&usr_transient).unwrap();
+        fs::write(
+            usr_transient.join("run-job.service"),
+            "[Unit]\nDescription=Transient Job\n[Service]\nExecStart=/usr/bin/sleep 10\n",
+        )
+        .unwrap();
+        fx.paths.user_systemd_dirs = vec![usr_cfg, usr_transient, usr_lib];
+        fx.paths.user_systemd_active_override = Some(true);
+
+        let snap = collect_startup_snapshot(&fx.paths);
+
+        let v_off = snap
+            .entries
+            .iter()
+            .find(|e| e.desktop_or_unit_id == "vendor-off.desktop")
+            .unwrap();
+        assert_eq!(v_off.config_state, StartupConfigState::Enabled);
+
+        let kde_dis = snap
+            .entries
+            .iter()
+            .find(|e| e.desktop_or_unit_id == "kde-disabled.desktop")
+            .unwrap();
+        assert_eq!(kde_dis.config_state, StartupConfigState::Disabled);
+
+        let notype = snap
+            .entries
+            .iter()
+            .find(|e| e.desktop_or_unit_id == "notype.desktop")
+            .unwrap();
+        assert_eq!(notype.config_state, StartupConfigState::Invalid);
+
+        let missing_try = snap
+            .entries
+            .iter()
+            .find(|e| e.desktop_or_unit_id == "missing-try.desktop")
+            .unwrap();
+        assert!(matches!(
+            missing_try.eligibility,
+            ActionEligibility::ReadOnly { .. }
+        ));
+
+        let dotf = snap
+            .entries
+            .iter()
+            .find(|e| e.desktop_or_unit_id == "dotfiles.desktop")
+            .unwrap();
+        assert!(matches!(
+            dotf.eligibility,
+            ActionEligibility::ReadOnly { .. }
+        ));
+        assert_eq!(
+            dotf.runtime_state,
+            StartupRuntimeState::Running { pid: Some(3100) }
+        );
+        assert!(dotf.source_readable);
+
+        // Symlinked user file rejected by both SetXdgEnabled and RestoreXdgDefault
+        assert!(execute_startup_action(
+            &fx.paths,
+            &StartupActionRequest::SetXdgEnabled {
+                desktop_id: "dotfiles.desktop".to_string(),
+                enable: false,
+            }
+        )
+        .is_err());
+        assert!(execute_startup_action(
+            &fx.paths,
+            &StartupActionRequest::RestoreXdgDefault {
+                desktop_id: "dotfiles.desktop".to_string(),
+            }
+        )
+        .is_err());
+        assert!(fs::symlink_metadata(user_dir.join("dotfiles.desktop"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Generic python3.12 is NotTracked
+        let py_gen = snap
+            .entries
+            .iter()
+            .find(|e| e.desktop_or_unit_id == "py-generic.desktop")
+            .unwrap();
+        assert_eq!(py_gen.runtime_state, StartupRuntimeState::NotTracked);
+
+        // Global user wants -> ReadOnly
+        let xdg_ud = snap
+            .entries
+            .iter()
+            .find(|e| e.desktop_or_unit_id == "xdg-user-dirs.service")
+            .unwrap();
+        assert_eq!(xdg_ud.config_state, StartupConfigState::Enabled);
+        assert!(matches!(
+            xdg_ud.eligibility,
+            ActionEligibility::ReadOnly { .. }
+        ));
+
+        // Drop-in override + ExecStart reset + continuation + /dev/null .wants ignored -> Disabled (not Enabled!)
+        let cust = snap
+            .entries
+            .iter()
+            .find(|e| e.desktop_or_unit_id == "custom.service")
+            .unwrap();
+        assert_eq!(cust.config_state, StartupConfigState::Disabled);
+        let cust_cmd = cust.command_display.as_deref().unwrap();
+        assert!(cust_cmd.contains("/usr/bin/new_cmd --flag-one"));
+        assert!(!cust_cmd.contains("dropinsecret"));
+
+        // Transient user unit
+        let tr = snap
+            .entries
+            .iter()
+            .find(|e| e.desktop_or_unit_id == "run-job.service")
+            .unwrap();
+        assert_eq!(tr.config_state, StartupConfigState::Transient);
+
+        // M2: Search matches source_path
+        let q_path = StartupQuery {
+            search: "transient/run-job".to_string(),
+            ..StartupQuery::default()
+        };
+        let path_hits = query_startup_entries(&snap.entries, &q_path);
+        assert_eq!(path_hits.len(), 1);
+
+        // M4: Malformed system crontab `@reboot root` without command is skipped cleanly
+        let crontab = fx.paths.cron_files[0].1.clone();
+        fs::write(
+            &crontab,
+            "@reboot root\n@reboot root /usr/local/bin/valid-boot-task\n",
+        )
+        .unwrap();
+        let cron_entries = collect_cron_reboot_entries(&fx.paths);
+        assert_eq!(cron_entries.len(), 1);
+        assert!(cron_entries[0]
+            .command_display
+            .as_deref()
+            .unwrap()
+            .contains("valid-boot-task"));
+
+        // C3: Attempting SetXdgEnabled(true) on missing TryExec entry rolls back automatically
+        assert!(execute_startup_action(
+            &fx.paths,
+            &StartupActionRequest::SetXdgEnabled {
+                desktop_id: "missing-try.desktop".to_string(),
+                enable: true,
+            }
+        )
+        .is_err());
+        assert!(!user_dir.join("missing-try.desktop").exists());
+
+        // C1 & C4: StartupWorker serializes refresh + action, preserves ActionCompleted across cancel_pending(), and supports UndoXdgOverride
+        fs::write(
+            sys_dir.join("kde-toggle.desktop"),
+            "[Desktop Entry]\nType=Application\nName=KDE Toggle\nExec=kde-toggle\nX-KDE-autostart-enabled=true\nX-GNOME-Autostart-enabled=true\n",
+        )
+        .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel::<StartupWorkerEvent>();
+        let worker = StartupWorker::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+
+        let act_ep = worker.request_action_with_paths(
+            fx.paths.clone(),
+            StartupActionRequest::SetXdgEnabled {
+                desktop_id: "kde-toggle.desktop".to_string(),
+                enable: false,
+            },
+        );
+        let _ref_ep = worker.request_refresh_with_paths(fx.paths.clone());
+        // Simulate transient navigation away before action completes: snapshot cancelled, action preserved!
+        worker.cancel_pending();
+        assert_eq!(worker.active_epoch(), 0);
+        assert_eq!(worker.active_action_epoch(), act_ep);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_outcome: Option<ActionOutcome> = None;
+        while Instant::now() < deadline {
+            if let Ok(StartupWorkerEvent::ActionCompleted { epoch, outcome }) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                assert_eq!(epoch, act_ep);
+                got_outcome = Some(outcome);
+                break;
+            }
+        }
+        let outcome = got_outcome.expect("ActionCompleted must not be dropped by cancel_pending");
+        assert!(outcome.success);
+        let undo_tok = outcome.undo.expect("SetXdgEnabled must return undo token");
+        let overridden_txt = fs::read_to_string(user_dir.join("kde-toggle.desktop")).unwrap();
+        assert!(overridden_txt.contains("Hidden=true"));
+        assert!(overridden_txt.contains("X-KDE-autostart-enabled=false"));
+        assert!(overridden_txt.contains("X-GNOME-Autostart-enabled=false"));
+
+        // Off-thread UndoXdgOverride removes the newly created override cleanly
+        let undo_ep = worker.request_action_with_paths(
+            fx.paths.clone(),
+            StartupActionRequest::UndoXdgOverride(undo_tok),
+        );
+        let mut undone = false;
+        while Instant::now() < deadline {
+            if let Ok(StartupWorkerEvent::ActionCompleted { epoch, outcome }) =
+                rx.recv_timeout(Duration::from_millis(50))
+            {
+                if epoch == undo_ep {
+                    assert!(outcome.success);
+                    assert!(outcome.undo.is_none());
+                    undone = true;
+                    break;
+                }
+            }
+        }
+        assert!(undone);
+        assert!(!user_dir.join("kde-toggle.desktop").exists());
+        worker.shutdown();
+        assert_eq!(worker.active_action_epoch(), 0);
     }
 }

@@ -1080,6 +1080,7 @@ fn verify_startup_manager_filtering_inspector_actions_and_virtualization() {
             command_display: Some("/usr/bin/nextcloud --background".to_string()),
             raw_exec: Some("/usr/bin/nextcloud --background".to_string()),
             source_path: PathBuf::from("/home/user/.config/autostart/nextcloud.desktop"),
+            source_readable: false,
             overridden_system_path: None,
             state_reason: "Enabled in XDG autostart configuration.".to_string(),
             eligibility: ActionEligibility::XdgToggle {
@@ -1100,6 +1101,7 @@ fn verify_startup_manager_filtering_inspector_actions_and_virtualization() {
             command_display: Some("/usr/games/steam -silent".to_string()),
             raw_exec: Some("/usr/games/steam -silent".to_string()),
             source_path: PathBuf::from("/home/user/.config/autostart/steam.desktop"),
+            source_readable: false,
             overridden_system_path: Some(PathBuf::from("/etc/xdg/autostart/steam.desktop")),
             state_reason: "Disabled via Hidden=true in user override (~/.config/autostart)."
                 .to_string(),
@@ -1121,6 +1123,7 @@ fn verify_startup_manager_filtering_inspector_actions_and_virtualization() {
             command_display: Some("/usr/bin/dockerd".to_string()),
             raw_exec: Some("/usr/bin/dockerd".to_string()),
             source_path: PathBuf::from("/usr/lib/systemd/system/docker.service"),
+            source_readable: false,
             overridden_system_path: None,
             state_reason: "Disabled at startup (installable for multi-user.target).".to_string(),
             eligibility: ActionEligibility::ReadOnly {
@@ -1234,6 +1237,7 @@ fn verify_startup_manager_filtering_inspector_actions_and_virtualization() {
                 command_display: Some(format!("/usr/lib/svc_{i:03}")),
                 raw_exec: Some(format!("/usr/lib/svc_{i:03}")),
                 source_path: PathBuf::from(format!("/usr/lib/systemd/system/svc_{i:03}.service")),
+                source_readable: false,
                 overridden_system_path: None,
                 state_reason: "Static unit".to_string(),
                 eligibility: ActionEligibility::ReadOnly {

@@ -293,18 +293,38 @@ impl LazyPageRegistry {
                     let Some(worker) = wk_ref.upgrade() else {
                         return;
                     };
+                    if worker.has_action_in_flight() {
+                        return;
+                    }
                     if let Some(sm_rc) = sm_ref.upgrade() {
                         if let Some(p) = sm_rc.borrow().as_ref() {
                             p.set_refreshing(true);
                         }
                     }
-                    let _ = worker.request_refresh();
+                    if worker.request_refresh() == 0 {
+                        if let Some(sm_rc) = sm_ref.upgrade() {
+                            if let Some(p) = sm_rc.borrow().as_ref() {
+                                p.set_refreshing(false);
+                            }
+                        }
+                    }
                 });
 
                 let wk_act = Rc::downgrade(&self.startup_worker);
+                let sm_act = Rc::downgrade(&self.startup_manager);
                 let on_action: Rc<dyn Fn(StartupActionRequest)> = Rc::new(move |req| {
-                    if let Some(worker) = wk_act.upgrade() {
-                        let _ = worker.request_action(req);
+                    let Some(worker) = wk_act.upgrade() else {
+                        return;
+                    };
+                    if worker.request_action(req) == 0 {
+                        if let Some(sm_rc) = sm_act.upgrade() {
+                            if let Some(p) = sm_rc.borrow().as_ref() {
+                                p.mark_action_dispatch_failed(
+                                    "Failed to start background worker thread for startup action."
+                                        .to_string(),
+                                );
+                            }
+                        }
                     }
                 });
 
@@ -546,8 +566,10 @@ impl BanyuxShell {
             }
             if active != PageId::StartupManager && startup_worker_for_notify.active_epoch() != 0 {
                 startup_worker_for_notify.cancel_pending();
-                if let Some(sm) = sm_for_notify.borrow().as_ref() {
-                    sm.set_refreshing(false);
+                if !startup_worker_for_notify.has_action_in_flight() {
+                    if let Some(sm) = sm_for_notify.borrow().as_ref() {
+                        sm.set_refreshing(false);
+                    }
                 }
             }
 
@@ -601,12 +623,16 @@ impl BanyuxShell {
                         }
                     }
                 }
-                PageId::StartupManager => {
+                PageId::StartupManager if !startup_worker_for_notify.has_action_in_flight() => {
                     // On-demand asynchronous collection with 0 periodic timers
                     if let Some(p) = sm_for_notify.borrow().as_ref() {
                         p.set_refreshing(true);
                     }
-                    let _ = startup_worker_for_notify.request_refresh();
+                    if startup_worker_for_notify.request_refresh() == 0 {
+                        if let Some(p) = sm_for_notify.borrow().as_ref() {
+                            p.set_refreshing(false);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -666,13 +692,19 @@ impl BanyuxShell {
     }
 
     pub fn request_startup_refresh_once(&self) {
-        if self.active_page() != PageId::StartupManager {
+        if self.active_page() != PageId::StartupManager
+            || self.startup_worker.has_action_in_flight()
+        {
             return;
         }
         if let Some(page) = self.startup_manager_slot.borrow().as_ref() {
             page.set_refreshing(true);
         }
-        let _ = self.startup_worker.request_refresh();
+        if self.startup_worker.request_refresh() == 0 {
+            if let Some(page) = self.startup_manager_slot.borrow().as_ref() {
+                page.set_refreshing(false);
+            }
+        }
     }
 
     pub fn set_network_live_monitoring(&self, enabled: bool) {
@@ -760,7 +792,7 @@ impl BanyuxShell {
         self.proc_worker.deactivate_and_reset();
         self.storage_worker.clear_active_scan();
         self.net_worker.deactivate_and_reset();
-        self.startup_worker.cancel_pending();
+        self.startup_worker.shutdown();
     }
 
     pub fn debug_weak_stack(&self) -> glib::WeakRef<gtk4::Stack> {
@@ -938,34 +970,40 @@ fn register_startup_receiver(
                     while rx.borrow().try_recv().is_ok() {}
                     return;
                 };
-                let cur_epoch = worker.active_epoch();
-                let mut latest: Option<StartupWorkerEvent> = None;
+                let cur_snap_epoch = worker.active_epoch();
+                let cur_act_epoch = worker.active_action_epoch();
+                let mut latest_snapshot = None;
+                let mut latest_action = None;
                 {
                     let rx_guard = rx.borrow();
                     while let Ok(ev) = rx_guard.try_recv() {
-                        let ev_epoch = match &ev {
-                            StartupWorkerEvent::Snapshot { epoch, .. }
-                            | StartupWorkerEvent::ActionCompleted { epoch, .. } => *epoch,
-                        };
-                        if cur_epoch != 0 && ev_epoch == cur_epoch {
-                            latest = Some(ev);
+                        match ev {
+                            StartupWorkerEvent::Snapshot { epoch, snapshot } => {
+                                if cur_snap_epoch != 0 && epoch == cur_snap_epoch {
+                                    latest_snapshot = Some(snapshot);
+                                }
+                            }
+                            StartupWorkerEvent::ActionCompleted { epoch, outcome } => {
+                                if cur_act_epoch != 0 && epoch == cur_act_epoch {
+                                    latest_action = Some(outcome);
+                                }
+                            }
                         }
                     }
                 }
-                let Some(ev) = latest else {
+                if latest_action.is_none() && latest_snapshot.is_none() {
                     return;
-                };
+                }
                 let Some(sm_rc) = sm_weak.upgrade() else {
                     return;
                 };
                 let Some(page) = sm_rc.borrow().as_ref().cloned() else {
                     return;
                 };
-                match ev {
-                    StartupWorkerEvent::Snapshot { snapshot, .. } => page.apply_snapshot(snapshot),
-                    StartupWorkerEvent::ActionCompleted { outcome, .. } => {
-                        page.apply_action_outcome(outcome);
-                    }
+                if let Some(outcome) = latest_action {
+                    page.apply_action_outcome(outcome);
+                } else if let Some(snapshot) = latest_snapshot {
+                    page.apply_snapshot(snapshot);
                 }
             }),
         );

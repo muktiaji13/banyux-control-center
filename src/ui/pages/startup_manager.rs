@@ -2,10 +2,9 @@
 // Copyright (C) 2026 Mukutist
 
 use crate::system::startup::{
-    query_startup_entries, read_source_preview, rollback_xdg_undo, ActionEligibility,
-    ActionOutcome, MechanismFilter, ScopeFilter, StartupActionRequest, StartupConfigState,
-    StartupEntry, StartupQuery, StartupRuntimeState, StartupScope, StartupSnapshot, StartupSortKey,
-    StateFilter, XdgUndoToken,
+    query_startup_entries, read_source_preview, ActionEligibility, ActionOutcome, MechanismFilter,
+    ScopeFilter, StartupActionRequest, StartupConfigState, StartupEntry, StartupQuery,
+    StartupRuntimeState, StartupScope, StartupSnapshot, StartupSortKey, StateFilter, XdgUndoToken,
 };
 use crate::ui::components::page_header::PageHeader;
 use crate::ui::components::status_badge::{BadgeTone, StatusBadge};
@@ -109,7 +108,6 @@ struct StartupManagerInner {
     // Inspector & Callbacks
     inspector: InspectorWidgets,
     state: RefCell<MutableState>,
-    on_manual_refresh: Rc<dyn Fn()>,
     on_action: Rc<dyn Fn(StartupActionRequest)>,
 }
 
@@ -488,7 +486,6 @@ impl StartupManagerPage {
                 action_in_flight: false,
                 view_gen: 1,
             }),
-            on_manual_refresh,
             on_action,
         });
 
@@ -511,13 +508,24 @@ impl StartupManagerPage {
     }
 
     pub fn apply_snapshot(&self, snapshot: StartupSnapshot) {
-        self.inner
-            .header
-            .set_sampled_time(&snapshot.sampled_time_hms);
-        {
+        let keep_spinning = {
             let mut st = self.inner.state.borrow_mut();
-            st.action_in_flight = false;
+            if !st.action_in_flight
+                && st
+                    .feedback_message
+                    .as_ref()
+                    .map(|(_, m)| m == "Applying startup configuration change…")
+                    .unwrap_or(false)
+            {
+                st.feedback_message = None;
+            }
             st.snapshot = Some(snapshot);
+            st.action_in_flight
+        };
+        if keep_spinning {
+            self.inner.header.set_refreshing(true);
+        } else if let Some(snap) = self.inner.state.borrow().snapshot.as_ref() {
+            self.inner.header.set_sampled_time(&snap.sampled_time_hms);
         }
         recompute_filter_and_refresh_ui(&self.inner);
     }
@@ -529,13 +537,23 @@ impl StartupManagerPage {
         {
             let mut st = self.inner.state.borrow_mut();
             st.action_in_flight = false;
-            if outcome.success {
+            if outcome.success || outcome.undo.is_some() {
                 st.last_undo = outcome.undo;
             }
             st.feedback_message = Some((outcome.success, outcome.message));
             st.snapshot = Some(outcome.snapshot);
         }
         recompute_filter_and_refresh_ui(&self.inner);
+    }
+
+    pub fn mark_action_dispatch_failed(&self, message: String) {
+        self.inner.header.set_refreshing(false);
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.action_in_flight = false;
+            st.feedback_message = Some((false, message));
+        }
+        refresh_inspector(&self.inner);
     }
 
     pub fn set_search_query(&self, text: &str) {
@@ -1070,6 +1088,14 @@ fn selected_entry_clone(inner: &StartupManagerInner) -> Option<StartupEntry> {
     snap.entries.iter().find(|e| &e.id == sel_id).cloned()
 }
 
+fn apply_feedback_tone(lbl: &gtk4::Label, ok_opt: Option<bool>) {
+    if ok_opt == Some(false) {
+        lbl.add_css_class("tone-danger");
+    } else {
+        lbl.remove_css_class("tone-danger");
+    }
+}
+
 fn refresh_inspector(inner: &StartupManagerInner) {
     let (entry_opt, has_undo, feedback_opt, in_flight) = {
         let st = inner.state.borrow();
@@ -1090,6 +1116,10 @@ fn refresh_inspector(inner: &StartupManagerInner) {
         .inspector
         .undo_btn
         .set_sensitive(has_undo && !in_flight);
+    apply_feedback_tone(
+        &inner.inspector.feedback_lbl,
+        feedback_opt.as_ref().map(|(ok, _)| *ok),
+    );
 
     let Some(entry) = entry_opt else {
         set_text_if_changed(&inner.inspector.name_lbl, "No Entry Selected");
@@ -1174,7 +1204,7 @@ fn refresh_inspector(inner: &StartupManagerInner) {
     inner
         .inspector
         .source_btn
-        .set_sensitive(entry.source_path.is_file());
+        .set_sensitive(entry.source_readable);
 
     let can_restore = !in_flight && entry.overridden_system_path.is_some();
     inner.inspector.restore_btn.set_sensitive(can_restore);
@@ -1291,6 +1321,7 @@ fn show_action_confirmation_modal(
     let modal = gtk4::Window::builder()
         .title(title)
         .modal(true)
+        .destroy_with_parent(true)
         .resizable(false)
         .default_width(460)
         .build();
@@ -1340,7 +1371,9 @@ fn show_action_confirmation_modal(
     let weak_inner = Rc::downgrade(inner);
     confirm_btn.connect_clicked(move |_| {
         if let Some(rc) = weak_inner.upgrade() {
-            dispatch_confirmed_action(&rc, req.clone());
+            if !rc.state.borrow().action_in_flight {
+                dispatch_confirmed_action(&rc, req.clone());
+            }
         }
         modal_ok.close();
     });
@@ -1366,6 +1399,7 @@ fn show_source_preview_modal(inner: &StartupManagerInner, entry: &StartupEntry) 
     let modal = gtk4::Window::builder()
         .title(format!("Source Configuration — {}", entry.name))
         .modal(true)
+        .destroy_with_parent(true)
         .default_width(680)
         .default_height(460)
         .build();
@@ -1558,7 +1592,11 @@ fn wire_controls(inner: &Rc<StartupManagerInner>) {
         let weak = Rc::downgrade(inner);
         btn.connect_clicked(move |_| {
             if let Some(rc) = weak.upgrade() {
-                rc.state.borrow_mut().query.scope = scope;
+                {
+                    let mut st = rc.state.borrow_mut();
+                    st.query.scope = scope;
+                    st.feedback_message = None;
+                }
                 sync_filter_buttons(&rc);
                 recompute_filter_and_refresh_ui(&rc);
             }
@@ -1574,7 +1612,11 @@ fn wire_controls(inner: &Rc<StartupManagerInner>) {
         let weak = Rc::downgrade(inner);
         btn.connect_clicked(move |_| {
             if let Some(rc) = weak.upgrade() {
-                rc.state.borrow_mut().query.mechanism = mech;
+                {
+                    let mut st = rc.state.borrow_mut();
+                    st.query.mechanism = mech;
+                    st.feedback_message = None;
+                }
                 sync_filter_buttons(&rc);
                 recompute_filter_and_refresh_ui(&rc);
             }
@@ -1589,7 +1631,11 @@ fn wire_controls(inner: &Rc<StartupManagerInner>) {
         let weak = Rc::downgrade(inner);
         btn.connect_clicked(move |_| {
             if let Some(rc) = weak.upgrade() {
-                rc.state.borrow_mut().query.state = st_f;
+                {
+                    let mut st = rc.state.borrow_mut();
+                    st.query.state = st_f;
+                    st.feedback_message = None;
+                }
                 sync_filter_buttons(&rc);
                 recompute_filter_and_refresh_ui(&rc);
             }
@@ -1654,6 +1700,9 @@ fn wire_controls(inner: &Rc<StartupManagerInner>) {
         let Some(rc) = weak.upgrade() else {
             return;
         };
+        if rc.state.borrow().action_in_flight {
+            return;
+        }
         let Some(entry) = selected_entry_clone(&rc) else {
             return;
         };
@@ -1724,6 +1773,9 @@ fn wire_controls(inner: &Rc<StartupManagerInner>) {
         let Some(rc) = weak.upgrade() else {
             return;
         };
+        if rc.state.borrow().action_in_flight {
+            return;
+        }
         let Some((req, user_override, vendor_path)) = build_restore_request_for_selected(&rc)
         else {
             return;
@@ -1743,31 +1795,18 @@ fn wire_controls(inner: &Rc<StartupManagerInner>) {
         );
     });
 
-    // Undo Last Override Button
+    // Undo Last Override Button (executed asynchronously via StartupWorker)
     let weak = Rc::downgrade(inner);
     inner.inspector.undo_btn.connect_clicked(move |_| {
         let Some(rc) = weak.upgrade() else {
             return;
         };
+        if rc.state.borrow().action_in_flight {
+            return;
+        }
         let tok = rc.state.borrow_mut().last_undo.take();
         if let Some(undo) = tok {
-            match rollback_xdg_undo(&undo) {
-                Ok(()) => {
-                    rc.state.borrow_mut().feedback_message = Some((
-                        true,
-                        format!(
-                            "Reverted last change to {}.",
-                            undo.user_override_path.display()
-                        ),
-                    ));
-                    rc.header.set_refreshing(true);
-                    (rc.on_manual_refresh)();
-                }
-                Err(err) => {
-                    rc.state.borrow_mut().feedback_message = Some((false, err));
-                    refresh_inspector(&rc);
-                }
-            }
+            dispatch_confirmed_action(&rc, StartupActionRequest::UndoXdgOverride(undo));
         }
     });
 
