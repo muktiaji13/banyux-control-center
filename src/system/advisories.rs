@@ -157,7 +157,10 @@ pub fn evaluate_advisories(
         } else if temp >= 80.0 {
             advisories.push(SystemAdvisory {
                 severity: AdvisorySeverity::Warning,
-                title: format!("CPU temperature is elevated ({})", format_temp_celsius(temp)),
+                title: format!(
+                    "CPU temperature is elevated ({})",
+                    format_temp_celsius(temp)
+                ),
                 description: "Processor temperature is above 80°C under current load.".to_string(),
                 action_label: "Inspect",
                 target: AdvisoryTarget::DeviceHealth,

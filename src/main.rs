@@ -4,7 +4,26 @@
 // This file is part of BANYUX Control Center (org.banyux.ControlCenter).
 // Licensed under the GNU General Public License v3.0 or later; see LICENSE.
 
-fn main() {}
+use banyux_control_center::app::{is_running_as_root, run};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    // SAFETY: `geteuid` is an async-signal-safe POSIX syscall taking no arguments.
+    let euid = unsafe { libc::geteuid() };
+    if is_running_as_root(euid) {
+        eprintln!(
+            "Error: BANYUX Control Center must not be run directly as root. Launch as a standard desktop user."
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let code = run();
+    if code == gtk4::glib::ExitCode::SUCCESS {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
 
 #[cfg(test)]
 mod tests {

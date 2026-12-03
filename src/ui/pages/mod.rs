@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mukutist
 
 pub mod backup_recovery;
+pub mod dashboard;
 pub mod device_health;
 pub mod network_monitor;
 pub mod settings;

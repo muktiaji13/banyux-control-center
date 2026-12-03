@@ -87,7 +87,7 @@ pub fn collect_root_storage() -> Option<RootStorageSnapshot> {
     let (device, fs_type) = fs::read_to_string("/proc/mounts")
         .ok()
         .and_then(|s| parse_root_mount_from_str(&s))
-        .unwrap_or_else(|| ("/".to_string(), "unknown".to_string()));
+        .unwrap_or_else(|| ("/".to_string(), detect_root_fs_magic().to_string()));
 
     Some(RootStorageSnapshot {
         mount_point: "/",
@@ -98,6 +98,27 @@ pub fn collect_root_storage() -> Option<RootStorageSnapshot> {
         total_bytes,
         usage_percent,
     })
+}
+
+fn detect_root_fs_magic() -> &'static str {
+    let mut sfs = MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `c"/"` is a valid NUL-terminated path and `sfs` points to valid writable stack memory.
+    if unsafe { libc::statfs(c"/".as_ptr(), sfs.as_mut_ptr()) } != 0 {
+        return "rootfs";
+    }
+    // SAFETY: `statfs` returned 0, so `sfs` is initialized.
+    #[allow(clippy::unnecessary_cast)]
+    let f_type = unsafe { sfs.assume_init() }.f_type as i64;
+    match f_type {
+        0xEF53 => "ext4",
+        0x9123_683E => "btrfs",
+        0x5846_5342 => "xfs",
+        0xF2F5_2010 => "f2fs",
+        0x2FC1_2FC1 => "zfs",
+        0x794C_7630 => "overlay",
+        0x0102_1994 => "tmpfs",
+        _ => "linux-fs",
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mukutist
+
+use crate::config::{AppConfig, APP_NAME, CPU_WARMUP_MS};
+use crate::system::host::collect_host_summary;
+use crate::system::DashboardCollector;
+use crate::ui::pages::{
+    backup_recovery, dashboard::DashboardPage, device_health, network_monitor, settings,
+    startup_manager, storage_analyzer, system_care, task_manager,
+};
+use crate::ui::sidebar::SidebarView;
+use crate::ui::{load_css_provider, PageId};
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Once;
+use std::time::Duration;
+
+#[derive(Default)]
+struct ActiveTimers {
+    warmup: Option<glib::SourceId>,
+    periodic: Option<glib::SourceId>,
+}
+
+impl ActiveTimers {
+    fn stop_all(&mut self) {
+        if let Some(id) = self.warmup.take() {
+            id.remove();
+        }
+        if let Some(id) = self.periodic.take() {
+            id.remove();
+        }
+    }
+
+    fn count(&self) -> usize {
+        usize::from(self.warmup.is_some()) + usize::from(self.periodic.is_some())
+    }
+}
+
+#[derive(Clone)]
+pub struct BanyuxShell {
+    root: gtk4::Box,
+    stack: gtk4::Stack,
+    sidebar: SidebarView,
+    timers: Rc<RefCell<ActiveTimers>>,
+}
+
+impl BanyuxShell {
+    pub fn new(config: AppConfig) -> Self {
+        let host = collect_host_summary();
+        let collector = Rc::new(RefCell::new(DashboardCollector::new()));
+        let timers = Rc::new(RefCell::new(ActiveTimers::default()));
+
+        let stack = gtk4::Stack::new();
+        stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+        stack.set_transition_duration(120);
+        stack.set_hexpand(true);
+        stack.set_vexpand(true);
+
+        let stack_for_sidebar = stack.clone();
+        let sidebar = SidebarView::new(&host, move |page| {
+            stack_for_sidebar.set_visible_child_name(page.stack_name());
+        });
+
+        let stack_for_dash_nav = stack.clone();
+        let on_navigate: Rc<dyn Fn(PageId)> = Rc::new(move |page| {
+            stack_for_dash_nav.set_visible_child_name(page.stack_name());
+        });
+
+        let dashboard_slot: Rc<RefCell<Option<DashboardPage>>> = Rc::new(RefCell::new(None));
+
+        let collector_manual = collector.clone();
+        let dash_manual = dashboard_slot.clone();
+        let on_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
+            refresh_dashboard_once(&collector_manual, &dash_manual);
+        });
+
+        let dashboard_page = DashboardPage::new(&host, on_navigate, on_manual_refresh);
+        stack.add_named(
+            dashboard_page.widget(),
+            Some(PageId::Dashboard.stack_name()),
+        );
+        *dashboard_slot.borrow_mut() = Some(dashboard_page);
+
+        stack.add_named(
+            &device_health::build_page(),
+            Some(PageId::DeviceHealth.stack_name()),
+        );
+        stack.add_named(
+            &task_manager::build_page(),
+            Some(PageId::TaskManager.stack_name()),
+        );
+        stack.add_named(
+            &storage_analyzer::build_page(),
+            Some(PageId::StorageAnalyzer.stack_name()),
+        );
+        stack.add_named(
+            &network_monitor::build_page(),
+            Some(PageId::NetworkMonitor.stack_name()),
+        );
+        stack.add_named(
+            &startup_manager::build_page(),
+            Some(PageId::StartupManager.stack_name()),
+        );
+        stack.add_named(
+            &system_care::build_page(),
+            Some(PageId::SystemCare.stack_name()),
+        );
+        stack.add_named(
+            &backup_recovery::build_page(),
+            Some(PageId::BackupRecovery.stack_name()),
+        );
+        stack.add_named(&settings::build_page(), Some(PageId::Settings.stack_name()));
+
+        let scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&stack)
+            .build();
+        scroll.add_css_class("banyux-canvas");
+
+        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        root.add_css_class("banyux-canvas");
+        root.append(sidebar.widget());
+        root.append(&scroll);
+
+        let sidebar_for_notify = sidebar.clone();
+        let timers_for_notify = timers.clone();
+        let collector_for_notify = collector.clone();
+        let dash_for_notify = dashboard_slot.clone();
+        let dashboard_interval = config.refresh.dashboard_secs.max(1);
+
+        stack.connect_visible_child_name_notify(move |stk| {
+            timers_for_notify.borrow_mut().stop_all();
+            let active = stk
+                .visible_child_name()
+                .and_then(|n| PageId::from_stack_name(&n))
+                .unwrap_or(PageId::Dashboard);
+            sidebar_for_notify.set_active(active);
+
+            if active == PageId::Dashboard {
+                activate_dashboard_monitoring(
+                    &timers_for_notify,
+                    &collector_for_notify,
+                    &dash_for_notify,
+                    dashboard_interval,
+                );
+            }
+        });
+
+        stack.set_visible_child_name(PageId::Dashboard.stack_name());
+        if timers.borrow().count() == 0 {
+            activate_dashboard_monitoring(&timers, &collector, &dashboard_slot, dashboard_interval);
+        }
+
+        Self {
+            root,
+            stack,
+            sidebar,
+            timers,
+        }
+    }
+
+    pub fn widget(&self) -> &gtk4::Box {
+        &self.root
+    }
+
+    pub fn navigate_to(&self, page: PageId) {
+        self.stack.set_visible_child_name(page.stack_name());
+        self.sidebar.set_active(page);
+    }
+
+    pub fn active_page(&self) -> PageId {
+        self.stack
+            .visible_child_name()
+            .and_then(|s| PageId::from_stack_name(&s))
+            .unwrap_or(PageId::Dashboard)
+    }
+
+    pub fn active_timer_count(&self) -> usize {
+        self.timers.borrow().count()
+    }
+
+    pub fn shutdown(&self) {
+        self.timers.borrow_mut().stop_all();
+    }
+}
+
+fn refresh_dashboard_once(
+    collector: &Rc<RefCell<DashboardCollector>>,
+    dashboard: &Rc<RefCell<Option<DashboardPage>>>,
+) {
+    let snap = collector.borrow_mut().collect();
+    if let Some(page) = dashboard.borrow_mut().as_mut() {
+        page.apply_snapshot(&snap);
+    }
+}
+
+fn activate_dashboard_monitoring(
+    timers: &Rc<RefCell<ActiveTimers>>,
+    collector: &Rc<RefCell<DashboardCollector>>,
+    dashboard: &Rc<RefCell<Option<DashboardPage>>>,
+    interval_secs: u32,
+) {
+    timers.borrow_mut().stop_all();
+    refresh_dashboard_once(collector, dashboard);
+
+    let timers_warmup = timers.clone();
+    let collector_warmup = collector.clone();
+    let dash_warmup = dashboard.clone();
+    let warmup_id = glib::timeout_add_local_once(Duration::from_millis(CPU_WARMUP_MS), move || {
+        timers_warmup.borrow_mut().warmup = None;
+        refresh_dashboard_once(&collector_warmup, &dash_warmup);
+    });
+
+    let collector_periodic = collector.clone();
+    let dash_periodic = dashboard.clone();
+    let periodic_id = glib::timeout_add_seconds_local(interval_secs, move || {
+        refresh_dashboard_once(&collector_periodic, &dash_periodic);
+        glib::ControlFlow::Continue
+    });
+
+    let mut guard = timers.borrow_mut();
+    guard.warmup = Some(warmup_id);
+    guard.periodic = Some(periodic_id);
+}
+
+static CSS_INSTALLED: Once = Once::new();
+
+fn ensure_display_stylesheet() {
+    CSS_INSTALLED.call_once(|| {
+        if let Some(display) = gdk::Display::default() {
+            let provider = load_css_provider();
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    });
+}
+
+pub fn build_application_window(
+    app: &gtk4::Application,
+    config: AppConfig,
+) -> gtk4::ApplicationWindow {
+    ensure_display_stylesheet();
+    let shell = BanyuxShell::new(config);
+
+    let window = gtk4::ApplicationWindow::builder()
+        .application(app)
+        .title(APP_NAME)
+        .default_width(1280)
+        .default_height(800)
+        .width_request(960)
+        .height_request(600)
+        .child(shell.widget())
+        .build();
+    window.add_css_class("banyux-window");
+
+    // Optional startup route hook via GAction so automated checks can switch pages cleanly
+    let shell_action = shell.clone();
+    let nav_action = gtk4::gio::SimpleAction::new("navigate", Some(glib::VariantTy::STRING));
+    nav_action.connect_activate(move |_, param| {
+        if let Some(name) = param.and_then(|v| v.get::<String>()) {
+            if let Some(page) = PageId::from_stack_name(&name) {
+                shell_action.navigate_to(page);
+            }
+        }
+    });
+    window.add_action(&nav_action);
+
+    if let Ok(initial) = std::env::var("BANYUX_INITIAL_PAGE") {
+        if let Some(page) = PageId::from_stack_name(initial.trim()) {
+            shell.navigate_to(page);
+        }
+    }
+
+    let shell_close = shell;
+    window.connect_close_request(move |_| {
+        shell_close.shutdown();
+        glib::Propagation::Proceed
+    });
+
+    window
+}

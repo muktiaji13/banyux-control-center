@@ -70,11 +70,12 @@ impl NetworkCollector {
             if prev.interface == iface {
                 let elapsed = now.saturating_duration_since(prev.sampled_at);
                 if elapsed < MIN_NET_SAMPLE_GAP {
-                    return self.last_state.clone().unwrap_or_else(|| {
-                        NetworkState::Calibrating {
+                    return self
+                        .last_state
+                        .clone()
+                        .unwrap_or_else(|| NetworkState::Calibrating {
                             interface: iface.clone(),
-                        }
-                    });
+                        });
                 }
 
                 if curr_rx >= prev.rx_bytes && curr_tx >= prev.tx_bytes {
@@ -145,10 +146,12 @@ pub fn parse_default_route_iface(route_content: &str) -> Option<String> {
         };
         let metric: u32 = cols[6].parse().unwrap_or(u32::MAX);
 
-        if iface != "lo" && dest == "00000000" && (flags & 0x1) != 0 {
-            if best.as_ref().is_none_or(|(m, _)| metric < *m) {
-                best = Some((metric, iface.to_string()));
-            }
+        if iface != "lo"
+            && dest == "00000000"
+            && (flags & 0x1) != 0
+            && best.as_ref().map_or(true, |(m, _)| metric < *m)
+        {
+            best = Some((metric, iface.to_string()));
         }
     }
 
@@ -179,7 +182,9 @@ pub fn select_fallback_iface(iface_operstates: &[(String, String)]) -> Option<St
         } else {
             1
         };
-        if best.is_none_or(|(cur_p, cur_n)| (prio, name.as_str()) < (cur_p, cur_n)) {
+        if best.map_or(true, |(cur_p, cur_n)| {
+            (prio, name.as_str()) < (cur_p, cur_n)
+        }) {
             best = Some((prio, name.as_str()));
         }
     }

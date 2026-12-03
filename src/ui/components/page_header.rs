@@ -23,11 +23,7 @@ impl PageHeader {
         }
     }
 
-    pub fn new_with_refresh(
-        title: &str,
-        subtitle: &str,
-        on_refresh: impl Fn() + 'static,
-    ) -> Self {
+    pub fn new_with_refresh(title: &str, subtitle: &str, on_refresh: impl Fn() + 'static) -> Self {
         let (root, title_label, subtitle_label) = build_base_header(title, subtitle);
 
         let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);

@@ -43,10 +43,10 @@ pub struct ProgressMetricCard {
 
 impl ProgressMetricCard {
     pub fn new(icon: IconName, title: &str) -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
         root.add_css_class("surface-card");
         root.set_hexpand(true);
-        root.set_vexpand(true);
+        root.set_vexpand(false);
 
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         header.append(&icon_image(icon, IconTone::Primary, 18));
@@ -142,10 +142,10 @@ pub struct DualRateMetricCard {
 
 impl DualRateMetricCard {
     pub fn new(icon: IconName, title: &str) -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
         root.add_css_class("surface-card");
         root.set_hexpand(true);
-        root.set_vexpand(true);
+        root.set_vexpand(false);
 
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         header.append(&icon_image(icon, IconTone::Primary, 18));

@@ -30,14 +30,15 @@ pub fn build_placeholder_page(spec: &PlaceholderPageSpec<'_>) -> gtk4::Box {
     card.add_css_class("surface-card");
 
     let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    let icon_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    let icon_box = gtk4::CenterBox::new();
     icon_box.add_css_class("icon-box-primary");
-    icon_box.set_halign(gtk4::Align::Center);
-    icon_box.set_valign(gtk4::Align::Center);
+    icon_box.set_size_request(36, 36);
+    icon_box.set_hexpand(false);
+    icon_box.set_vexpand(false);
+    icon_box.set_halign(gtk4::Align::Start);
+    icon_box.set_valign(gtk4::Align::Start);
     let icon = icon_image(spec.icon, IconTone::OnPrimaryContainer, 18);
-    icon.set_hexpand(true);
-    icon.set_vexpand(true);
-    icon_box.append(&icon);
+    icon_box.set_center_widget(Some(&icon));
     top_row.append(&icon_box);
 
     let title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);

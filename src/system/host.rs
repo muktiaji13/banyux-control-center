@@ -53,9 +53,7 @@ pub fn parse_os_release_str(content: &str) -> String {
         }
     }
 
-    pretty_name
-        .or(name)
-        .unwrap_or_else(|| "Linux".to_string())
+    pretty_name.or(name).unwrap_or_else(|| "Linux".to_string())
 }
 
 fn read_trimmed_or(path: &str, fallback: &str) -> String {

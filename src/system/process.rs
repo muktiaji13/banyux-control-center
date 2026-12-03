@@ -26,7 +26,10 @@ mod tests {
             Some(845)
         );
         assert_eq!(parse_loadavg_total_tasks("corrupted"), None);
-        assert_eq!(parse_loadavg_total_tasks("0.1 0.1 0.1 2/notanumber 1"), None);
+        assert_eq!(
+            parse_loadavg_total_tasks("0.1 0.1 0.1 2/notanumber 1"),
+            None
+        );
         assert!(read_kernel_task_count().is_some_and(|n| n >= 1));
     }
 }

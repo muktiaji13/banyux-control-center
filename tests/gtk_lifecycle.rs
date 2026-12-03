@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
+use banyux_control_center::app::is_running_as_root;
+use banyux_control_center::config::AppConfig;
 use banyux_control_center::system::host::collect_host_summary;
 use banyux_control_center::ui::icons::{load_icon_texture, IconName, IconTone};
 use banyux_control_center::ui::pages::{
@@ -8,12 +10,18 @@ use banyux_control_center::ui::pages::{
     system_care, task_manager,
 };
 use banyux_control_center::ui::sidebar::SidebarView;
+use banyux_control_center::ui::window::BanyuxShell;
 use banyux_control_center::ui::PageId;
+use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 fn main() {
+    assert!(is_running_as_root(0));
+    assert!(!is_running_as_root(1000));
+
     if gtk4::init().is_err() {
         eprintln!(
             "[SKIP] No graphical display detected; run under xvfb-run -a cargo test for GTK UI verification."
@@ -23,7 +31,8 @@ fn main() {
 
     verify_stylesheet_and_icons();
     verify_sidebar_and_placeholders();
-    println!("gtk_lifecycle: Stage 0 UI theme, icons, sidebar, and placeholders ok");
+    verify_dashboard_and_page_scoped_timers();
+    println!("gtk_lifecycle: all Stage 0 & Stage 1 GTK4 UI and timer lifecycle checks ok");
 }
 
 fn verify_stylesheet_and_icons() {
@@ -36,23 +45,18 @@ fn verify_stylesheet_and_icons() {
     });
     #[allow(deprecated)]
     provider.load_from_data(include_str!("../resources/style.css"));
-    assert_eq!(
-        errors.get(),
-        0,
-        "resources/style.css must produce zero GTK4 CSS parsing errors"
-    );
+    assert_eq!(errors.get(), 0);
 
-    let tones = [
-        IconTone::Primary,
-        IconTone::Muted,
-        IconTone::OnSurface,
-        IconTone::OnPrimaryContainer,
-        IconTone::OnSuccessContainer,
-        IconTone::Warning,
-        IconTone::Danger,
-    ];
     for icon in IconName::ALL {
-        for tone in tones {
+        for tone in [
+            IconTone::Primary,
+            IconTone::Muted,
+            IconTone::OnSurface,
+            IconTone::OnPrimaryContainer,
+            IconTone::OnSuccessContainer,
+            IconTone::Warning,
+            IconTone::Danger,
+        ] {
             let tex = load_icon_texture(icon, tone);
             assert!(tex.width() > 0 && tex.height() > 0);
         }
@@ -78,4 +82,41 @@ fn verify_sidebar_and_placeholders() {
         settings::build_page(),
     ];
     assert_eq!(placeholders.len(), 8);
+}
+
+fn verify_dashboard_and_page_scoped_timers() {
+    let shell = BanyuxShell::new(AppConfig::default());
+    assert_eq!(shell.active_page(), PageId::Dashboard);
+    // Warmup + periodic timer active initially on Dashboard
+    assert_eq!(shell.active_timer_count(), 2);
+
+    // Pre-warmup switch to DeviceHealth must cancel both warmup and periodic timers
+    shell.navigate_to(PageId::DeviceHealth);
+    assert_eq!(shell.active_page(), PageId::DeviceHealth);
+    assert_eq!(shell.active_timer_count(), 0);
+
+    // Returning to Dashboard restarts timers; let 250ms warmup fire on MainContext
+    shell.navigate_to(PageId::Dashboard);
+    assert_eq!(shell.active_timer_count(), 2);
+
+    let ctx = glib::MainContext::default();
+    let deadline = Instant::now() + Duration::from_millis(320);
+    while Instant::now() < deadline {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // One-shot warmup has now completed cleanly; only periodic 4s timer remains
+    assert_eq!(shell.active_timer_count(), 1);
+
+    // Switching to Settings cancels periodic timer
+    shell.navigate_to(PageId::Settings);
+    assert_eq!(shell.active_page(), PageId::Settings);
+    assert_eq!(shell.active_timer_count(), 0);
+
+    // Returning to Dashboard and shutting down (window close path) leaves 0 active timers
+    shell.navigate_to(PageId::Dashboard);
+    assert!(shell.active_timer_count() >= 1);
+    shell.shutdown();
+    assert_eq!(shell.active_timer_count(), 0);
 }

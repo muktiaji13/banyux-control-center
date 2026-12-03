@@ -62,12 +62,7 @@ impl DashboardCollector {
         let network = self.network.sample();
         let kernel_tasks = read_kernel_task_count();
 
-        let eval = evaluate_advisories(
-            &cpu,
-            &memory,
-            root_storage.as_ref(),
-            &self.advisory_paths,
-        );
+        let eval = evaluate_advisories(&cpu, &memory, root_storage.as_ref(), &self.advisory_paths);
 
         let sampled_time_hms = gtk4::glib::DateTime::now_local()
             .ok()

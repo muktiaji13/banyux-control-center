@@ -145,7 +145,7 @@ fn scan_hwmon_cpu_temp(hwmon_root: &Path) -> Option<f32> {
                 };
 
             let candidate = (drv_prio, label_prio, celsius);
-            if best.is_none_or(|cur| (candidate.0, candidate.1) < (cur.0, cur.1)) {
+            if best.map_or(true, |cur| (candidate.0, candidate.1) < (cur.0, cur.1)) {
                 best = Some(candidate);
             }
         }
@@ -181,7 +181,7 @@ fn scan_thermal_zone_cpu_temp(thermal_root: &Path) -> Option<f32> {
         let Some(celsius) = parse_valid_millidegrees(&raw_temp) else {
             continue;
         };
-        if best.is_none_or(|cur| prio < cur.0) {
+        if best.map_or(true, |cur| prio < cur.0) {
             best = Some((prio, celsius));
         }
     }
@@ -258,10 +258,7 @@ mod tests {
         fs::write(hwmon_nvme.join("temp1_input"), "39000\n").unwrap();
 
         assert_eq!(
-            read_cpu_temperature_from_roots(
-                &tmp.path().join("hwmon"),
-                &tmp.path().join("thermal")
-            ),
+            read_cpu_temperature_from_roots(&tmp.path().join("hwmon"), &tmp.path().join("thermal")),
             None
         );
 
@@ -270,10 +267,8 @@ mod tests {
         fs::write(hwmon1.join("name"), "k10temp\n").unwrap();
         fs::write(hwmon1.join("temp1_label"), "Tctl\n").unwrap();
         fs::write(hwmon1.join("temp1_input"), "46500\n").unwrap();
-        let temp = read_cpu_temperature_from_roots(
-            &tmp.path().join("hwmon"),
-            &tmp.path().join("thermal"),
-        );
+        let temp =
+            read_cpu_temperature_from_roots(&tmp.path().join("hwmon"), &tmp.path().join("thermal"));
         assert_eq!(temp, Some(46.5));
     }
 }

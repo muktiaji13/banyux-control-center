@@ -7,10 +7,12 @@ use crate::ui::icons::IconName;
 pub fn build_page() -> gtk4::Box {
     build_placeholder_page(&PlaceholderPageSpec {
         title: "Network Monitor",
-        subtitle: "Interface link state, IP configuration, cumulative counters, and live throughput graph",
+        subtitle:
+            "Interface link state, IP configuration, cumulative counters, and live throughput graph",
         stage_badge: "Scheduled for Stage 5",
         icon: IconName::Lan,
-        summary: "Samples interface counters every 2 seconds strictly while Network Monitor is open.",
+        summary:
+            "Samples interface counters every 2 seconds strictly while Network Monitor is open.",
         planned_items: &[
             "Physical, wireless, and virtual interface inventory with link state",
             "IPv4/IPv6 address and default gateway summary",

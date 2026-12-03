@@ -125,11 +125,13 @@ fn ubuntu_zero_updates_stamp_is_ignored_while_nonzero_apt_cache_and_reboot_trigg
     assert!(active
         .advisories
         .iter()
-        .any(|a| a.severity == AdvisorySeverity::InfoUpdate && a.target == AdvisoryTarget::SystemCare));
+        .any(|a| a.severity == AdvisorySeverity::InfoUpdate
+            && a.target == AdvisoryTarget::SystemCare));
     assert!(active
         .advisories
         .iter()
-        .any(|a| a.target == AdvisoryTarget::StorageAnalyzer && a.title.contains("APT package cache")));
+        .any(|a| a.target == AdvisoryTarget::StorageAnalyzer
+            && a.title.contains("APT package cache")));
 }
 
 #[test]
