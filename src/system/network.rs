@@ -137,30 +137,36 @@ fn detect_active_interface() -> Option<String> {
 }
 
 pub fn parse_default_route_iface(route_content: &str) -> Option<String> {
-    let mut best: Option<(u32, String)> = None;
+    let mut best: Option<(u32, &str)> = None;
 
     for line in route_content.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 8 {
-            continue;
-        }
-        let iface = cols[0];
-        let dest = cols[1];
-        let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+        let mut it = line.split_whitespace();
+        let Some(iface) = it.next() else { continue };
+        let Some(dest) = it.next() else { continue };
+        let _gateway = it.next();
+        let Some(flags_str) = it.next() else { continue };
+        let _refcnt = it.next();
+        let _use_cnt = it.next();
+        let Some(metric_str) = it.next() else {
             continue;
         };
-        let metric: u32 = cols[6].parse().unwrap_or(u32::MAX);
+        let Some(_mask) = it.next() else { continue };
+
+        let Ok(flags) = u32::from_str_radix(flags_str, 16) else {
+            continue;
+        };
+        let metric: u32 = metric_str.parse().unwrap_or(u32::MAX);
 
         if iface != "lo"
             && dest == "00000000"
             && (flags & 0x1) != 0
             && best.as_ref().map_or(true, |(m, _)| metric < *m)
         {
-            best = Some((metric, iface.to_string()));
+            best = Some((metric, iface));
         }
     }
 
-    best.map(|(_, iface)| iface)
+    best.map(|(_, iface)| iface.to_string())
 }
 
 pub fn select_fallback_iface(iface_operstates: &[(String, String)]) -> Option<String> {

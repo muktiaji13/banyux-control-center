@@ -16,3 +16,7 @@ libc = "0.2"
 [[test]]
 name = "gtk_lifecycle"
 harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

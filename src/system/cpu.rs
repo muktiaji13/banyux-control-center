@@ -2,13 +2,15 @@
 // Copyright (C) 2026 Mukutist
 
 use crate::config::MIN_CPU_SAMPLE_GAP_MS;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use sysinfo::{CpuRefreshKind, System};
 
 static CPU_MODEL_NAME: OnceLock<Option<String>> = OnceLock::new();
+static CPU_SENSOR_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CpuUsage {
@@ -72,10 +74,7 @@ impl CpuCollector {
             n => n,
         };
 
-        let temperature_celsius = read_cpu_temperature_from_roots(
-            Path::new("/sys/class/hwmon"),
-            Path::new("/sys/class/thermal"),
-        );
+        let temperature_celsius = read_cached_system_cpu_temperature();
 
         let model_name = CPU_MODEL_NAME
             .get_or_init(|| {
@@ -126,11 +125,39 @@ pub fn parse_cpu_model_from_str(content: &str) -> Option<String> {
     primary.or(arm_model).or(fallback)
 }
 
+fn read_cached_system_cpu_temperature() -> Option<f32> {
+    let hwmon = Path::new("/sys/class/hwmon");
+    let thermal = Path::new("/sys/class/thermal");
+    let sensor_path = CPU_SENSOR_PATH.get_or_init(|| discover_cpu_sensor_path(hwmon, thermal));
+    if let Some(path) = sensor_path {
+        if let Some(temp) = read_millidegrees_file(path) {
+            return Some(temp);
+        }
+        return read_cpu_temperature_from_roots(hwmon, thermal);
+    }
+    None
+}
+
+fn read_millidegrees_file(path: &Path) -> Option<f32> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0u8; 32];
+    let n = file.read(&mut buf).ok()?;
+    let raw = std::str::from_utf8(&buf[..n]).ok()?;
+    parse_valid_millidegrees(raw)
+}
+
+fn discover_cpu_sensor_path(hwmon_root: &Path, thermal_root: &Path) -> Option<PathBuf> {
+    if let Some((path, _)) = scan_hwmon_cpu_temp_with_path(hwmon_root) {
+        return Some(path);
+    }
+    scan_thermal_zone_cpu_temp_with_path(thermal_root).map(|(path, _)| path)
+}
+
 pub fn read_cpu_temperature_from_roots(hwmon_root: &Path, thermal_root: &Path) -> Option<f32> {
-    if let Some(temp) = scan_hwmon_cpu_temp(hwmon_root) {
+    if let Some((_, temp)) = scan_hwmon_cpu_temp_with_path(hwmon_root) {
         return Some(temp);
     }
-    scan_thermal_zone_cpu_temp(thermal_root)
+    scan_thermal_zone_cpu_temp_with_path(thermal_root).map(|(_, temp)| temp)
 }
 
 fn driver_priority(name: &str) -> Option<u8> {
@@ -151,9 +178,9 @@ fn parse_valid_millidegrees(raw: &str) -> Option<f32> {
     }
 }
 
-fn scan_hwmon_cpu_temp(hwmon_root: &Path) -> Option<f32> {
+fn scan_hwmon_cpu_temp_with_path(hwmon_root: &Path) -> Option<(PathBuf, f32)> {
     let entries = fs::read_dir(hwmon_root).ok()?;
-    let mut best: Option<(u8, u8, f32)> = None;
+    let mut best: Option<(u8, u8, PathBuf, f32)> = None;
 
     for entry in entries.flatten() {
         let dir = entry.path();
@@ -174,11 +201,9 @@ fn scan_hwmon_cpu_temp(hwmon_root: &Path) -> Option<f32> {
             };
             if !fname_str.starts_with("temp") || !fname_str.ends_with("_input") {
                 continue;
-            }
-            let Ok(raw_val) = fs::read_to_string(file.path()) else {
-                continue;
             };
-            let Some(celsius) = parse_valid_millidegrees(&raw_val) else {
+            let fpath = file.path();
+            let Some(celsius) = read_millidegrees_file(&fpath) else {
                 continue;
             };
 
@@ -195,19 +220,21 @@ fn scan_hwmon_cpu_temp(hwmon_root: &Path) -> Option<f32> {
                     2
                 };
 
-            let candidate = (drv_prio, label_prio, celsius);
-            if best.map_or(true, |cur| (candidate.0, candidate.1) < (cur.0, cur.1)) {
-                best = Some(candidate);
+            if best
+                .as_ref()
+                .map_or(true, |cur| (drv_prio, label_prio) < (cur.0, cur.1))
+            {
+                best = Some((drv_prio, label_prio, fpath, celsius));
             }
         }
     }
 
-    best.map(|(_, _, c)| c)
+    best.map(|(_, _, p, c)| (p, c))
 }
 
-fn scan_thermal_zone_cpu_temp(thermal_root: &Path) -> Option<f32> {
+fn scan_thermal_zone_cpu_temp_with_path(thermal_root: &Path) -> Option<(PathBuf, f32)> {
     let entries = fs::read_dir(thermal_root).ok()?;
-    let mut best: Option<(u8, f32)> = None;
+    let mut best: Option<(u8, PathBuf, f32)> = None;
 
     for entry in entries.flatten() {
         let dir = entry.path();
@@ -226,18 +253,16 @@ fn scan_thermal_zone_cpu_temp(thermal_root: &Path) -> Option<f32> {
             "acpitz" => 2,
             _ => continue,
         };
-        let Ok(raw_temp) = fs::read_to_string(dir.join("temp")) else {
+        let tpath = dir.join("temp");
+        let Some(celsius) = read_millidegrees_file(&tpath) else {
             continue;
         };
-        let Some(celsius) = parse_valid_millidegrees(&raw_temp) else {
-            continue;
-        };
-        if best.map_or(true, |cur| prio < cur.0) {
-            best = Some((prio, celsius));
+        if best.as_ref().map_or(true, |cur| prio < cur.0) {
+            best = Some((prio, tpath, celsius));
         }
     }
 
-    best.map(|(_, c)| c)
+    best.map(|(_, p, c)| (p, c))
 }
 
 #[cfg(test)]

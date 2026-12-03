@@ -119,9 +119,20 @@ impl DashboardCollector {
 }
 
 pub(crate) fn current_time_hms() -> String {
-    gtk4::glib::DateTime::now_local()
-        .ok()
-        .and_then(|dt| dt.format("%H:%M:%S").ok())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "--:--:--".to_string())
+    let mut now: libc::time_t = 0;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: `time` and `localtime_r` write to valid stack variables and are thread-safe.
+    unsafe {
+        libc::time(&mut now);
+        if !libc::localtime_r(&now, tm.as_mut_ptr()).is_null() {
+            let tm = tm.assume_init();
+            return format!(
+                "{:02}:{:02}:{:02}",
+                tm.tm_hour.clamp(0, 23),
+                tm.tm_min.clamp(0, 59),
+                tm.tm_sec.clamp(0, 60)
+            );
+        }
+    }
+    "--:--:--".to_string()
 }

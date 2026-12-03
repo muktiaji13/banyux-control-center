@@ -8,6 +8,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant, SystemTime};
 
 const PF_KTHREAD: u64 = 0x0020_0000;
@@ -66,9 +69,9 @@ pub struct RawProcStat {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessEntry {
     pub pid: u32,
-    pub name: String,
+    pub name: Arc<str>,
     pub uid: Option<u32>,
-    pub owner: Option<String>,
+    pub owner: Option<Arc<str>>,
     pub cpu_percent: f32,
     pub cpu_time_secs: u64,
     pub memory_bytes: u64,
@@ -84,6 +87,7 @@ pub struct ProcessEntry {
 pub struct TaskManagerSnapshot {
     pub sampled_time_hms: String,
     pub cpu_calibrated: bool,
+    pub total_memory_bytes: u64,
     pub total_processes: usize,
     pub processes: Vec<ProcessEntry>,
 }
@@ -94,19 +98,42 @@ struct ProcKey {
     starttime_ticks: u64,
 }
 
+#[derive(Debug, Clone)]
+struct PrevProcRecord {
+    ticks: u64,
+    cpu_pct: f32,
+    name: Arc<str>,
+    uid: Option<u32>,
+    owner: Option<Arc<str>>,
+}
+
+struct BorrowedProcStat<'a> {
+    pid: u32,
+    name: &'a str,
+    state: ProcessState,
+    ppid: u32,
+    is_kernel_thread: bool,
+    total_ticks: u64,
+    nice: i32,
+    num_threads: u32,
+    starttime_ticks: u64,
+    rss_bytes: u64,
+}
+
 pub struct ProcessCollector {
     proc_root: PathBuf,
     passwd_path: PathBuf,
     page_size: u64,
     clk_tck: u64,
     logical_cores: usize,
+    fallback_total_mem: u64,
     passwd_stamp: Option<(u64, Option<SystemTime>)>,
-    passwd_map: HashMap<u32, String>,
+    passwd_map: HashMap<u32, Arc<str>>,
+    uid_str_cache: HashMap<u32, Arc<str>>,
     prev_global_ticks: Option<u64>,
     prev_sample_at: Option<Instant>,
-    prev_proc_ticks: HashMap<ProcKey, u64>,
-    prev_proc_pcts: HashMap<ProcKey, f32>,
-    scratch_buf: String,
+    prev_procs: HashMap<ProcKey, PrevProcRecord>,
+    work_path: PathBuf,
 }
 
 impl Default for ProcessCollector {
@@ -123,6 +150,8 @@ impl ProcessCollector {
     pub fn with_paths(proc_root: PathBuf, passwd_path: PathBuf) -> Self {
         let page_size = query_sysconf_u64(libc::_SC_PAGESIZE, 4096);
         let clk_tck = query_sysconf_u64(libc::_SC_CLK_TCK, 100);
+        let phys_pages = query_sysconf_u64(libc::_SC_PHYS_PAGES, 0);
+        let fallback_total_mem = phys_pages.saturating_mul(page_size);
         let logical_cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
@@ -133,21 +162,28 @@ impl ProcessCollector {
             page_size,
             clk_tck,
             logical_cores,
+            fallback_total_mem,
             passwd_stamp: None,
             passwd_map: HashMap::new(),
+            uid_str_cache: HashMap::new(),
             prev_global_ticks: None,
             prev_sample_at: None,
-            prev_proc_ticks: HashMap::new(),
-            prev_proc_pcts: HashMap::new(),
-            scratch_buf: String::with_capacity(512),
+            prev_procs: HashMap::new(),
+            work_path: PathBuf::with_capacity(64),
         }
     }
 
     pub fn reset_baseline(&mut self) {
         self.prev_global_ticks = None;
         self.prev_sample_at = None;
-        self.prev_proc_ticks.clear();
-        self.prev_proc_pcts.clear();
+        self.prev_procs.clear();
+    }
+
+    pub fn reset_and_shrink(&mut self) {
+        self.reset_baseline();
+        self.prev_procs.shrink_to_fit();
+        self.uid_str_cache.clear();
+        self.uid_str_cache.shrink_to_fit();
     }
 
     pub fn collect(&mut self) -> TaskManagerSnapshot {
@@ -155,7 +191,10 @@ impl ProcessCollector {
 
         let now = Instant::now();
         let cur_global_ticks = self.read_global_cpu_ticks();
-        let had_baseline = self.prev_sample_at.is_some() && !self.prev_proc_ticks.is_empty();
+        let total_memory_bytes = self
+            .read_total_memory_bytes()
+            .unwrap_or(self.fallback_total_mem);
+        let had_baseline = self.prev_sample_at.is_some() && !self.prev_procs.is_empty();
 
         let (capacity_ticks, advance_baseline) = match (
             self.prev_global_ticks,
@@ -179,9 +218,14 @@ impl ProcessCollector {
             }
         };
 
-        let mut next_proc_ticks = HashMap::with_capacity(self.prev_proc_ticks.len().max(128));
-        let mut next_proc_pcts = HashMap::with_capacity(self.prev_proc_pcts.len().max(128));
-        let mut processes = Vec::with_capacity(self.prev_proc_ticks.len().max(128));
+        let est_cap = self.prev_procs.len().max(128);
+        let mut next_procs = if advance_baseline {
+            HashMap::with_capacity(est_cap)
+        } else {
+            HashMap::new()
+        };
+        let mut processes = Vec::with_capacity(est_cap);
+        let mut stat_buf = [0u8; 768];
 
         if let Ok(entries) = fs::read_dir(&self.proc_root) {
             for entry in entries.flatten() {
@@ -197,48 +241,75 @@ impl ProcessCollector {
                 };
                 if pid == 0 {
                     continue;
-                };
+                }
 
-                let pid_dir = entry.path();
-                let Some(stat) = self.read_pid_stat(&pid_dir) else {
+                self.work_path.clear();
+                self.work_path.push(&self.proc_root);
+                self.work_path.push(name_str);
+                self.work_path.push("stat");
+
+                let Ok(mut stat_file) = File::open(&self.work_path) else {
+                    continue;
+                };
+                let Ok(n_read) = stat_file.read(&mut stat_buf) else {
+                    continue;
+                };
+                let Ok(stat_str) = std::str::from_utf8(&stat_buf[..n_read]) else {
+                    continue;
+                };
+                let Some(stat) = parse_proc_stat_borrowed(stat_str, self.page_size) else {
                     continue;
                 };
                 if stat.pid != pid {
                     continue;
                 }
 
-                let uid = fs::metadata(&pid_dir).ok().map(|m| m.uid());
-                let owner = uid.map(|u| {
-                    self.passwd_map
-                        .get(&u)
-                        .cloned()
-                        .unwrap_or_else(|| u.to_string())
-                });
-
                 let key = ProcKey {
                     pid: stat.pid,
                     starttime_ticks: stat.starttime_ticks,
                 };
-                next_proc_ticks.insert(key, stat.total_ticks);
 
-                let cpu_percent = if !advance_baseline {
-                    self.prev_proc_pcts.get(&key).copied().unwrap_or(0.0)
-                } else {
-                    match (capacity_ticks, self.prev_proc_ticks.get(&key)) {
-                        (Some(denom), Some(&prev_ticks)) if denom > 0.0 => {
-                            let delta = stat.total_ticks.saturating_sub(prev_ticks) as f64;
+                let (name_arc, uid, owner_arc, cpu_percent) =
+                    if let Some(prev) = self.prev_procs.get(&key) {
+                        let name = if prev.name.as_ref() == stat.name {
+                            Arc::clone(&prev.name)
+                        } else {
+                            Arc::from(stat.name)
+                        };
+                        let pct = if !advance_baseline {
+                            prev.cpu_pct
+                        } else if let Some(denom) = capacity_ticks {
+                            let delta = stat.total_ticks.saturating_sub(prev.ticks) as f64;
                             ((delta / denom) * 100.0).clamp(0.0, 100.0) as f32
-                        }
-                        _ => 0.0,
-                    }
-                };
-                next_proc_pcts.insert(key, cpu_percent);
+                        } else {
+                            0.0
+                        };
+                        (name, prev.uid, prev.owner.clone(), pct)
+                    } else {
+                        self.work_path.pop();
+                        let uid = fs::metadata(&self.work_path).ok().map(|m| m.uid());
+                        let owner = uid.map(|u| self.resolve_uid_arc(u));
+                        (Arc::from(stat.name), uid, owner, 0.0)
+                    };
+
+                if advance_baseline {
+                    next_procs.insert(
+                        key,
+                        PrevProcRecord {
+                            ticks: stat.total_ticks,
+                            cpu_pct: cpu_percent,
+                            name: Arc::clone(&name_arc),
+                            uid,
+                            owner: owner_arc.clone(),
+                        },
+                    );
+                }
 
                 processes.push(ProcessEntry {
                     pid: stat.pid,
-                    name: stat.name,
+                    name: name_arc,
                     uid,
-                    owner,
+                    owner: owner_arc,
                     cpu_percent,
                     cpu_time_secs: stat.total_ticks / self.clk_tck.max(1),
                     memory_bytes: stat.rss_bytes,
@@ -255,20 +326,32 @@ impl ProcessCollector {
         let cpu_calibrated = if advance_baseline {
             self.prev_global_ticks = cur_global_ticks;
             self.prev_sample_at = Some(now);
-            self.prev_proc_ticks = next_proc_ticks;
-            self.prev_proc_pcts = next_proc_pcts;
+            self.prev_procs = next_procs;
             had_baseline && capacity_ticks.is_some()
         } else {
-            !self.prev_proc_pcts.is_empty()
+            had_baseline
         };
 
         let total_processes = processes.len();
         TaskManagerSnapshot {
             sampled_time_hms: current_time_hms(),
             cpu_calibrated,
+            total_memory_bytes,
             total_processes,
             processes,
         }
+    }
+
+    fn resolve_uid_arc(&mut self, uid: u32) -> Arc<str> {
+        if let Some(found) = self.passwd_map.get(&uid) {
+            return Arc::clone(found);
+        }
+        if let Some(cached) = self.uid_str_cache.get(&uid) {
+            return Arc::clone(cached);
+        }
+        let arc: Arc<str> = Arc::from(uid.to_string());
+        self.uid_str_cache.insert(uid, Arc::clone(&arc));
+        arc
     }
 
     fn refresh_passwd_cache(&mut self) {
@@ -280,24 +363,41 @@ impl ProcessCollector {
             return;
         }
         if let Ok(raw) = fs::read_to_string(&self.passwd_path) {
-            self.passwd_map = parse_passwd_map(&raw);
+            self.passwd_map = parse_passwd_map(&raw)
+                .into_iter()
+                .map(|(k, v)| (k, Arc::from(v)))
+                .collect();
             self.passwd_stamp = Some(stamp);
         }
     }
 
     fn read_global_cpu_ticks(&mut self) -> Option<u64> {
-        let stat_path = self.proc_root.join("stat");
-        let mut file = File::open(stat_path).ok()?;
-        self.scratch_buf.clear();
-        file.read_to_string(&mut self.scratch_buf).ok()?;
-        parse_proc_global_cpu_ticks(&self.scratch_buf)
+        self.work_path.clear();
+        self.work_path.push(&self.proc_root);
+        self.work_path.push("stat");
+        let mut file = File::open(&self.work_path).ok()?;
+        let mut buf = [0u8; 512];
+        let n = file.read(&mut buf).ok()?;
+        let text = std::str::from_utf8(&buf[..n]).ok()?;
+        parse_proc_global_cpu_ticks(text)
     }
 
-    fn read_pid_stat(&mut self, pid_dir: &Path) -> Option<RawProcStat> {
-        let mut file = File::open(pid_dir.join("stat")).ok()?;
-        self.scratch_buf.clear();
-        file.read_to_string(&mut self.scratch_buf).ok()?;
-        parse_proc_stat(&self.scratch_buf, self.page_size)
+    fn read_total_memory_bytes(&mut self) -> Option<u64> {
+        self.work_path.clear();
+        self.work_path.push(&self.proc_root);
+        self.work_path.push("meminfo");
+        let mut file = File::open(&self.work_path).ok()?;
+        let mut buf = [0u8; 256];
+        let n = file.read(&mut buf).ok()?;
+        let text = std::str::from_utf8(&buf[..n]).ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb_str = rest.split_whitespace().next()?;
+                let kb: u64 = kb_str.parse().ok()?;
+                return (kb > 0).then_some(kb.saturating_mul(1024));
+            }
+        }
+        None
     }
 }
 
@@ -352,7 +452,7 @@ pub fn parse_passwd_map(raw: &str) -> HashMap<u32, String> {
     map
 }
 
-pub fn parse_proc_stat(raw: &str, page_size: u64) -> Option<RawProcStat> {
+fn parse_proc_stat_borrowed(raw: &str, page_size: u64) -> Option<BorrowedProcStat<'_>> {
     let open_paren = raw.find('(')?;
     let close_paren = raw.rfind(')')?;
     if close_paren <= open_paren {
@@ -360,7 +460,7 @@ pub fn parse_proc_stat(raw: &str, page_size: u64) -> Option<RawProcStat> {
     }
 
     let pid: u32 = raw[..open_paren].trim().parse().ok()?;
-    let name = raw[open_paren + 1..close_paren].to_string();
+    let name = &raw[open_paren + 1..close_paren];
     let after = raw.get(close_paren + 1..)?.trim_start();
 
     let mut fields = after.split_whitespace();
@@ -390,7 +490,7 @@ pub fn parse_proc_stat(raw: &str, page_size: u64) -> Option<RawProcStat> {
     let is_kernel_thread = pid == 2 || ppid == 2 || (flags & PF_KTHREAD != 0);
     let rss_bytes = (rss_pages.max(0) as u64).saturating_mul(page_size.max(1));
 
-    Some(RawProcStat {
+    Some(BorrowedProcStat {
         pid,
         name,
         state: ProcessState::from_stat_char(state_ch),
@@ -402,6 +502,185 @@ pub fn parse_proc_stat(raw: &str, page_size: u64) -> Option<RawProcStat> {
         starttime_ticks,
         rss_bytes,
     })
+}
+
+pub fn parse_proc_stat(raw: &str, page_size: u64) -> Option<RawProcStat> {
+    let b = parse_proc_stat_borrowed(raw, page_size)?;
+    Some(RawProcStat {
+        pid: b.pid,
+        name: b.name.to_string(),
+        state: b.state,
+        ppid: b.ppid,
+        is_kernel_thread: b.is_kernel_thread,
+        total_ticks: b.total_ticks,
+        nice: b.nice,
+        num_threads: b.num_threads,
+        starttime_ticks: b.starttime_ticks,
+        rss_bytes: b.rss_bytes,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessMemoryTier {
+    Low,
+    Moderate,
+    High,
+}
+
+pub fn classify_process_memory(
+    memory_bytes: u64,
+    total_memory_bytes: u64,
+) -> (f32, ProcessMemoryTier) {
+    let pct = if total_memory_bytes > 0 {
+        (((memory_bytes as f64 / total_memory_bytes as f64) * 100.0) as f32).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    let tier = if pct >= 12.0 || (total_memory_bytes == 0 && memory_bytes >= 1024 * 1024 * 1024) {
+        ProcessMemoryTier::High
+    } else if pct >= 4.0 || (total_memory_bytes == 0 && memory_bytes >= 384 * 1024 * 1024) {
+        ProcessMemoryTier::Moderate
+    } else {
+        ProcessMemoryTier::Low
+    };
+
+    (pct, tier)
+}
+
+enum WorkerMsg {
+    Collect,
+    ResetAndShrink,
+    Shutdown,
+}
+
+struct WorkerSync {
+    active_epoch: AtomicU64,
+    requested_epoch: AtomicU64,
+    in_flight: AtomicBool,
+}
+
+type WorkerCallback = Arc<dyn Fn(u64, ThreadId, TaskManagerSnapshot) + Send + Sync>;
+
+pub struct ProcessRefreshWorker {
+    sync: Arc<WorkerSync>,
+    callback: WorkerCallback,
+    thread_slot: Mutex<Option<(mpsc::Sender<WorkerMsg>, JoinHandle<()>)>>,
+}
+
+impl ProcessRefreshWorker {
+    pub fn new(
+        on_snapshot: impl Fn(u64, ThreadId, TaskManagerSnapshot) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            sync: Arc::new(WorkerSync {
+                active_epoch: AtomicU64::new(0),
+                requested_epoch: AtomicU64::new(0),
+                in_flight: AtomicBool::new(false),
+            }),
+            callback: Arc::new(on_snapshot),
+            thread_slot: Mutex::new(None),
+        }
+    }
+
+    pub fn set_active_epoch(&self, epoch: u64) {
+        self.sync.active_epoch.store(epoch, Ordering::Release);
+    }
+
+    pub fn active_epoch(&self) -> u64 {
+        self.sync.active_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.sync.in_flight.load(Ordering::Acquire)
+    }
+
+    pub fn request_refresh(&self, epoch: u64) {
+        if epoch == 0 || self.sync.active_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        self.sync.requested_epoch.store(epoch, Ordering::Release);
+        if self
+            .sync
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let sender = self.ensure_sender();
+            if sender.send(WorkerMsg::Collect).is_err() {
+                self.sync.in_flight.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn deactivate_and_reset(&self) -> u64 {
+        let next = self.sync.active_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(guard) = self.thread_slot.lock() {
+            if let Some((tx, _)) = guard.as_ref() {
+                let _ = tx.send(WorkerMsg::ResetAndShrink);
+            }
+        }
+        next
+    }
+
+    fn ensure_sender(&self) -> mpsc::Sender<WorkerMsg> {
+        let mut guard = self
+            .thread_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((tx, _)) = guard.as_ref() {
+            return tx.clone();
+        }
+
+        let (tx, rx) = mpsc::channel::<WorkerMsg>();
+        let sync = Arc::clone(&self.sync);
+        let cb = Arc::clone(&self.callback);
+        let handle = thread::Builder::new()
+            .name("banyux-proc".to_string())
+            .spawn(move || {
+                let mut collector = ProcessCollector::new();
+                let tid = thread::current().id();
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        WorkerMsg::Collect => {
+                            let target_epoch = sync.requested_epoch.load(Ordering::Acquire);
+                            if target_epoch != 0
+                                && sync.active_epoch.load(Ordering::Acquire) == target_epoch
+                            {
+                                let snap = collector.collect();
+                                sync.in_flight.store(false, Ordering::Release);
+                                if sync.active_epoch.load(Ordering::Acquire) == target_epoch {
+                                    cb(target_epoch, tid, snap);
+                                }
+                            } else {
+                                sync.in_flight.store(false, Ordering::Release);
+                            }
+                        }
+                        WorkerMsg::ResetAndShrink => {
+                            collector.reset_and_shrink();
+                        }
+                        WorkerMsg::Shutdown => break,
+                    }
+                }
+            })
+            .expect("spawn banyux-proc worker thread");
+
+        let cloned = tx.clone();
+        *guard = Some((tx, handle));
+        cloned
+    }
+}
+
+impl Drop for ProcessRefreshWorker {
+    fn drop(&mut self) {
+        self.sync.active_epoch.store(0, Ordering::Release);
+        if let Ok(mut guard) = self.thread_slot.lock() {
+            if let Some((tx, handle)) = guard.take() {
+                let _ = tx.send(WorkerMsg::Shutdown);
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 pub fn parse_loadavg_total_tasks(content: &str) -> Option<u32> {
@@ -967,7 +1246,7 @@ mod tests {
         assert!((ff2.cpu_percent - 9.0).abs() < 0.05);
 
         let recycled = snap2.processes.iter().find(|p| p.pid == 105).unwrap();
-        assert_eq!(recycled.name, "new-worker");
+        assert_eq!(recycled.name.as_ref(), "new-worker");
         assert_eq!(recycled.cpu_percent, 0.0);
 
         fs::set_permissions(&restricted_stat, fs::Permissions::from_mode(0o644)).unwrap();
@@ -984,13 +1263,13 @@ mod tests {
     ) -> ProcessEntry {
         ProcessEntry {
             pid,
-            name: name.to_string(),
+            name: Arc::from(name),
             uid,
             owner: uid.map(|u| {
                 if u == 0 {
-                    "root".into()
+                    Arc::from("root")
                 } else {
-                    "mukti".into()
+                    Arc::from("mukti")
                 }
             }),
             cpu_percent: cpu,
@@ -1296,5 +1575,58 @@ mod tests {
         assert!((s4.processes[0].cpu_percent - 5.0).abs() < 0.05);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_tier_classifier_highlights_high_ram_without_false_danger() {
+        let total_8gib = 8 * 1024 * 1024 * 1024u64;
+
+        let (pct_low, tier_low) = classify_process_memory(40 * 1024 * 1024, total_8gib);
+        assert!(pct_low < 1.0);
+        assert_eq!(tier_low, ProcessMemoryTier::Low);
+
+        let (pct_mod, tier_mod) = classify_process_memory(512 * 1024 * 1024, total_8gib);
+        assert!((pct_mod - 6.25).abs() < 0.1);
+        assert_eq!(tier_mod, ProcessMemoryTier::Moderate);
+
+        let (pct_high, tier_high) = classify_process_memory(1536 * 1024 * 1024, total_8gib);
+        assert!((pct_high - 18.75).abs() < 0.1);
+        assert_eq!(tier_high, ProcessMemoryTier::High);
+    }
+
+    #[test]
+    fn background_worker_reuses_single_thread_prevents_overlap_and_drops_stale_epochs() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let worker = ProcessRefreshWorker::new(move |epoch, worker_tid, snap| {
+            let _ = tx.send((epoch, worker_tid, snap));
+        });
+
+        // Rapid overlapping requests coalesce without spawning multiple worker threads
+        worker.set_active_epoch(1);
+        for _ in 0..8 {
+            worker.request_refresh(1);
+        }
+        let (ep1, tid1, snap1) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first worker snapshot");
+        assert_eq!(ep1, 1);
+        assert_ne!(tid1, std::thread::current().id());
+        assert!(snap1.total_processes >= 2);
+        while rx.try_recv().is_ok() {}
+
+        // Stale epoch request must be ignored once active epoch advances (simulating navigation away)
+        worker.set_active_epoch(2);
+        worker.request_refresh(1); // stale epoch 1!
+        worker.request_refresh(2); // current epoch 2!
+
+        let (ep2, tid2, snap2) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second worker snapshot");
+        assert_eq!(ep2, 2, "stale epoch 1 snapshot must not be emitted");
+        assert_eq!(tid1, tid2, "worker must reuse the same background thread");
+        assert!(snap2.total_processes >= 2);
     }
 }

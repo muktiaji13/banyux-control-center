@@ -3,6 +3,9 @@
 
 use std::fs;
 use std::mem::MaybeUninit;
+use std::sync::OnceLock;
+
+static ROOT_MOUNT_IDENTITY: OnceLock<(String, String)> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RootStorageSnapshot {
@@ -91,10 +94,14 @@ pub fn collect_root_storage() -> Option<RootStorageSnapshot> {
     }
     .clamp(0.0, 100.0);
 
-    let (device, fs_type) = fs::read_to_string("/proc/mounts")
-        .ok()
-        .and_then(|s| parse_root_mount_from_str(&s))
-        .unwrap_or_else(|| ("/".to_string(), detect_root_fs_magic().to_string()));
+    let (device, fs_type) = ROOT_MOUNT_IDENTITY
+        .get_or_init(|| {
+            fs::read_to_string("/proc/mounts")
+                .ok()
+                .and_then(|s| parse_root_mount_from_str(&s))
+                .unwrap_or_else(|| ("/".to_string(), detect_root_fs_magic().to_string()))
+        })
+        .clone();
 
     Some(RootStorageSnapshot {
         mount_point: "/",
