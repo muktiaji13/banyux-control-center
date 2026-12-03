@@ -1234,11 +1234,20 @@ pub fn build_application_window(
     ensure_display_stylesheet();
     let shell = BanyuxShell::new(config);
 
+    let (def_w, def_h) = gdk::Display::default()
+        .and_then(|d| d.monitors().item(0))
+        .and_downcast::<gdk::Monitor>()
+        .map(|m| {
+            let g = m.geometry();
+            (g.width().clamp(960, 1280), g.height().clamp(600, 800))
+        })
+        .unwrap_or((1280, 800));
+
     let window = gtk4::ApplicationWindow::builder()
         .application(app)
         .title(APP_NAME)
-        .default_width(1280)
-        .default_height(800)
+        .default_width(def_w)
+        .default_height(def_h)
         .width_request(960)
         .height_request(600)
         .child(shell.widget())

@@ -122,9 +122,9 @@ impl StartupManagerPage {
         on_manual_refresh: Rc<dyn Fn()>,
         on_action: Rc<dyn Fn(StartupActionRequest)>,
     ) -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        root.set_margin_top(16);
-        root.set_margin_bottom(16);
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        root.set_margin_top(12);
+        root.set_margin_bottom(12);
         root.set_margin_start(24);
         root.set_margin_end(24);
         root.set_hexpand(true);
@@ -177,6 +177,7 @@ impl StartupManagerPage {
         // 2. Search, Filter & Sort Toolbar
         let filter_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         filter_bar.add_css_class("surface-card");
+        filter_bar.add_css_class("sm-filter-bar");
         filter_bar.set_hexpand(true);
 
         let search_entry = gtk4::SearchEntry::new();
@@ -286,7 +287,7 @@ impl StartupManagerPage {
         let list_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(340)
+            .min_content_height(240)
             .hexpand(true)
             .vexpand(true)
             .child(&list_view)
@@ -294,8 +295,9 @@ impl StartupManagerPage {
         list_panel.append(&list_scroll);
 
         // Right Panel: Entry Details Inspector & Safe Actions
-        let insp_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        let insp_card = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
         insp_card.add_css_class("surface-card");
+        insp_card.add_css_class("sm-inspector-card");
         insp_card.set_size_request(374, -1);
         insp_card.set_vexpand(true);
 
@@ -312,15 +314,12 @@ impl StartupManagerPage {
         insp_top.append(insp_badge.widget());
 
         let insp_desc_lbl = gtk4::Label::new(Some(
-            "Select an application or service to inspect its startup configuration and runtime status.",
+            "Select an entry to inspect startup configuration and runtime status.",
         ));
         insp_desc_lbl.add_css_class("body-sm-muted");
         insp_desc_lbl.set_hexpand(true);
         insp_desc_lbl.set_halign(gtk4::Align::Fill);
         insp_desc_lbl.set_xalign(0.0);
-        insp_desc_lbl.set_wrap(true);
-        insp_desc_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        insp_desc_lbl.set_lines(2);
         insp_desc_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
         insp_card.append(&insp_top);
@@ -342,7 +341,7 @@ impl StartupManagerPage {
         insp_card.append(&why_hdr);
 
         let why_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        why_box.add_css_class("tm-cmd-box");
+        why_box.add_css_class("sm-cmd-box");
         let reason_lbl = gtk4::Label::new(Some("—"));
         reason_lbl.add_css_class("body-sm-muted");
         reason_lbl.set_hexpand(true);
@@ -350,6 +349,8 @@ impl StartupManagerPage {
         reason_lbl.set_xalign(0.0);
         reason_lbl.set_wrap(true);
         reason_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        reason_lbl.set_lines(2);
+        reason_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         why_box.append(&reason_lbl);
         insp_card.append(&why_box);
 
@@ -360,15 +361,12 @@ impl StartupManagerPage {
         insp_card.append(&cmd_hdr);
 
         let cmd_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        cmd_box.add_css_class("tm-cmd-box");
+        cmd_box.add_css_class("sm-cmd-box");
         let cmd_lbl = gtk4::Label::new(Some("—"));
         cmd_lbl.add_css_class("mono-xs-muted");
         cmd_lbl.set_hexpand(true);
         cmd_lbl.set_halign(gtk4::Align::Fill);
         cmd_lbl.set_xalign(0.0);
-        cmd_lbl.set_wrap(true);
-        cmd_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        cmd_lbl.set_lines(2);
         cmd_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         cmd_box.append(&cmd_lbl);
         insp_card.append(&cmd_box);
@@ -377,8 +375,8 @@ impl StartupManagerPage {
         spacer.set_vexpand(true);
         insp_card.append(&spacer);
 
-        let footer = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        footer.add_css_class("tm-inspector-footer");
+        let footer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        footer.add_css_class("sm-inspector-footer");
 
         let feedback_lbl = gtk4::Label::new(Some(
             "Startup changes require confirmation and never modify vendor files directly.",
@@ -389,9 +387,11 @@ impl StartupManagerPage {
         feedback_lbl.set_xalign(0.0);
         feedback_lbl.set_wrap(true);
         feedback_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        feedback_lbl.set_lines(2);
+        feedback_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         footer.append(&feedback_lbl);
 
-        let actions_row_1 = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let actions_row_1 = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let toggle_btn = gtk4::Button::with_label("Disable at Login");
         toggle_btn.add_css_class("btn-primary");
         toggle_btn.set_hexpand(true);
@@ -403,7 +403,7 @@ impl StartupManagerPage {
         actions_row_1.append(&toggle_btn);
         actions_row_1.append(&restore_btn);
 
-        let actions_row_2 = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let actions_row_2 = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let source_btn = gtk4::Button::with_label("Inspect Source");
         source_btn.add_css_class("btn-secondary");
         source_btn.set_hexpand(true);
@@ -700,8 +700,9 @@ fn build_summary_card(
     tone: IconTone,
     value_tone_class: Option<&str>,
 ) -> (gtk4::Box, gtk4::Label, gtk4::Label) {
-    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
     card.add_css_class("surface-card");
+    card.add_css_class("sm-summary-card");
 
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let lbl = gtk4::Label::new(Some(title));
@@ -770,9 +771,9 @@ fn build_sort_btn(label: &str, active: bool) -> (gtk4::Button, gtk4::Label) {
 fn append_inspector_row(parent: &gtk4::Box, label: &str, with_border: bool) -> gtk4::Label {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     if with_border {
-        row.add_css_class("nm-detail-row");
+        row.add_css_class("sm-detail-row");
     } else {
-        row.set_margin_top(4);
+        row.set_margin_top(2);
     }
     let dt = gtk4::Label::new(Some(label));
     dt.add_css_class("label-md-muted");
@@ -947,9 +948,9 @@ fn recompute_filter_and_refresh_ui(inner: &StartupManagerInner) {
         );
         set_text_if_changed(&inner.running_val_lbl, &c.running_now.to_string());
         let rt_note = if sd_booted {
-            "Verified active • Independent of boot config"
+            "Active now • Independent of boot"
         } else {
-            "User apps only • systemd PID 1 inactive"
+            "User apps • PID 1 non-systemd"
         };
         set_text_if_changed(&inner.running_sub_lbl, rt_note);
     }
@@ -1164,6 +1165,7 @@ fn refresh_inspector(inner: &StartupManagerInner) {
         .as_deref()
         .unwrap_or("No description provided in configuration metadata.");
     set_text_if_changed(&inner.inspector.desc_lbl, desc_txt);
+    set_tooltip_if_long(&inner.inspector.desc_lbl, desc_txt, 46);
 
     let (b_tone, b_txt) = config_badge_spec(entry.config_state);
     inner.inspector.state_badge.set_state(b_tone, b_txt);
@@ -1193,6 +1195,7 @@ fn refresh_inspector(inner: &StartupManagerInner) {
     set_tooltip_if_long(&inner.inspector.override_val, &ov_str, 30);
 
     set_text_if_changed(&inner.inspector.reason_lbl, &entry.state_reason);
+    set_tooltip_if_long(&inner.inspector.reason_lbl, &entry.state_reason, 72);
 
     let cmd_str = entry
         .command_display

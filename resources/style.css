@@ -889,3 +889,39 @@ button.sm-filter-pill.active {
     font-size: 12px;
 }
 
+.sm-summary-card {
+    padding: 10px 14px;
+}
+
+.sm-filter-bar {
+    padding: 8px 12px;
+}
+
+.sm-inspector-card {
+    padding: 12px 14px;
+}
+
+.sm-detail-row {
+    border-bottom: 1px solid #1E293B;
+    padding-top: 3px;
+    padding-bottom: 3px;
+}
+
+.sm-cmd-box {
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 6px;
+    padding: 6px 10px;
+}
+
+.sm-inspector-footer {
+    border-top: 1px solid #1E293B;
+    padding-top: 6px;
+}
+
+.sm-inspector-footer button {
+    padding-top: 5px;
+    padding-bottom: 5px;
+}
+
+
