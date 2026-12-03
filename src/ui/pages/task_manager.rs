@@ -216,6 +216,7 @@ impl TaskManagerPage {
 
         let (hdr_mem_btn, hdr_mem_lbl) =
             build_sort_button("Memory", gtk4::Align::End, false, COL_MEM_WIDTH);
+        hdr_mem_btn.set_margin_start(10);
 
         let hdr_state_lbl = gtk4::Label::new(Some("State"));
         hdr_state_lbl.add_css_class("label-md-muted");
@@ -1193,6 +1194,7 @@ fn wire_factory(factory: &gtk4::SignalListItemFactory, inner_weak: Weak<TaskMana
 
         let mem_cell = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
         mem_cell.set_size_request(COL_MEM_WIDTH, -1);
+        mem_cell.set_margin_start(10);
         mem_cell.set_valign(gtk4::Align::Center);
 
         let mem_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
