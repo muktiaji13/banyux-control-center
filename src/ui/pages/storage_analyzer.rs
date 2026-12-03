@@ -650,6 +650,9 @@ impl StorageAnalyzerPage {
             st.has_scan_state = true;
             st.status_text = "Scanning".to_string();
         }
+        self.inner
+            .target_path_lbl
+            .set_text(&format!("Target: {}", target.display()));
         self.inner.scan_badge.set_state(BadgeTone::Info, "Scanning");
         self.inner.scan_progress_bar.set_fraction(0.0);
         self.inner.scan_progress_bar.pulse();
@@ -867,7 +870,7 @@ impl StorageAnalyzerPage {
 fn make_col_hdr(title: &str, align: gtk4::Align, hexpand: bool, width: i32) -> gtk4::Label {
     let lbl = gtk4::Label::new(Some(title));
     lbl.add_css_class("label-md-muted");
-    lbl.set_halign(align);
+    lbl.set_halign(gtk4::Align::Fill);
     lbl.set_xalign(if align == gtk4::Align::End { 1.0 } else { 0.0 });
     lbl.set_hexpand(hexpand);
     if width > 0 {
@@ -917,43 +920,43 @@ fn rebuild_volume_rows(inner: &Rc<StorageAnalyzerInner>) {
 
         let mnt_lbl = gtk4::Label::new(Some(&vol.mount_point));
         mnt_lbl.add_css_class("mono-sm");
-        mnt_lbl.set_halign(gtk4::Align::Start);
+        mnt_lbl.set_halign(gtk4::Align::Fill);
+        mnt_lbl.set_xalign(0.0);
         mnt_lbl.set_hexpand(true);
         mnt_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
 
         let dev_lbl = gtk4::Label::new(Some(vol.short_device()));
         dev_lbl.add_css_class("mono-sm-muted");
-        dev_lbl.set_halign(gtk4::Align::Start);
+        dev_lbl.set_halign(gtk4::Align::Fill);
         dev_lbl.set_xalign(0.0);
         dev_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
         dev_lbl.set_size_request(VOL_DEV_WIDTH, -1);
 
         let fs_lbl = gtk4::Label::new(Some(&vol.fs_type));
         fs_lbl.add_css_class("mono-sm-muted");
-        fs_lbl.set_halign(gtk4::Align::Start);
+        fs_lbl.set_halign(gtk4::Align::Fill);
         fs_lbl.set_xalign(0.0);
         fs_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        fs_lbl.set_max_width_chars(1);
         fs_lbl.set_size_request(VOL_FS_WIDTH, -1);
 
         let tot_lbl = gtk4::Label::new(Some(&format_process_memory(vol.total_bytes)));
         tot_lbl.add_css_class("mono-sm");
         tot_lbl.add_css_class("tabular-nums");
-        tot_lbl.set_halign(gtk4::Align::End);
+        tot_lbl.set_halign(gtk4::Align::Fill);
         tot_lbl.set_xalign(1.0);
         tot_lbl.set_size_request(VOL_NUM_WIDTH, -1);
 
         let used_lbl = gtk4::Label::new(Some(&format_process_memory(vol.used_bytes)));
         used_lbl.add_css_class("mono-sm");
         used_lbl.add_css_class("tabular-nums");
-        used_lbl.set_halign(gtk4::Align::End);
+        used_lbl.set_halign(gtk4::Align::Fill);
         used_lbl.set_xalign(1.0);
         used_lbl.set_size_request(VOL_NUM_WIDTH, -1);
 
         let avail_lbl = gtk4::Label::new(Some(&format_process_memory(vol.avail_bytes)));
         avail_lbl.add_css_class("mono-sm-muted");
         avail_lbl.add_css_class("tabular-nums");
-        avail_lbl.set_halign(gtk4::Align::End);
+        avail_lbl.set_halign(gtk4::Align::Fill);
         avail_lbl.set_xalign(1.0);
         avail_lbl.set_size_request(VOL_NUM_WIDTH, -1);
 
@@ -967,7 +970,7 @@ fn rebuild_volume_rows(inner: &Rc<StorageAnalyzerInner>) {
         } else {
             pct_lbl.add_css_class("tone-primary");
         }
-        pct_lbl.set_halign(gtk4::Align::End);
+        pct_lbl.set_halign(gtk4::Align::Fill);
         pct_lbl.set_xalign(1.0);
         pct_lbl.set_size_request(VOL_PCT_WIDTH, -1);
 
@@ -1609,16 +1612,18 @@ fn wire_dir_factory(factory: &gtk4::SignalListItemFactory, weak: Weak<StorageAna
 
         let name_lbl = gtk4::Label::new(None);
         name_lbl.add_css_class("mono-sm");
-        name_lbl.set_halign(gtk4::Align::Start);
+        name_lbl.set_hexpand(true);
+        name_lbl.set_halign(gtk4::Align::Fill);
+        name_lbl.set_xalign(0.0);
         name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        name_lbl.set_max_width_chars(1);
 
         let meta_lbl = gtk4::Label::new(None);
         meta_lbl.add_css_class("mono-xs-muted");
         meta_lbl.add_css_class("tabular-nums");
-        meta_lbl.set_halign(gtk4::Align::Start);
+        meta_lbl.set_hexpand(true);
+        meta_lbl.set_halign(gtk4::Align::Fill);
+        meta_lbl.set_xalign(0.0);
         meta_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        meta_lbl.set_max_width_chars(1);
 
         left.append(&name_lbl);
         left.append(&meta_lbl);
@@ -1749,9 +1754,9 @@ fn wire_file_factory(factory: &gtk4::SignalListItemFactory, weak: Weak<StorageAn
         let name_lbl = gtk4::Label::new(None);
         name_lbl.add_css_class("mono-sm");
         name_lbl.set_hexpand(true);
-        name_lbl.set_halign(gtk4::Align::Start);
+        name_lbl.set_halign(gtk4::Align::Fill);
+        name_lbl.set_xalign(0.0);
         name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        name_lbl.set_max_width_chars(1);
 
         let size_lbl = gtk4::Label::new(None);
         size_lbl.add_css_class("mono-md");
@@ -1773,9 +1778,9 @@ fn wire_file_factory(factory: &gtk4::SignalListItemFactory, weak: Weak<StorageAn
         let loc_lbl = gtk4::Label::new(None);
         loc_lbl.add_css_class("mono-xs-muted");
         loc_lbl.set_hexpand(true);
-        loc_lbl.set_halign(gtk4::Align::Start);
+        loc_lbl.set_halign(gtk4::Align::Fill);
+        loc_lbl.set_xalign(0.0);
         loc_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Start);
-        loc_lbl.set_max_width_chars(1);
 
         bot.append(&type_lbl);
         bot.append(&loc_lbl);
