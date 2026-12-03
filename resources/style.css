@@ -446,3 +446,152 @@ progressbar.metric-bar.bar-warning > trough > progress {
 progressbar.metric-bar.bar-danger > trough > progress {
     background-color: #EF4444;
 }
+
+/* Stage 3: Task Manager Controls, Virtualized ListView, Inspector & Modal */
+searchentry.tm-search-entry {
+    background-image: none;
+    background-color: #1F2937;
+    color: #F9FAFB;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 4px 10px;
+    min-height: 34px;
+    box-shadow: none;
+    font-size: 13px;
+}
+
+searchentry.tm-search-entry:focus-within {
+    border-color: #38BDF8;
+}
+
+.tm-scope-bar {
+    background-color: #0B1220;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 3px;
+}
+
+button.tm-scope-tab {
+    background-image: none;
+    background-color: transparent;
+    color: #9CA3AF;
+    border: none;
+    border-radius: 4px;
+    padding: 5px 12px;
+    box-shadow: none;
+    font-size: 12px;
+    font-weight: 500;
+    transition: background-color 100ms ease-out, color 100ms ease-out;
+}
+
+button.tm-scope-tab:hover {
+    color: #F9FAFB;
+}
+
+button.tm-scope-tab.active {
+    background-color: #273449;
+    color: #F9FAFB;
+}
+
+.tm-table-header {
+    background-color: #0B1220;
+    border-bottom: 1px solid #334155;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 6px 14px;
+}
+
+button.tm-sort-btn {
+    background-image: none;
+    background-color: transparent;
+    color: #9CA3AF;
+    border: none;
+    border-radius: 4px;
+    padding: 4px 4px;
+    box-shadow: none;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+button.tm-sort-btn:hover {
+    background-color: #1F2937;
+    color: #F9FAFB;
+}
+
+button.tm-sort-btn.active {
+    color: #38BDF8;
+}
+
+button.tm-sort-btn.active label {
+    color: #38BDF8;
+}
+
+listview.tm-listview {
+    background-color: transparent;
+    color: #F9FAFB;
+}
+
+listview.tm-listview > row {
+    background-color: transparent;
+    border-bottom: 1px solid #1E293B;
+    padding: 8px 14px;
+    margin: 0;
+}
+
+listview.tm-listview > row:hover {
+    background-color: #233044;
+}
+
+listview.tm-listview > row:selected {
+    background-color: #273449;
+    color: #F9FAFB;
+}
+
+.tm-cmd-box {
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 6px;
+    padding: 10px 12px;
+}
+
+.tm-inspector-footer {
+    border-top: 1px solid #1E293B;
+    padding-top: 12px;
+}
+
+button.btn-danger {
+    background-image: none;
+    background-color: #68000A;
+    color: #FFDAD7;
+    border: 1px solid #EF4444;
+    border-radius: 6px;
+    padding: 8px 14px;
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background-color 100ms ease-out, color 100ms ease-out;
+}
+
+button.btn-danger:hover {
+    background-color: #EF4444;
+    color: #410004;
+}
+
+button.btn-danger:disabled {
+    background-color: #1F2937;
+    color: #9CA3AF;
+    border-color: #334155;
+    opacity: 0.6;
+}
+
+window.banyux-modal {
+    background-color: #273449;
+    color: #F9FAFB;
+}
+
+.modal-card {
+    background-color: #273449;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 20px;
+}

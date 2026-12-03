@@ -32,8 +32,9 @@ fn main() {
     verify_stylesheet_and_icons();
     verify_sidebar_and_placeholders();
     verify_device_health_page_in_place_updates();
+    verify_task_manager_page_sorting_filtering_and_inspector();
     verify_dashboard_and_page_scoped_timers();
-    println!("gtk_lifecycle: all Stage 0, Stage 1 & Stage 2 GTK4 UI and timer lifecycle checks ok");
+    println!("gtk_lifecycle: all Stage 0, Stage 1, Stage 2 & Stage 3 GTK4 UI and timer lifecycle checks ok");
 }
 
 fn verify_stylesheet_and_icons() {
@@ -73,7 +74,6 @@ fn verify_sidebar_and_placeholders() {
     sidebar.set_active(PageId::Dashboard);
 
     let placeholders = [
-        task_manager::build_page(),
         storage_analyzer::build_page(),
         network_monitor::build_page(),
         startup_manager::build_page(),
@@ -81,7 +81,7 @@ fn verify_sidebar_and_placeholders() {
         backup_recovery::build_page(),
         settings::build_page(),
     ];
-    assert_eq!(placeholders.len(), 7);
+    assert_eq!(placeholders.len(), 6);
 }
 
 fn verify_device_health_page_in_place_updates() {
@@ -138,6 +138,104 @@ fn verify_device_health_page_in_place_updates() {
     };
     page.apply_snapshot(&unavail_snap);
     assert_eq!(page.headline_text(), "Device Status: Unavailable");
+}
+
+fn verify_task_manager_page_sorting_filtering_and_inspector() {
+    use banyux_control_center::system::process::{
+        current_effective_uid, ProcessEntry, ProcessScope, ProcessSortColumn, ProcessState,
+        TaskManagerSnapshot,
+    };
+
+    let my_uid = current_effective_uid();
+    let page = task_manager::TaskManagerPage::new(Rc::new(|| {}));
+
+    let mk = |pid: u32, name: &str, uid: u32, cpu: f32, mem: u64, kthread: bool| ProcessEntry {
+        pid,
+        name: name.to_string(),
+        uid: Some(uid),
+        owner: Some(if uid == 0 {
+            "root".to_string()
+        } else {
+            "user".to_string()
+        }),
+        cpu_percent: cpu,
+        cpu_time_secs: 95,
+        memory_bytes: mem,
+        state: if cpu > 1.0 {
+            ProcessState::Running
+        } else {
+            ProcessState::Sleeping
+        },
+        ppid: if kthread { 2 } else { 1 },
+        is_kernel_thread: kthread,
+        num_threads: 4,
+        nice: 0,
+        starttime_ticks: 5000 + pid as u64,
+    };
+
+    let snap = TaskManagerSnapshot {
+        sampled_time_hms: "14:20:00".to_string(),
+        cpu_calibrated: true,
+        total_processes: 4,
+        processes: vec![
+            mk(1, "systemd", 0, 0.2, 16 * 1024 * 1024, false),
+            mk(88, "kworker/0:1", 0, 1.4, 0, true),
+            mk(2148, "gnome-shell", my_uid, 4.8, 412 * 1024 * 1024, false),
+            mk(4821, "firefox-bin", my_uid, 9.2, 1240 * 1024 * 1024, false),
+        ],
+    };
+
+    page.apply_snapshot(snap);
+    assert_eq!(page.displayed_count(), 4);
+    assert_eq!(page.displayed_pids(), vec![4821, 2148, 88, 1]);
+    assert_eq!(page.selected_pid(), Some(4821));
+    assert_eq!(page.inspector_title(), "firefox-bin");
+
+    // Sort by PID ascending then toggle descending while preserving selected PID
+    page.set_sort(ProcessSortColumn::Pid);
+    assert_eq!(page.displayed_pids(), vec![1, 88, 2148, 4821]);
+    assert_eq!(page.selected_pid(), Some(4821));
+    page.set_sort(ProcessSortColumn::Pid);
+    assert_eq!(page.displayed_pids(), vec![4821, 2148, 88, 1]);
+
+    // Restore CPU sort, test search by name, PID digits, and empty search results
+    page.set_sort(ProcessSortColumn::Cpu);
+    page.set_search_query("gnome");
+    assert_eq!(page.displayed_count(), 1);
+    assert_eq!(page.selected_pid(), Some(2148));
+    assert_eq!(page.inspector_title(), "gnome-shell");
+
+    page.set_search_query("482");
+    assert_eq!(page.displayed_count(), 1);
+    assert_eq!(page.selected_pid(), Some(4821));
+
+    page.set_search_query("no_matching_process_xyz");
+    assert_eq!(page.displayed_count(), 0);
+    assert_eq!(page.selected_pid(), None);
+    assert_eq!(page.inspector_title(), "No Process Selected");
+
+    // Clear search and test UserProcesses scope filter
+    page.set_search_query("");
+    page.set_scope(ProcessScope::UserProcesses);
+    assert_eq!(page.displayed_pids(), vec![4821, 2148]);
+    assert_eq!(page.selected_pid(), Some(4821));
+
+    // Snapshot update preserves selected PID even when another process overtakes top CPU
+    let snap2 = TaskManagerSnapshot {
+        sampled_time_hms: "14:20:05".to_string(),
+        cpu_calibrated: true,
+        total_processes: 4,
+        processes: vec![
+            mk(1, "systemd", 0, 0.1, 16 * 1024 * 1024, false),
+            mk(88, "kworker/0:1", 0, 0.5, 0, true),
+            mk(2148, "gnome-shell", my_uid, 24.5, 420 * 1024 * 1024, false),
+            mk(4821, "firefox-bin", my_uid, 6.1, 1240 * 1024 * 1024, false),
+        ],
+    };
+    page.apply_snapshot(snap2);
+    assert_eq!(page.displayed_pids(), vec![2148, 4821]);
+    assert_eq!(page.selected_pid(), Some(4821));
+    assert_eq!(page.inspector_title(), "firefox-bin");
 }
 
 fn verify_dashboard_and_page_scoped_timers() {
