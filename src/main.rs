@@ -4,22 +4,11 @@
 // This file is part of BANYUX Control Center (org.banyux.ControlCenter).
 // Licensed under the GNU General Public License v3.0 or later; see LICENSE.
 
-#![allow(dead_code)]
-
-pub const APP_NAME: &str = "BANYUX Control Center";
-pub const APP_ID: &str = "org.banyux.ControlCenter";
-pub const DEVELOPER: &str = "Mukutist";
-pub const DEVELOPER_DOMAIN: &str = "mukutist.my.id";
-pub const SUPPORT_CONTACT: &str = "support@mukutist.my.id";
-pub const SECURITY_CONTACT: &str = "security@mukutist.my.id";
-
-fn main() {
-    // Entry point stub for project metadata validation prior to Stage 0–1 implementation.
-}
+fn main() {}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use banyux_control_center::config::{APP_ID, APP_NAME, DEVELOPER, DEVELOPER_DOMAIN};
 
     #[test]
     fn cargo_and_application_metadata_are_consistent() {
