@@ -752,6 +752,10 @@ button.sa-volume-row.active {
     padding: 8px 12px;
 }
 
+.sa-scan-strip progressbar.metric-bar > trough {
+    background-color: #1F2937;
+}
+
 .sa-subbar {
     background-color: #162032;
     border-bottom: 1px solid #1E293B;

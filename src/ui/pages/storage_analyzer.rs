@@ -48,7 +48,7 @@ struct DirRowWidgets {
     share_bar: gtk4::ProgressBar,
     open_btn: gtk4::Button,
     slot_idx: Cell<usize>,
-    rendered_gen: Cell<u64>,
+    rendered_key: Cell<Option<(u64, usize)>>,
     rendered: RefCell<Option<RenderedDirRow>>,
 }
 
@@ -68,7 +68,7 @@ struct FileRowWidgets {
     rel_bar: gtk4::ProgressBar,
     type_lbl: gtk4::Label,
     loc_lbl: gtk4::Label,
-    rendered_gen: Cell<u64>,
+    rendered_key: Cell<Option<(u64, usize)>>,
     rendered: RefCell<Option<RenderedFileRow>>,
 }
 
@@ -688,10 +688,21 @@ impl StorageAnalyzerPage {
             st.summary = None;
             st.current_dir_idx = 0;
             st.displayed_dir_indices.clear();
+            st.displayed_dir_indices.shrink_to_fit();
             st.displayed_file_indices.clear();
+            st.displayed_file_indices.shrink_to_fit();
             st.file_search.clear();
             st.dir_view_gen = st.dir_view_gen.wrapping_add(1);
             st.file_view_gen = st.file_view_gen.wrapping_add(1);
+        }
+
+        for w in self.inner.dir_pool.borrow().values() {
+            w.rendered_key.set(None);
+            *w.rendered.borrow_mut() = None;
+        }
+        for w in self.inner.file_pool.borrow().values() {
+            w.rendered_key.set(None);
+            *w.rendered.borrow_mut() = None;
         }
 
         self.inner.syncing_search.set(true);
@@ -722,15 +733,22 @@ impl StorageAnalyzerPage {
     }
 
     pub fn handle_worker_event(&self, active_scan_id: u64, event: ScanWorkerEvent) {
+        let tracked_id = self.inner.state.borrow().active_scan_id;
         match event {
             ScanWorkerEvent::Progress { scan_id, progress } => {
-                if active_scan_id == 0 || scan_id != active_scan_id {
+                if active_scan_id == 0
+                    || scan_id != active_scan_id
+                    || (tracked_id != 0 && tracked_id != scan_id)
+                {
                     return;
                 }
                 apply_progress(&self.inner, &progress);
             }
             ScanWorkerEvent::Finished { scan_id, outcome } => {
-                if active_scan_id == 0 || scan_id != active_scan_id {
+                if active_scan_id == 0
+                    || scan_id != active_scan_id
+                    || (tracked_id != 0 && tracked_id != scan_id)
+                {
                     return;
                 }
                 apply_outcome(&self.inner, outcome);
@@ -800,12 +818,57 @@ impl StorageAnalyzerPage {
     pub fn toggle_file_sort(&self) {
         flip_file_sort_order(&self.inner);
     }
+
+    pub fn scan_detail_text(&self) -> String {
+        self.inner.scan_detail_lbl.text().to_string()
+    }
+
+    pub fn dir_empty_text(&self) -> String {
+        self.inner.dir_empty_lbl.text().to_string()
+    }
+
+    pub fn scroll_lists_to_bottom_for_test(&self) {
+        let dv = self.inner.dir_scroll.vadjustment();
+        dv.set_value((dv.upper() - dv.page_size()).max(0.0));
+        hydrate_visible_dir_rows(&self.inner);
+
+        let fv = self.inner.file_scroll.vadjustment();
+        fv.set_value((fv.upper() - fv.page_size()).max(0.0));
+        hydrate_visible_file_rows(&self.inner);
+    }
+
+    pub fn bound_dir_row_names_for_test(&self) -> Vec<String> {
+        let pool = self.inner.dir_pool.borrow();
+        let mut items: Vec<(usize, String)> = self
+            .inner
+            .dir_bound
+            .borrow()
+            .iter()
+            .filter_map(|(b, &slot)| pool.get(b).map(|w| (slot, w.name_lbl.text().to_string())))
+            .collect();
+        items.sort_by_key(|(slot, _)| *slot);
+        items.into_iter().map(|(_, s)| s).collect()
+    }
+
+    pub fn bound_file_row_names_for_test(&self) -> Vec<String> {
+        let pool = self.inner.file_pool.borrow();
+        let mut items: Vec<(usize, String)> = self
+            .inner
+            .file_bound
+            .borrow()
+            .iter()
+            .filter_map(|(b, &slot)| pool.get(b).map(|w| (slot, w.name_lbl.text().to_string())))
+            .collect();
+        items.sort_by_key(|(slot, _)| *slot);
+        items.into_iter().map(|(_, s)| s).collect()
+    }
 }
 
 fn make_col_hdr(title: &str, align: gtk4::Align, hexpand: bool, width: i32) -> gtk4::Label {
     let lbl = gtk4::Label::new(Some(title));
     lbl.add_css_class("label-md-muted");
     lbl.set_halign(align);
+    lbl.set_xalign(if align == gtk4::Align::End { 1.0 } else { 0.0 });
     lbl.set_hexpand(hexpand);
     if width > 0 {
         lbl.set_size_request(width, -1);
@@ -861,30 +924,37 @@ fn rebuild_volume_rows(inner: &Rc<StorageAnalyzerInner>) {
         let dev_lbl = gtk4::Label::new(Some(vol.short_device()));
         dev_lbl.add_css_class("mono-sm-muted");
         dev_lbl.set_halign(gtk4::Align::Start);
+        dev_lbl.set_xalign(0.0);
         dev_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
         dev_lbl.set_size_request(VOL_DEV_WIDTH, -1);
 
         let fs_lbl = gtk4::Label::new(Some(&vol.fs_type));
         fs_lbl.add_css_class("mono-sm-muted");
         fs_lbl.set_halign(gtk4::Align::Start);
+        fs_lbl.set_xalign(0.0);
+        fs_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        fs_lbl.set_max_width_chars(1);
         fs_lbl.set_size_request(VOL_FS_WIDTH, -1);
 
         let tot_lbl = gtk4::Label::new(Some(&format_process_memory(vol.total_bytes)));
         tot_lbl.add_css_class("mono-sm");
         tot_lbl.add_css_class("tabular-nums");
         tot_lbl.set_halign(gtk4::Align::End);
+        tot_lbl.set_xalign(1.0);
         tot_lbl.set_size_request(VOL_NUM_WIDTH, -1);
 
         let used_lbl = gtk4::Label::new(Some(&format_process_memory(vol.used_bytes)));
         used_lbl.add_css_class("mono-sm");
         used_lbl.add_css_class("tabular-nums");
         used_lbl.set_halign(gtk4::Align::End);
+        used_lbl.set_xalign(1.0);
         used_lbl.set_size_request(VOL_NUM_WIDTH, -1);
 
         let avail_lbl = gtk4::Label::new(Some(&format_process_memory(vol.avail_bytes)));
         avail_lbl.add_css_class("mono-sm-muted");
         avail_lbl.add_css_class("tabular-nums");
         avail_lbl.set_halign(gtk4::Align::End);
+        avail_lbl.set_xalign(1.0);
         avail_lbl.set_size_request(VOL_NUM_WIDTH, -1);
 
         let pct_lbl = gtk4::Label::new(Some(&format_percent(vol.usage_percent)));
@@ -898,6 +968,7 @@ fn rebuild_volume_rows(inner: &Rc<StorageAnalyzerInner>) {
             pct_lbl.add_css_class("tone-primary");
         }
         pct_lbl.set_halign(gtk4::Align::End);
+        pct_lbl.set_xalign(1.0);
         pct_lbl.set_size_request(VOL_PCT_WIDTH, -1);
 
         row_box.append(&mnt_lbl);
@@ -947,6 +1018,24 @@ fn sync_volume_row_active_classes(inner: &StorageAnalyzerInner) {
 }
 
 fn sync_overview_and_target_widgets(inner: &StorageAnalyzerInner) {
+    let show_home = {
+        let mut st = inner.state.borrow_mut();
+        let selected_mnt = st
+            .volumes
+            .get(st.selected_vol_idx)
+            .map(|v| Path::new(&v.mount_point));
+        let distinct_home = match (&st.home_dir, selected_mnt) {
+            (Some(home), Some(mnt)) => home.as_path() != mnt,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if !distinct_home && st.target_mode == ScanTargetMode::HomeDir {
+            st.target_mode = ScanTargetMode::SelectedVolume;
+        }
+        distinct_home
+    };
+    inner.tab_home_btn.set_visible(show_home);
+
     let st = inner.state.borrow();
     if let Some(vol) = st.volumes.get(st.selected_vol_idx) {
         let title = if vol.mount_point == "/" {
@@ -1061,6 +1150,9 @@ fn apply_outcome(inner: &StorageAnalyzerInner, outcome: ScanOutcome) {
                 if summary.mounts_skipped > 0 {
                     notes.push(format!("{} other mounts skipped", summary.mounts_skipped));
                 }
+                if summary.tree.dirs_truncated {
+                    notes.push("directory index capped at 25,000".to_string());
+                }
                 let suffix = if notes.is_empty() {
                     String::new()
                 } else {
@@ -1085,6 +1177,7 @@ fn apply_outcome(inner: &StorageAnalyzerInner, outcome: ScanOutcome) {
             {
                 let mut st = inner.state.borrow_mut();
                 st.is_scanning = false;
+                st.active_scan_id = 0;
                 st.has_scan_state = true;
                 st.status_text = "Completed".to_string();
                 st.current_dir_idx = 0;
@@ -1105,6 +1198,7 @@ fn apply_outcome(inner: &StorageAnalyzerInner, outcome: ScanOutcome) {
             {
                 let mut st = inner.state.borrow_mut();
                 st.is_scanning = false;
+                st.active_scan_id = 0;
                 st.has_scan_state = true;
                 st.status_text = "Cancelled".to_string();
             }
@@ -1119,6 +1213,7 @@ fn apply_outcome(inner: &StorageAnalyzerInner, outcome: ScanOutcome) {
             {
                 let mut st = inner.state.borrow_mut();
                 st.is_scanning = false;
+                st.active_scan_id = 0;
                 st.has_scan_state = true;
                 st.status_text = "Failed".to_string();
             }
@@ -1142,12 +1237,22 @@ fn splice_positional_list(list: &gtk4::StringList, new_len: usize) {
 }
 
 fn recompute_dir_view(inner: &StorageAnalyzerInner, reset_scroll: bool) {
-    let (has_summary, dir_path_txt, stats_txt, can_up, count, sort_by, sort_order) = {
+    let (
+        has_summary,
+        dir_path_txt,
+        stats_txt,
+        can_up,
+        count,
+        sort_by,
+        sort_order,
+        cur_unreadable,
+        cur_direct_subdirs,
+    ) = {
         let mut st = inner.state.borrow_mut();
         let sort_by = st.dir_sort_by;
         let sort_order = st.dir_sort_order;
         let raw_cur = st.current_dir_idx;
-        let (cur_idx, children, path_txt, stats_txt, can_up) = {
+        let (cur_idx, children, path_txt, stats_txt, can_up, unreadable, direct_subdirs) = {
             let Some(sum) = &st.summary else {
                 return;
             };
@@ -1176,6 +1281,8 @@ fn recompute_dir_view(inner: &StorageAnalyzerInner, reset_scroll: bool) {
                 path_txt,
                 stats_txt,
                 node.parent.is_some(),
+                node.unreadable,
+                node.direct_subdirs,
             )
         };
         st.current_dir_idx = cur_idx;
@@ -1189,6 +1296,8 @@ fn recompute_dir_view(inner: &StorageAnalyzerInner, reset_scroll: bool) {
             st.displayed_dir_indices.len(),
             sort_by,
             sort_order,
+            unreadable,
+            direct_subdirs,
         )
     };
     if !has_summary {
@@ -1202,9 +1311,14 @@ fn recompute_dir_view(inner: &StorageAnalyzerInner, reset_scroll: bool) {
 
     splice_positional_list(&inner.dir_string_list, count);
     if count == 0 {
-        inner
-            .dir_empty_lbl
-            .set_text("No subdirectories inside this folder.");
+        let empty_msg = if cur_unreadable {
+            "Folder contents could not be read (permission denied)."
+        } else if cur_direct_subdirs > 0 {
+            "Subdirectory listing omitted after reaching the 25,000-folder index limit (size totals remain exact)."
+        } else {
+            "No subdirectories inside this folder."
+        };
+        inner.dir_empty_lbl.set_text(empty_msg);
         inner.dir_stack.set_visible_child_name("empty");
     } else {
         inner.dir_stack.set_visible_child_name("list");
@@ -1325,7 +1439,7 @@ fn hydrate_single_dir_row(inner: &StorageAnalyzerInner, row_box: &gtk4::Box, slo
     w.slot_idx.set(slot);
 
     let st = inner.state.borrow();
-    if w.rendered_gen.get() == st.dir_view_gen {
+    if w.rendered_key.get() == Some((st.dir_view_gen, slot)) {
         return;
     }
     let Some(sum) = &st.summary else {
@@ -1370,7 +1484,7 @@ fn hydrate_single_dir_row(inner: &StorageAnalyzerInner, row_box: &gtk4::Box, slo
         unreadable: node.unreadable,
     };
 
-    w.rendered_gen.set(st.dir_view_gen);
+    w.rendered_key.set(Some((st.dir_view_gen, slot)));
     if w.rendered.borrow().as_ref() == Some(&next_state) {
         return;
     }
@@ -1424,7 +1538,7 @@ fn hydrate_single_file_row(inner: &StorageAnalyzerInner, row_box: &gtk4::Box, sl
     };
 
     let st = inner.state.borrow();
-    if w.rendered_gen.get() == st.file_view_gen {
+    if w.rendered_key.get() == Some((st.file_view_gen, slot)) {
         return;
     }
     let Some(sum) = &st.summary else {
@@ -1454,7 +1568,7 @@ fn hydrate_single_file_row(inner: &StorageAnalyzerInner, row_box: &gtk4::Box, sl
         rel_permille,
     };
 
-    w.rendered_gen.set(st.file_view_gen);
+    w.rendered_key.set(Some((st.file_view_gen, slot)));
     if w.rendered.borrow().as_ref() == Some(&next_state) {
         return;
     }
@@ -1503,6 +1617,8 @@ fn wire_dir_factory(factory: &gtk4::SignalListItemFactory, weak: Weak<StorageAna
         meta_lbl.add_css_class("mono-xs-muted");
         meta_lbl.add_css_class("tabular-nums");
         meta_lbl.set_halign(gtk4::Align::Start);
+        meta_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        meta_lbl.set_max_width_chars(1);
 
         left.append(&name_lbl);
         left.append(&meta_lbl);
@@ -1568,7 +1684,7 @@ fn wire_dir_factory(factory: &gtk4::SignalListItemFactory, weak: Weak<StorageAna
                     share_bar,
                     open_btn,
                     slot_idx: slot_cell,
-                    rendered_gen: Cell::new(0),
+                    rendered_key: Cell::new(None),
                     rendered: RefCell::new(None),
                 },
             );
@@ -1590,7 +1706,23 @@ fn wire_dir_factory(factory: &gtk4::SignalListItemFactory, weak: Weak<StorageAna
         }
     });
 
+    let weak_unbind = weak.clone();
     factory.connect_unbind(move |_, item| {
+        let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let Some(row_box) = list_item.child().and_downcast::<gtk4::Box>() else {
+            return;
+        };
+        if let Some(rc) = weak_unbind.upgrade() {
+            rc.dir_bound.borrow_mut().remove(&row_box);
+            if let Some(w) = rc.dir_pool.borrow().get(&row_box) {
+                w.rendered_key.set(None);
+            }
+        }
+    });
+
+    factory.connect_teardown(move |_, item| {
         let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
             return;
         };
@@ -1599,6 +1731,7 @@ fn wire_dir_factory(factory: &gtk4::SignalListItemFactory, weak: Weak<StorageAna
         };
         if let Some(rc) = weak.upgrade() {
             rc.dir_bound.borrow_mut().remove(&row_box);
+            rc.dir_pool.borrow_mut().remove(&row_box);
         }
     });
 }
@@ -1661,7 +1794,7 @@ fn wire_file_factory(factory: &gtk4::SignalListItemFactory, weak: Weak<StorageAn
                     rel_bar,
                     type_lbl,
                     loc_lbl,
-                    rendered_gen: Cell::new(0),
+                    rendered_key: Cell::new(None),
                     rendered: RefCell::new(None),
                 },
             );
@@ -1683,7 +1816,23 @@ fn wire_file_factory(factory: &gtk4::SignalListItemFactory, weak: Weak<StorageAn
         }
     });
 
+    let weak_unbind = weak.clone();
     factory.connect_unbind(move |_, item| {
+        let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let Some(row_box) = list_item.child().and_downcast::<gtk4::Box>() else {
+            return;
+        };
+        if let Some(rc) = weak_unbind.upgrade() {
+            rc.file_bound.borrow_mut().remove(&row_box);
+            if let Some(w) = rc.file_pool.borrow().get(&row_box) {
+                w.rendered_key.set(None);
+            }
+        }
+    });
+
+    factory.connect_teardown(move |_, item| {
         let Some(list_item) = item.downcast_ref::<gtk4::ListItem>() else {
             return;
         };
@@ -1692,6 +1841,7 @@ fn wire_file_factory(factory: &gtk4::SignalListItemFactory, weak: Weak<StorageAn
         };
         if let Some(rc) = weak.upgrade() {
             rc.file_bound.borrow_mut().remove(&row_box);
+            rc.file_pool.borrow_mut().remove(&row_box);
         }
     });
 }

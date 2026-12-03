@@ -156,9 +156,9 @@ pub fn collect_root_storage() -> Option<RootStorageSnapshot> {
 
     let (device, fs_type) = ROOT_MOUNT_IDENTITY
         .get_or_init(|| {
-            fs::read_to_string("/proc/mounts")
+            fs::read("/proc/mounts")
                 .ok()
-                .and_then(|s| parse_root_mount_from_str(&s))
+                .and_then(|b| parse_root_mount_from_str(&String::from_utf8_lossy(&b)))
                 .unwrap_or_else(|| ("/".to_string(), detect_root_fs_magic().to_string()))
         })
         .clone();
@@ -290,6 +290,10 @@ where
     let mut volumes = Vec::with_capacity(candidates.len());
 
     for (mount_point, device, fs_type, _opts) in candidates {
+        let is_block_dev = device.starts_with("/dev/");
+        if is_block_dev && seen_block_devs.contains(&device) {
+            continue;
+        }
         let Some(stats) = stat_fn(&mount_point) else {
             continue;
         };
@@ -297,10 +301,6 @@ where
             continue;
         }
         if stats.dev_id != 0 && seen_dev_ids.contains(&stats.dev_id) {
-            continue;
-        }
-        let is_block_dev = device.starts_with("/dev/");
-        if is_block_dev && seen_block_devs.contains(&device) {
             continue;
         }
 
@@ -345,7 +345,8 @@ fn stat_live_mount(mount_point: &str) -> Option<RawVolumeStats> {
 }
 
 pub fn collect_mounted_volumes() -> Vec<StorageVolume> {
-    if let Ok(raw) = fs::read_to_string("/proc/mounts") {
+    if let Ok(raw_bytes) = fs::read("/proc/mounts") {
+        let raw = String::from_utf8_lossy(&raw_bytes);
         let vols = collect_mounted_volumes_with(&raw, stat_live_mount);
         if !vols.is_empty() {
             return vols;

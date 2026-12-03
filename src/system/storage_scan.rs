@@ -170,11 +170,11 @@ impl StorageScanWorker {
     }
 
     pub fn start_scan(&self, root: PathBuf, options: ScanOptions) -> u64 {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let scan_id = self.next_scan_id.fetch_add(1, Ordering::Relaxed);
         self.active_scan_id.store(scan_id, Ordering::SeqCst);
         let cancel = Arc::new(AtomicBool::new(false));
 
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prev_cancel) = guard.current_cancel.take() {
             prev_cancel.store(true, Ordering::Relaxed);
         }
@@ -212,8 +212,11 @@ impl StorageScanWorker {
     }
 
     pub fn clear_active_scan(&self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         self.active_scan_id.store(0, Ordering::SeqCst);
-        self.cancel_active_scan();
+        if let Some(cancel) = guard.current_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn active_scan_id(&self) -> u64 {
@@ -228,13 +231,16 @@ impl StorageScanWorker {
 
 impl Drop for StorageScanWorker {
     fn drop(&mut self) {
-        self.active_scan_id.store(0, Ordering::SeqCst);
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cancel) = guard.current_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        guard.tx.take();
-        if let Some(handle) = guard.handle.take() {
+        let handle = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            self.active_scan_id.store(0, Ordering::SeqCst);
+            if let Some(cancel) = guard.current_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            guard.tx.take();
+            guard.handle.take()
+        };
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
     }
@@ -280,19 +286,31 @@ fn run_storage_worker_loop(
     }
 }
 
-pub fn is_virtual_or_excluded_scan_path(path: &Path) -> bool {
+pub fn is_virtual_pseudo_root(path: &Path) -> bool {
     let s = path.to_string_lossy();
-    if has_path_prefix(&s, "/proc")
-        || has_path_prefix(&s, "/sys")
-        || has_path_prefix(&s, "/dev")
-        || has_path_prefix(&s, "/snap")
+    has_path_prefix(&s, "/proc") || has_path_prefix(&s, "/sys") || has_path_prefix(&s, "/dev")
+}
+
+pub fn should_skip_child_dir(scan_root: &Path, child: &Path) -> bool {
+    if is_virtual_pseudo_root(child) {
+        return true;
+    }
+    let root_s = scan_root.to_string_lossy();
+    let child_s = child.to_string_lossy();
+    if has_path_prefix(&child_s, "/snap") && !has_path_prefix(&root_s, "/snap") {
+        return true;
+    }
+    if has_path_prefix(&child_s, "/run")
+        && !child_s.starts_with("/run/media/")
+        && !has_path_prefix(&root_s, "/run")
     {
         return true;
     }
-    if has_path_prefix(&s, "/run") && !s.starts_with("/run/media/") {
-        return true;
-    }
     false
+}
+
+pub fn is_virtual_or_excluded_scan_path(path: &Path) -> bool {
+    should_skip_child_dir(Path::new("/"), path)
 }
 
 pub fn classify_file_type(file_name: &str) -> &'static str {
@@ -393,6 +411,13 @@ where
             dirs_scanned: 0,
             files_scanned: 0,
         };
+    }
+
+    if is_virtual_pseudo_root(root) {
+        return ScanOutcome::Failed(format!(
+            "Refusing to scan virtual kernel filesystem {}",
+            root.display()
+        ));
     }
 
     let root_meta = match fs::metadata(root) {
@@ -567,7 +592,7 @@ where
 
                     if ft.is_dir() {
                         let child_path = entry.path();
-                        if is_virtual_or_excluded_scan_path(&child_path) {
+                        if should_skip_child_dir(root, &child_path) {
                             mounts_skipped += 1;
                             continue;
                         }
@@ -1030,8 +1055,25 @@ mod tests {
             "/run/media/mukti/USB"
         )));
 
-        // Nonexistent root fails gracefully without panicking
+        // Direct root scan on virtual /proc must fail immediately rather than scanning /proc/kcore
         let cancel = AtomicBool::new(false);
+        let proc_root_scan =
+            scan_directory_tree(Path::new("/proc"), &ScanOptions::default(), &cancel, |_| {});
+        assert!(
+            matches!(proc_root_scan, ScanOutcome::Failed(_)),
+            "direct root scan of /proc must be rejected"
+        );
+        // Subdirectories under an explicit /run/user/<uid>/... scan root (e.g. $TMPDIR) must NOT be skipped
+        assert!(!should_skip_child_dir(
+            Path::new("/run/user/1000/banyux_tmp"),
+            Path::new("/run/user/1000/banyux_tmp/subdir")
+        ));
+        assert!(should_skip_child_dir(
+            Path::new("/"),
+            Path::new("/run/user/1000")
+        ));
+
+        // Nonexistent root fails gracefully without panicking
         let missing = scan_directory_tree(
             Path::new("/tmp/banyux_definitely_missing_root_999999"),
             &ScanOptions::default(),

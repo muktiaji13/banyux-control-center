@@ -494,6 +494,91 @@ fn verify_storage_analyzer_volumes_explorer_large_files_and_scan_lifecycle() {
         vec!["notes.md", "archive.tar.gz", "banyux.iso"]
     );
 
+    // Verify empty-state copy distinguishes permission-denied vs index-capped vs genuinely empty folders
+    let edge_nodes = vec![
+        DirNode {
+            path: PathBuf::from("/edge"),
+            name: Arc::from("/edge"),
+            parent: None,
+            children: vec![1, 2],
+            total_bytes: 2048,
+            direct_file_bytes: 0,
+            recursive_files: 2,
+            direct_files: 0,
+            direct_subdirs: 2,
+            unreadable: false,
+        },
+        DirNode {
+            path: PathBuf::from("/edge/locked"),
+            name: Arc::from("locked"),
+            parent: Some(0),
+            children: Vec::new(),
+            total_bytes: 0,
+            direct_file_bytes: 0,
+            recursive_files: 0,
+            direct_files: 0,
+            direct_subdirs: 0,
+            unreadable: true,
+        },
+        DirNode {
+            path: PathBuf::from("/edge/capped"),
+            name: Arc::from("capped"),
+            parent: Some(0),
+            children: Vec::new(),
+            total_bytes: 2048,
+            direct_file_bytes: 0,
+            recursive_files: 2,
+            direct_files: 0,
+            direct_subdirs: 5,
+            unreadable: false,
+        },
+    ];
+    let mut edge_by_path = HashMap::new();
+    edge_by_path.insert(PathBuf::from("/edge"), 0);
+    edge_by_path.insert(PathBuf::from("/edge/locked"), 1);
+    edge_by_path.insert(PathBuf::from("/edge/capped"), 2);
+
+    page.mark_scan_started(20, std::path::Path::new("/edge"));
+    page.handle_worker_event(
+        20,
+        ScanWorkerEvent::Finished {
+            scan_id: 20,
+            outcome: ScanOutcome::Completed(ScanSummary {
+                root_path: PathBuf::from("/edge"),
+                sampled_time_hms: "17:15:00".to_string(),
+                elapsed_ms: 5,
+                total_bytes: 2048,
+                total_files: 2,
+                total_dirs: 25_010,
+                symlinks_skipped: 0,
+                special_files_skipped: 0,
+                permission_denied_count: 1,
+                missing_entries_skipped: 0,
+                mounts_skipped: 0,
+                tree: DirTreeIndex {
+                    nodes: edge_nodes,
+                    by_path: edge_by_path,
+                    dirs_truncated: true,
+                },
+                large_files: Vec::new(),
+            }),
+        },
+    );
+    assert!(page.scan_detail_text().contains("capped"));
+    page.set_dir_sort(DirSortColumn::Name); // ["capped", "locked"] or if already Name Asc toggled -> force check by name
+    let names = page.displayed_dir_names();
+    let locked_pos = names.iter().position(|n| n == "locked").unwrap();
+    assert!(page.open_directory_at(locked_pos));
+    assert!(page.dir_empty_text().contains("permission denied"));
+    assert!(page.navigate_parent());
+    let capped_pos = page
+        .displayed_dir_names()
+        .iter()
+        .position(|n| n == "capped")
+        .unwrap();
+    assert!(page.open_directory_at(capped_pos));
+    assert!(page.dir_empty_text().contains("25,000"));
+
     // Cancel & Clear Scan Status resets UI and frees scan buffers
     page.mark_scan_cancelled();
     assert_eq!(page.status_badge_text(), "Cancelled");
@@ -599,6 +684,25 @@ fn verify_storage_analyzer_volumes_explorer_large_files_and_scan_lifecycle() {
     let t_resort = Instant::now();
     perf_page.set_dir_sort(DirSortColumn::Name);
     let elapsed_ms = t_resort.elapsed().as_secs_f64() * 1000.0;
+
+    // Scroll both virtualized ListViews to bottom and verify recycled GTK row widgets render tail items
+    perf_page.scroll_lists_to_bottom_for_test();
+    for _ in 0..12 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    let dir_tail_labels = perf_page.bound_dir_row_names_for_test();
+    assert!(
+        dir_tail_labels.iter().any(|s| s == "folder_500"),
+        "expected scrolled Directory Usage ListView to hydrate tail row folder_500, got {dir_tail_labels:?}"
+    );
+    let file_tail_labels = perf_page.bound_file_row_names_for_test();
+    assert!(
+        file_tail_labels.iter().any(|s| s == "dataset_199.tar.zst"),
+        "expected scrolled Largest Files ListView to hydrate tail row dataset_199.tar.zst, got {file_tail_labels:?}"
+    );
+
     win.close();
     assert!(
         elapsed_ms < 25.0,
