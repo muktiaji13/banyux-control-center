@@ -881,6 +881,78 @@ fn verify_network_monitor_interfaces_selection_fallback_chart_and_controls() {
     page.apply_snapshot(snap2);
     assert_eq!(page.selected_iface_name().as_deref(), Some("wlp2s0"));
 
+    // I5: Offline -> Online auto-primary transition (when user has NOT manually clicked an interface)
+    let auto_page = network_monitor::NetworkMonitorPage::new(
+        2,
+        Rc::new(|| {}),
+        Rc::new(|_| {}),
+        Rc::new(|_| {}),
+    );
+    let mut offline_eth = mk_iface(
+        "enp3s0",
+        InterfaceKind::Ethernet,
+        InterfaceLocality::Physical,
+        false,
+        0,
+        0,
+    );
+    offline_eth.link_state = LinkState::Disconnected;
+    offline_eth.assessment.link_connected = false;
+    let mut offline_wifi = mk_iface(
+        "wlp2s0",
+        InterfaceKind::Wifi,
+        InterfaceLocality::Physical,
+        false,
+        0,
+        0,
+    );
+    offline_wifi.link_state = LinkState::Disconnected;
+    offline_wifi.assessment.link_connected = false;
+
+    auto_page.apply_snapshot(NetworkMonitorSnapshot {
+        sampled_time_hms: "18:22:00".to_string(),
+        connectivity: SystemConnectivity::Offline,
+        primary_iface: Some("enp3s0".to_string()),
+        default_route: None,
+        dns: DnsConfig::default(),
+        interfaces: vec![offline_eth.clone(), offline_wifi],
+    });
+    assert_eq!(auto_page.selected_iface_name().as_deref(), Some("enp3s0"));
+
+    // Wi-Fi comes online as primary_iface -> auto_page switches automatically to wlp2s0!
+    let online_wifi = mk_iface(
+        "wlp2s0",
+        InterfaceKind::Wifi,
+        InterfaceLocality::Physical,
+        true,
+        512_000,
+        128_000,
+    );
+    auto_page.apply_snapshot(NetworkMonitorSnapshot {
+        sampled_time_hms: "18:22:04".to_string(),
+        connectivity: SystemConnectivity::RoutedActive,
+        primary_iface: Some("wlp2s0".to_string()),
+        default_route: None,
+        dns: DnsConfig::default(),
+        interfaces: vec![online_wifi, offline_eth],
+    });
+    assert_eq!(
+        auto_page.selected_iface_name().as_deref(),
+        Some("wlp2s0"),
+        "auto-selection must follow newly connected primary_iface when user has not pinned a row"
+    );
+
+    // I4: Empty interfaces snapshot must clear stale inspector details
+    auto_page.apply_snapshot(NetworkMonitorSnapshot {
+        sampled_time_hms: "18:22:06".to_string(),
+        connectivity: SystemConnectivity::Offline,
+        primary_iface: None,
+        default_route: None,
+        dns: DnsConfig::default(),
+        interfaces: Vec::new(),
+    });
+    assert_eq!(auto_page.reachability_text(), "—");
+
     // Controls: Live Monitoring toggle & Sampling Interval
     page.set_live_monitoring(false);
     assert!(!last_live.get());
@@ -1030,10 +1102,22 @@ fn verify_dashboard_and_page_scoped_timers() {
     assert_eq!(shell.active_timer_count(), 0);
     assert!(!shell.is_network_worker_spawned());
 
+    // I1: Manual refresh while Paused delivers a one-shot snapshot without re-enabling timers or leaving a parked thread
+    shell.request_network_snapshot_once();
+    let pause_refresh_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < pause_refresh_deadline && shell.is_network_worker_spawned() {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    while ctx.iteration(false) {}
+    assert_eq!(shell.active_timer_count(), 0);
+    assert!(!shell.is_network_worker_spawned());
+
     shell.set_network_live_monitoring(true);
     assert_eq!(shell.active_timer_count(), 2);
+    // M1: Changing interval while already live replaces only periodic timer (1 timer, no duplicate 250ms warmup burst)
     shell.set_network_interval_secs(5);
-    assert_eq!(shell.active_timer_count(), 2);
+    assert_eq!(shell.active_timer_count(), 1);
 
     // Switching to Settings stops all NetworkMonitor timers and exits the network worker
     shell.navigate_to(PageId::Settings);

@@ -181,20 +181,29 @@ impl LazyPageRegistry {
 
                 let wk_ref = Rc::downgrade(&self.net_worker);
                 let nm_ref = Rc::downgrade(&self.network_monitor);
+                let ctrl_ref = Rc::downgrade(&self.net_ctrl);
                 let on_refresh: Rc<dyn Fn()> = Rc::new(move || {
                     let Some(worker) = wk_ref.upgrade() else {
                         return;
                     };
+                    let is_live = ctrl_ref
+                        .upgrade()
+                        .map(|c| c.borrow().live_enabled)
+                        .unwrap_or(true);
                     if let Some(nm_rc) = nm_ref.upgrade() {
                         if let Some(p) = nm_rc.borrow().as_ref() {
                             p.set_refreshing(true);
                         }
                     }
-                    let mut ep = worker.active_epoch();
-                    if ep == 0 {
-                        ep = worker.activate_new_epoch();
+                    if is_live {
+                        let mut ep = worker.active_epoch();
+                        if ep == 0 {
+                            ep = worker.activate_new_epoch();
+                        }
+                        worker.request_refresh(ep);
+                    } else {
+                        let _ = worker.request_one_shot();
                     }
-                    worker.request_refresh(ep);
                 });
 
                 let wk_live = Rc::downgrade(&self.net_worker);
@@ -228,7 +237,12 @@ impl LazyPageRegistry {
                             }
                         } else {
                             timers_rc.borrow_mut().stop_all();
-                            worker.deactivate_and_reset();
+                            worker.pause_monitoring();
+                            if let Some(nm_rc) = nm_live.upgrade() {
+                                if let Some(p) = nm_rc.borrow().as_ref() {
+                                    p.set_refreshing(false);
+                                }
+                            }
                         }
                     }
                 });
@@ -518,6 +532,18 @@ impl BanyuxShell {
                             &nm_for_notify,
                             iv,
                         );
+                    } else {
+                        let needs_initial = nm_for_notify
+                            .borrow()
+                            .as_ref()
+                            .map(|p| !p.has_snapshot())
+                            .unwrap_or(false);
+                        if needs_initial {
+                            if let Some(p) = nm_for_notify.borrow().as_ref() {
+                                p.set_refreshing(true);
+                            }
+                            let _ = net_worker_for_notify.request_one_shot();
+                        }
                     }
                 }
                 _ => {}
@@ -590,8 +616,30 @@ impl BanyuxShell {
                 );
             } else {
                 self.timers.borrow_mut().stop_all();
-                self.net_worker.deactivate_and_reset();
+                self.net_worker.pause_monitoring();
+                if let Some(page) = self.network_monitor_slot.borrow().as_ref() {
+                    page.set_refreshing(false);
+                }
             }
+        }
+    }
+
+    pub fn request_network_snapshot_once(&self) {
+        if self.active_page() != PageId::NetworkMonitor {
+            return;
+        }
+        if let Some(page) = self.network_monitor_slot.borrow().as_ref() {
+            page.set_refreshing(true);
+        }
+        let is_live = self.net_ctrl.borrow().live_enabled;
+        if is_live {
+            let mut ep = self.net_worker.active_epoch();
+            if ep == 0 {
+                ep = self.net_worker.activate_new_epoch();
+            }
+            self.net_worker.request_refresh(ep);
+        } else {
+            let _ = self.net_worker.request_one_shot();
         }
     }
 
@@ -938,7 +986,7 @@ fn activate_network_monitoring(
     interval_secs: u32,
 ) {
     let epoch = worker.activate_new_epoch();
-    schedule_network_for_epoch(timers, worker, network_monitor, epoch, interval_secs);
+    schedule_network_for_epoch(timers, worker, network_monitor, epoch, interval_secs, true);
 }
 
 fn reschedule_network_monitoring(
@@ -947,11 +995,13 @@ fn reschedule_network_monitoring(
     network_monitor: &Rc<RefCell<Option<NetworkMonitorPage>>>,
     interval_secs: u32,
 ) {
-    let mut epoch = worker.active_epoch();
-    if epoch == 0 {
-        epoch = worker.activate_new_epoch();
+    let cur = worker.active_epoch();
+    if cur == 0 {
+        let epoch = worker.activate_new_epoch();
+        schedule_network_for_epoch(timers, worker, network_monitor, epoch, interval_secs, true);
+    } else {
+        schedule_network_for_epoch(timers, worker, network_monitor, cur, interval_secs, false);
     }
-    schedule_network_for_epoch(timers, worker, network_monitor, epoch, interval_secs);
 }
 
 fn schedule_network_for_epoch(
@@ -960,27 +1010,35 @@ fn schedule_network_for_epoch(
     network_monitor: &Rc<RefCell<Option<NetworkMonitorPage>>>,
     epoch: u64,
     interval_secs: u32,
+    with_warmup: bool,
 ) {
     let wk = Rc::downgrade(worker);
     let nm = Rc::downgrade(network_monitor);
-    schedule_page_timers(
-        timers,
-        interval_secs,
-        Rc::new(move || {
-            let Some(worker_rc) = wk.upgrade() else {
-                return;
-            };
-            if worker_rc.active_epoch() != epoch {
-                return;
+    let tick: Rc<dyn Fn()> = Rc::new(move || {
+        let Some(worker_rc) = wk.upgrade() else {
+            return;
+        };
+        if worker_rc.active_epoch() != epoch {
+            return;
+        };
+        if let Some(nm_rc) = nm.upgrade() {
+            if let Some(page) = nm_rc.borrow().as_ref() {
+                page.set_refreshing(true);
             }
-            if let Some(nm_rc) = nm.upgrade() {
-                if let Some(page) = nm_rc.borrow().as_ref() {
-                    page.set_refreshing(true);
-                }
-            }
-            worker_rc.request_refresh(epoch);
-        }),
-    );
+        }
+        worker_rc.request_refresh(epoch);
+    });
+
+    if with_warmup {
+        schedule_page_timers(timers, interval_secs, tick);
+    } else {
+        timers.borrow_mut().stop_all();
+        let periodic_id = glib::timeout_add_seconds_local(interval_secs, move || {
+            tick();
+            glib::ControlFlow::Continue
+        });
+        timers.borrow_mut().periodic = Some(periodic_id);
+    }
 }
 
 static CSS_INSTALLED: Once = Once::new();
@@ -1019,13 +1077,13 @@ pub fn build_application_window(
         .build();
     window.add_css_class("banyux-window");
 
+    if std::env::var("BANYUX_NET_PAUSED").ok().as_deref() == Some("1") {
+        shell.set_network_live_monitoring(false);
+    }
     if let Ok(initial) = std::env::var("BANYUX_INITIAL_PAGE") {
         if let Some(page) = PageId::from_stack_name(initial.trim()) {
             shell.navigate_to(page);
         }
-    }
-    if std::env::var("BANYUX_NET_PAUSED").ok().as_deref() == Some("1") {
-        shell.set_network_live_monitoring(false);
     }
     if let Ok(scan_path) = std::env::var("BANYUX_SA_SCAN_PATH") {
         let trimmed = scan_path.trim();

@@ -44,6 +44,7 @@ struct IfaceRowWidgets {
 
 struct MutableState {
     snapshot: Option<NetworkMonitorSnapshot>,
+    user_selected_iface: Option<String>,
     selected_iface: Option<String>,
     live_monitoring: bool,
     interval_secs: u32,
@@ -300,7 +301,9 @@ impl NetworkMonitorPage {
         let chart_title_lbl = gtk4::Label::new(Some("Traffic History (Last 30 Samples)"));
         chart_title_lbl.add_css_class("title-md");
         chart_title_lbl.set_hexpand(true);
-        chart_title_lbl.set_halign(gtk4::Align::Start);
+        chart_title_lbl.set_halign(gtk4::Align::Fill);
+        chart_title_lbl.set_xalign(0.0);
+        chart_title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
         let chart_scale_lbl = gtk4::Label::new(Some("Scale: 64 KB/s"));
         chart_scale_lbl.add_css_class("mono-xs-muted");
@@ -492,6 +495,7 @@ impl NetworkMonitorPage {
             },
             state: RefCell::new(MutableState {
                 snapshot: None,
+                user_selected_iface: None,
                 selected_iface: None,
                 live_monitoring: true,
                 interval_secs: init_iv,
@@ -519,11 +523,15 @@ impl NetworkMonitorPage {
 
         let (selected_pos, total_ifaces) = {
             let mut st = self.inner.state.borrow_mut();
-            let resolved_sel = st
-                .selected_iface
+            st.user_selected_iface = st
+                .user_selected_iface
                 .as_ref()
                 .filter(|sel| snapshot.interfaces.iter().any(|i| &i.name == *sel))
-                .cloned()
+                .cloned();
+
+            let resolved_sel = st
+                .user_selected_iface
+                .clone()
                 .or_else(|| snapshot.primary_iface.clone())
                 .or_else(|| snapshot.interfaces.first().map(|i| i.name.clone()));
 
@@ -553,6 +561,10 @@ impl NetworkMonitorPage {
         refresh_summary_chart_and_details(&self.inner);
     }
 
+    pub fn has_snapshot(&self) -> bool {
+        self.inner.state.borrow().snapshot.is_some()
+    }
+
     pub fn set_refreshing(&self, refreshing: bool) {
         self.inner.header.set_refreshing(refreshing);
     }
@@ -566,6 +578,7 @@ impl NetworkMonitorPage {
             let Some(idx) = snap.interfaces.iter().position(|i| i.name == name) else {
                 return false;
             };
+            st.user_selected_iface = Some(name.to_string());
             st.selected_iface = Some(name.to_string());
             idx
         };
@@ -792,9 +805,16 @@ fn hydrate_visible_iface_rows(inner: &NetworkMonitorInner) {
 fn iface_badge_spec(iface: &InterfaceSnapshot) -> (BadgeTone, &'static str) {
     if iface.admin_state == AdminState::Down {
         (BadgeTone::Muted, "Down")
+    } else if iface.link_state == LinkState::Disconnected {
+        (BadgeTone::Muted, "No Carrier")
     } else if iface.kind == InterfaceKind::Loopback {
         (BadgeTone::Info, "Loopback")
-    } else if iface.assessment.default_route_present {
+    } else if iface.assessment.default_route_present
+        && iface.assessment.interface_up
+        && iface.assessment.link_connected
+        && (iface.assessment.ip_state == IpConfigState::GlobalAddressing
+            || iface.kind == InterfaceKind::VpnTunnel)
+    {
         (BadgeTone::Success, "Primary")
     } else if iface.assessment.link_connected
         && iface.assessment.ip_state == IpConfigState::GlobalAddressing
@@ -802,8 +822,6 @@ fn iface_badge_spec(iface: &InterfaceSnapshot) -> (BadgeTone, &'static str) {
         (BadgeTone::Info, "Local IP")
     } else if iface.assessment.link_connected {
         (BadgeTone::Warning, "Link Only")
-    } else if iface.link_state == LinkState::Disconnected {
-        (BadgeTone::Muted, "No Carrier")
     } else {
         (BadgeTone::Muted, "Up")
     }
@@ -902,6 +920,7 @@ fn refresh_summary_chart_and_details(inner: &NetworkMonitorInner) {
         "Default Route: None present • Local or loopback traffic only".to_string()
     };
     set_text_if_changed(&inner.sys_route_lbl, &route_txt);
+    set_tooltip_if_long(&inner.sys_route_lbl, &route_txt, 56);
 
     let dns_txt = if snap.dns.nameservers.is_empty() {
         "DNS: Unavailable (no nameservers configured)".to_string()
@@ -914,6 +933,7 @@ fn refresh_summary_chart_and_details(inner: &NetworkMonitorInner) {
         format!("DNS: {}", snap.dns.nameservers.join(", "))
     };
     set_text_if_changed(&inner.sys_dns_lbl, &dns_txt);
+    set_tooltip_if_long(&inner.sys_dns_lbl, &dns_txt, 56);
 
     let n_ifaces = snap.interfaces.len();
     set_text_if_changed(
@@ -935,12 +955,38 @@ fn refresh_summary_chart_and_details(inner: &NetworkMonitorInner) {
         .or_else(|| snap.interfaces.first());
 
     let Some(iface) = selected else {
+        inner.conn_badge.set_state(BadgeTone::Muted, "None");
         set_text_if_changed(&inner.conn_iface_lbl, "No Interfaces");
         set_text_if_changed(&inner.conn_layers_lbl, "—");
+        inner.conn_layers_lbl.set_tooltip_text(None);
         set_text_if_changed(&inner.rx_rate_lbl, "—");
+        set_text_if_changed(&inner.rx_sub_lbl, "—");
         set_text_if_changed(&inner.tx_rate_lbl, "—");
-        inner.chart_series.borrow_mut().points.clear();
+        set_text_if_changed(&inner.tx_sub_lbl, "—");
+        set_text_if_changed(&inner.chart_title_lbl, "Traffic History");
+        set_text_if_changed(&inner.chart_scale_lbl, "Scale: 64 KB/s");
+        {
+            let mut cs = inner.chart_series.borrow_mut();
+            cs.points.clear();
+            cs.scale_bps = MIN_CHART_SCALE_BPS;
+        }
         inner.chart_area.queue_draw();
+        set_text_if_changed(&inner.details.title_lbl, "Interface Details");
+        for lbl in [
+            &inner.details.type_val,
+            &inner.details.layers_val,
+            &inner.details.reachability_val,
+            &inner.details.hw_val,
+            &inner.details.ipv4_val,
+            &inner.details.ipv6_val,
+            &inner.details.gateway_val,
+            &inner.details.routes_val,
+            &inner.details.dns_val,
+            &inner.details.counters_val,
+        ] {
+            set_text_if_changed(lbl, "—");
+            lbl.set_tooltip_text(None);
+        }
         return;
     };
 
@@ -965,6 +1011,7 @@ fn refresh_summary_chart_and_details(inner: &NetworkMonitorInner) {
         }
     );
     set_text_if_changed(&inner.conn_layers_lbl, &compact_layers);
+    set_tooltip_if_long(&inner.conn_layers_lbl, &compact_layers, 40);
 
     // Cards 2 & 3: Download & Upload Rates + Totals
     let (rx_rate_str, tx_rate_str) = match iface.throughput {
@@ -1410,7 +1457,11 @@ fn wire_controls(inner: &Rc<NetworkMonitorInner>) {
                 .map(|i| i.name.clone())
         };
         if let Some(name) = chosen {
-            rc.state.borrow_mut().selected_iface = Some(name);
+            {
+                let mut st = rc.state.borrow_mut();
+                st.user_selected_iface = Some(name.clone());
+                st.selected_iface = Some(name);
+            }
             refresh_summary_chart_and_details(&rc);
         }
     });

@@ -7,7 +7,7 @@ use std::ffi::CStr;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -308,13 +308,6 @@ impl NetworkMonitorCollector {
 
         let dns = parse_dns_config(inputs.etc_resolv_conf, inputs.systemd_resolv_conf);
 
-        // Select system-wide primary default route (lowest metric IPv4 default route, else IPv6 default route)
-        let default_route = all_routes
-            .iter()
-            .filter(|r| r.is_default && r.iface != "lo")
-            .min_by_key(|r| (r.is_ipv6, r.metric))
-            .cloned();
-
         let mut iface_names: Vec<String> = Vec::new();
         if let Ok(rd) = fs::read_dir(inputs.sys_net_dir) {
             for entry in rd.flatten() {
@@ -338,11 +331,33 @@ impl NetworkMonitorCollector {
         self.histories
             .retain(|k, _| iface_names.binary_search(k).is_ok());
 
-        let mut interfaces = Vec::with_capacity(iface_names.len());
-        for name in iface_names {
-            let iface_dir = inputs.sys_net_dir.join(&name);
-            let meta = read_sysfs_iface_meta(&name, &iface_dir);
+        let metas: Vec<(String, SysfsIfaceMeta)> = iface_names
+            .into_iter()
+            .map(|name| {
+                let iface_dir = inputs.sys_net_dir.join(&name);
+                let meta = read_sysfs_iface_meta(&name, &iface_dir);
+                (name, meta)
+            })
+            .collect();
 
+        // Select system-wide primary default route only across interfaces that are administratively Up and link-connected
+        let default_route = all_routes
+            .iter()
+            .filter(|r| {
+                r.is_default
+                    && r.iface != "lo"
+                    && metas.iter().any(|(n, m)| {
+                        n == &r.iface
+                            && m.kind != InterfaceKind::Loopback
+                            && m.admin_state == AdminState::Up
+                            && matches!(m.link_state, LinkState::Connected | LinkState::TunnelUp)
+                    })
+            })
+            .min_by_key(|r| (r.is_ipv6, r.metric))
+            .cloned();
+
+        let mut interfaces = Vec::with_capacity(metas.len());
+        for (name, meta) in metas {
             let ipv4_addrs = inputs.addrs.ipv4.get(&name).cloned().unwrap_or_default();
             let ipv6_addrs = inputs.addrs.ipv6.get(&name).cloned().unwrap_or_default();
 
@@ -352,14 +367,21 @@ impl NetworkMonitorCollector {
                 .cloned()
                 .collect();
 
-            let default_gw = iface_routes
-                .iter()
-                .filter(|r| r.is_default)
-                .min_by_key(|r| (r.is_ipv6, r.metric))
-                .and_then(|r| r.gateway.clone());
+            let link_active = meta.kind != InterfaceKind::Loopback
+                && meta.admin_state == AdminState::Up
+                && matches!(meta.link_state, LinkState::Connected | LinkState::TunnelUp);
 
-            let has_default_route =
-                meta.kind != InterfaceKind::Loopback && iface_routes.iter().any(|r| r.is_default);
+            let has_default_route = link_active && iface_routes.iter().any(|r| r.is_default);
+
+            let default_gw = if has_default_route {
+                iface_routes
+                    .iter()
+                    .filter(|r| r.is_default)
+                    .min_by_key(|r| (r.is_ipv6, r.metric))
+                    .and_then(|r| r.gateway.clone())
+            } else {
+                None
+            };
 
             let counters = dev_map.get(&name).copied();
             let (throughput, history, peak_rx_bps, peak_tx_bps) =
@@ -405,7 +427,7 @@ impl NetworkMonitorCollector {
                 .then_with(|| a.name.cmp(&b.name))
         });
 
-        let connectivity = evaluate_system_connectivity(&interfaces, default_route.is_some());
+        let connectivity = evaluate_system_connectivity(&interfaces);
         let primary_iface = default_route
             .as_ref()
             .map(|r| r.iface.clone())
@@ -556,21 +578,20 @@ fn read_sysfs_iface_meta(name: &str, dir: &Path) -> SysfsIfaceMeta {
     let arphrd: u32 = read_trimmed(&dir.join("type"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let flags: u32 = read_trimmed(&dir.join("flags"))
-        .and_then(|s| {
-            let hex = s
-                .strip_prefix("0x")
-                .or_else(|| s.strip_prefix("0X"))
-                .unwrap_or(&s);
-            u32::from_str_radix(hex, 16).ok()
-        })
-        .unwrap_or(0);
+    let flags: Option<u32> = read_trimmed(&dir.join("flags")).and_then(|s| {
+        let hex = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(&s);
+        u32::from_str_radix(hex, 16).ok()
+    });
+    let raw_flags = flags.unwrap_or(0);
 
     let operstate_raw = read_trimmed(&dir.join("operstate")).unwrap_or_else(|| "unknown".into());
     let carrier: Option<i32> = read_trimmed(&dir.join("carrier")).and_then(|s| s.parse().ok());
     let uevent = read_trimmed(&dir.join("uevent")).unwrap_or_default();
 
-    let is_loopback = name == "lo" || arphrd == 772 || (flags & 0x8) != 0;
+    let is_loopback = name == "lo" || arphrd == 772 || (raw_flags & 0x8) != 0;
     let is_wifi = dir.join("wireless").exists()
         || dir.join("phy80211").exists()
         || uevent.contains("DEVTYPE=wlan")
@@ -581,7 +602,7 @@ fn read_sysfs_iface_meta(name: &str, dir: &Path) -> SysfsIfaceMeta {
         && (dir.join("tun_flags").exists()
             || matches!(arphrd, 65534 | 512 | 768 | 769 | 778)
             || uevent.contains("DEVTYPE=wireguard")
-            || (flags & 0x10) != 0
+            || (raw_flags & 0x10) != 0
             || name.starts_with("wg")
             || name.starts_with("tun")
             || name.starts_with("tap")
@@ -606,35 +627,44 @@ fn read_sysfs_iface_meta(name: &str, dir: &Path) -> SysfsIfaceMeta {
         InterfaceKind::Virtual
     };
 
-    let admin_state = if flags != 0 {
-        if (flags & 0x1) != 0 {
-            AdminState::Up
-        } else {
-            AdminState::Down
+    let admin_state = match flags {
+        Some(f) => {
+            if (f & 0x1) != 0 {
+                AdminState::Up
+            } else {
+                AdminState::Down
+            }
         }
-    } else {
-        match operstate_raw.as_str() {
+        None => match operstate_raw.as_str() {
             "up" | "dormant" => AdminState::Up,
             "down" | "lowerlayerdown" => AdminState::Down,
             _ => AdminState::Unknown,
-        }
+        },
     };
+
+    let lower_up = (raw_flags & 0x10000) != 0; // IFF_LOWER_UP
+    let ptp_running = (raw_flags & 0x50) != 0; // IFF_POINTOPOINT | IFF_RUNNING
+    let explicit_down = matches!(operstate_raw.as_str(), "down" | "lowerlayerdown");
 
     let link_state = if kind == InterfaceKind::Loopback && admin_state == AdminState::Up {
         LinkState::Loopback
     } else if kind == InterfaceKind::VpnTunnel
         && admin_state == AdminState::Up
         && carrier != Some(0)
+        && !explicit_down
     {
         LinkState::TunnelUp
     } else if operstate_raw == "dormant" {
         LinkState::Dormant
-    } else if carrier == Some(1) || operstate_raw == "up" {
-        LinkState::Connected
-    } else if admin_state == AdminState::Down
-        || carrier == Some(0)
-        || matches!(operstate_raw.as_str(), "down" | "lowerlayerdown")
+    } else if carrier == Some(1)
+        || operstate_raw == "up"
+        || (admin_state == AdminState::Up
+            && carrier != Some(0)
+            && !explicit_down
+            && (lower_up || (kind == InterfaceKind::Cellular && ptp_running)))
     {
+        LinkState::Connected
+    } else if admin_state == AdminState::Down || carrier == Some(0) || explicit_down {
         LinkState::Disconnected
     } else {
         LinkState::Unavailable
@@ -748,10 +778,7 @@ fn evaluate_interface_assessment(
     }
 }
 
-fn evaluate_system_connectivity(
-    interfaces: &[InterfaceSnapshot],
-    any_default_route: bool,
-) -> SystemConnectivity {
+fn evaluate_system_connectivity(interfaces: &[InterfaceSnapshot]) -> SystemConnectivity {
     let mut has_global_ip_link = false;
     let mut has_carrier_link = false;
 
@@ -766,18 +793,37 @@ fn evaluate_system_connectivity(
                 if iface.assessment.default_route_present {
                     return SystemConnectivity::RoutedActive;
                 }
+            } else if iface.kind == InterfaceKind::VpnTunnel
+                && iface.assessment.default_route_present
+            {
+                return SystemConnectivity::RoutedActive;
             }
         }
     }
 
-    if has_global_ip_link && any_default_route {
-        SystemConnectivity::RoutedActive
-    } else if has_global_ip_link {
+    if has_global_ip_link {
         SystemConnectivity::LocalOnly
     } else if has_carrier_link {
         SystemConnectivity::LinkOnlyNoIp
     } else {
         SystemConnectivity::Offline
+    }
+}
+
+fn ipv4_contiguous_prefix(mask_host: u32) -> Option<u32> {
+    if mask_host == 0 || mask_host.leading_ones() + mask_host.trailing_zeros() == 32 {
+        Some(mask_host.leading_ones())
+    } else {
+        None
+    }
+}
+
+fn ipv6_contiguous_prefix(mask_bytes: &[u8; 16]) -> Option<u32> {
+    let raw = u128::from_be_bytes(*mask_bytes);
+    if raw == 0 || raw.leading_ones() + raw.trailing_zeros() == 128 {
+        Some(raw.leading_ones())
+    } else {
+        None
     }
 }
 
@@ -832,33 +878,47 @@ pub fn collect_live_ifaddrs() -> IfAddrMap {
         let name = unsafe { CStr::from_ptr(node.ifa_name) }
             .to_string_lossy()
             .into_owned();
-        // SAFETY: `ifa_addr` is non-null; inspect `sa_family` before casting socket address.
-        let family = unsafe { (*node.ifa_addr).sa_family } as i32;
+        // SAFETY: `ifa_addr` is non-null; read `sa_family` via `read_unaligned` before typed socket reads.
+        let family =
+            unsafe { std::ptr::addr_of!((*node.ifa_addr).sa_family).read_unaligned() } as i32;
 
         if family == libc::AF_INET {
-            // SAFETY: `sa_family == AF_INET` guarantees a valid `sockaddr_in`.
-            let sin = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in) };
+            // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in` layout; `read_unaligned` avoids alignment assumptions.
+            let sin = unsafe { (node.ifa_addr as *const libc::sockaddr_in).read_unaligned() };
             let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
             let formatted = if !node.ifa_netmask.is_null()
-                && unsafe { (*node.ifa_netmask).sa_family } as i32 == libc::AF_INET
+                && unsafe { std::ptr::addr_of!((*node.ifa_netmask).sa_family).read_unaligned() }
+                    as i32
+                    == libc::AF_INET
             {
-                let mask_sin = unsafe { &*(node.ifa_netmask as *const libc::sockaddr_in) };
-                let prefix = u32::from_be(mask_sin.sin_addr.s_addr).count_ones();
-                format!("{ip}/{prefix}")
+                let mask_sin =
+                    unsafe { (node.ifa_netmask as *const libc::sockaddr_in).read_unaligned() };
+                let mask_host = u32::from_be(mask_sin.sin_addr.s_addr);
+                if let Some(prefix) = ipv4_contiguous_prefix(mask_host) {
+                    format!("{ip}/{prefix}")
+                } else {
+                    format!("{ip}/{}", Ipv4Addr::from(mask_host))
+                }
             } else {
                 ip.to_string()
             };
             map.ipv4.entry(name).or_default().push(formatted);
         } else if family == libc::AF_INET6 {
-            // SAFETY: `sa_family == AF_INET6` guarantees a valid `sockaddr_in6`.
-            let sin6 = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in6) };
+            // SAFETY: `sa_family == AF_INET6` guarantees `sockaddr_in6` layout; `read_unaligned` avoids alignment assumptions.
+            let sin6 = unsafe { (node.ifa_addr as *const libc::sockaddr_in6).read_unaligned() };
             let ip6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
             let formatted = if !node.ifa_netmask.is_null()
-                && unsafe { (*node.ifa_netmask).sa_family } as i32 == libc::AF_INET6
+                && unsafe { std::ptr::addr_of!((*node.ifa_netmask).sa_family).read_unaligned() }
+                    as i32
+                    == libc::AF_INET6
             {
-                let mask6 = unsafe { &*(node.ifa_netmask as *const libc::sockaddr_in6) };
-                let prefix: u32 = mask6.sin6_addr.s6_addr.iter().map(|b| b.count_ones()).sum();
-                format!("{ip6}/{prefix}")
+                let mask6 =
+                    unsafe { (node.ifa_netmask as *const libc::sockaddr_in6).read_unaligned() };
+                if let Some(prefix) = ipv6_contiguous_prefix(&mask6.sin6_addr.s6_addr) {
+                    format!("{ip6}/{prefix}")
+                } else {
+                    format!("{ip6}/{}", Ipv6Addr::from(mask6.sin6_addr.s6_addr))
+                }
             } else {
                 ip6.to_string()
             };
@@ -938,8 +998,9 @@ pub fn parse_proc_net_dev_full(content: &str) -> HashMap<String, DevCounters> {
     map
 }
 
-fn decode_proc_ipv4_hex(hex_le: &str) -> Option<Ipv4Addr> {
-    let raw = u32::from_str_radix(hex_le, 16).ok()?;
+// Linux `/proc/net/route` prints `__be32` IPv4 fields via `%08X` in native host byte order.
+fn decode_proc_ipv4_hex(hex_host_order: &str) -> Option<Ipv4Addr> {
+    let raw = u32::from_str_radix(hex_host_order, 16).ok()?;
     Some(Ipv4Addr::from(raw.to_ne_bytes()))
 }
 
@@ -963,8 +1024,8 @@ pub fn parse_ipv4_routes(content: &str) -> Vec<RouteEntry> {
         let Ok(flags) = u32::from_str_radix(flags_hex, 16) else {
             continue;
         };
-        // RTF_UP == 0x1
-        if (flags & 0x1) == 0 {
+        // Require RTF_UP (0x1) and skip RTF_REJECT (0x200, e.g. unreachable/prohibit routes)
+        if (flags & 0x1) == 0 || (flags & 0x200) != 0 {
             continue;
         }
         let (Some(dest_ip), Some(gw_ip), Some(mask_ip)) = (
@@ -975,12 +1036,18 @@ pub fn parse_ipv4_routes(content: &str) -> Vec<RouteEntry> {
             continue;
         };
         let metric: u32 = metric_str.parse().unwrap_or(0);
-        let prefix = u32::from_be_bytes(mask_ip.octets()).count_ones();
-        let is_default = dest_ip.is_unspecified() && prefix == 0;
-        let destination = if is_default {
-            "0.0.0.0/0".to_string()
-        } else {
-            format!("{dest_ip}/{prefix}")
+        let mask_host = u32::from_be_bytes(mask_ip.octets());
+        let (is_default, destination) = match ipv4_contiguous_prefix(mask_host) {
+            Some(prefix) => {
+                let is_def = dest_ip.is_unspecified() && prefix == 0;
+                let dest = if is_def {
+                    "0.0.0.0/0".to_string()
+                } else {
+                    format!("{dest_ip}/{prefix}")
+                };
+                (is_def, dest)
+            }
+            None => (false, format!("{dest_ip}/{mask_ip}")),
         };
         let gateway = if gw_ip.is_unspecified() {
             None
@@ -1048,8 +1115,12 @@ pub fn parse_ipv6_routes(content: &str) -> Vec<RouteEntry> {
         let Ok(flags) = u32::from_str_radix(flags_hex, 16) else {
             continue;
         };
-        // Require RTF_UP (0x1) and skip RTF_REJECT (0x200)
-        if (flags & 0x1) == 0 || (flags & 0x200) != 0 {
+        // Require RTF_UP (0x1) and skip RTF_REJECT (0x200), RTF_LOCAL (0x80000000), and RTF_CACHE (0x01000000)
+        if (flags & 0x1) == 0
+            || (flags & 0x200) != 0
+            || (flags & 0x8000_0000) != 0
+            || (flags & 0x0100_0000) != 0
+        {
             continue;
         }
         let (Some(dest_ip), Ok(plen), Some(nh_ip)) = (
@@ -1061,9 +1132,15 @@ pub fn parse_ipv6_routes(content: &str) -> Vec<RouteEntry> {
         };
         let metric = u32::from_str_radix(metric_hex, 16).unwrap_or(0);
         let is_default = dest_ip.is_unspecified() && plen == 0;
-        if !is_default {
+        // Skip multicast ff00::/8 and /128 host routes while preserving unicast subnet routes
+        if !is_default && (dest_ip.octets()[0] == 0xff || plen >= 128) {
             continue;
         }
+        let destination = if is_default {
+            "::/0".to_string()
+        } else {
+            format!("{dest_ip}/{plen}")
+        };
         let gateway = if nh_ip.is_unspecified() {
             None
         } else {
@@ -1071,10 +1148,10 @@ pub fn parse_ipv6_routes(content: &str) -> Vec<RouteEntry> {
         };
         out.push(RouteEntry {
             iface: iface.to_string(),
-            destination: "::/0".to_string(),
+            destination,
             gateway,
             metric,
-            is_default: true,
+            is_default,
             is_ipv6: true,
         });
     }
@@ -1149,16 +1226,45 @@ pub fn parse_dns_config(etc_resolv: &str, systemd_resolv: Option<&str>) -> DnsCo
     }
 }
 
+struct WorkerGenState {
+    epoch: u64,
+    in_flight: AtomicBool,
+    pending_refresh: AtomicBool,
+    stopped: AtomicBool,
+}
+
 struct NetWorkerSlot {
-    tx: Option<mpsc::Sender<u64>>,
-    handle: Option<JoinHandle<()>>,
+    tx: Option<mpsc::Sender<()>>,
+    gen_state: Option<Arc<WorkerGenState>>,
+    retired_handles: Vec<JoinHandle<()>>,
+}
+
+fn reap_finished_handles(handles: &mut Vec<JoinHandle<()>>) {
+    let mut i = 0;
+    while i < handles.len() {
+        if handles[i].is_finished() {
+            let h = handles.swap_remove(i);
+            let _ = h.join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
+struct OneShotGuard(Arc<AtomicUsize>);
+
+impl Drop for OneShotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub struct NetworkMonitorWorker {
     next_epoch: AtomicU64,
     active_epoch: Arc<AtomicU64>,
-    in_flight: Arc<AtomicBool>,
-    pending_refresh: Arc<AtomicBool>,
+    reset_pending: Arc<AtomicBool>,
+    one_shots_in_flight: Arc<AtomicUsize>,
+    collector: Arc<Mutex<NetworkMonitorCollector>>,
     on_snapshot: Arc<dyn Fn(u64, NetworkMonitorSnapshot) + Send + Sync>,
     slot: Mutex<NetWorkerSlot>,
 }
@@ -1171,33 +1277,104 @@ impl NetworkMonitorWorker {
         Self {
             next_epoch: AtomicU64::new(1),
             active_epoch: Arc::new(AtomicU64::new(0)),
-            in_flight: Arc::new(AtomicBool::new(false)),
-            pending_refresh: Arc::new(AtomicBool::new(false)),
+            reset_pending: Arc::new(AtomicBool::new(false)),
+            one_shots_in_flight: Arc::new(AtomicUsize::new(0)),
+            collector: Arc::new(Mutex::new(NetworkMonitorCollector::new())),
             on_snapshot: Arc::new(on_snapshot),
             slot: Mutex::new(NetWorkerSlot {
                 tx: None,
-                handle: None,
+                gen_state: None,
+                retired_handles: Vec::new(),
             }),
         }
     }
 
     pub fn activate_new_epoch(&self) -> u64 {
-        let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
         self.active_epoch.store(ep, Ordering::SeqCst);
-        self.pending_refresh.store(false, Ordering::SeqCst);
-        drop(guard);
+        if let Some(prev) = guard.gen_state.take() {
+            prev.stopped.store(true, Ordering::SeqCst);
+            prev.pending_refresh.store(false, Ordering::SeqCst);
+        }
+        guard.tx.take();
+        reap_finished_handles(&mut guard.retired_handles);
+        guard.gen_state = Some(Arc::new(WorkerGenState {
+            epoch: ep,
+            in_flight: AtomicBool::new(false),
+            pending_refresh: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+        }));
         ep
     }
 
+    /// Stops live background polling while preserving rate baselines and 30-sample chart history.
+    pub fn pause_monitoring(&self) {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        self.active_epoch.store(0, Ordering::SeqCst);
+        if let Some(prev) = guard.gen_state.take() {
+            prev.stopped.store(true, Ordering::SeqCst);
+            prev.pending_refresh.store(false, Ordering::SeqCst);
+        }
+        guard.tx.take();
+        reap_finished_handles(&mut guard.retired_handles);
+    }
+
+    /// Stops live background polling AND resets baselines/history (used on page exit and window shutdown).
     pub fn deactivate_and_reset(&self) {
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         self.active_epoch.store(0, Ordering::SeqCst);
-        self.pending_refresh.store(false, Ordering::SeqCst);
-        self.in_flight.store(false, Ordering::SeqCst);
-        // Drop sender so the worker thread exits cleanly instead of remaining persistent
+        self.reset_pending.store(true, Ordering::SeqCst);
+        if let Some(prev) = guard.gen_state.take() {
+            prev.stopped.store(true, Ordering::SeqCst);
+            prev.pending_refresh.store(false, Ordering::SeqCst);
+        }
         guard.tx.take();
-        guard.handle.take();
+        reap_finished_handles(&mut guard.retired_handles);
+        if let Ok(mut col) = self.collector.try_lock() {
+            col.reset_baselines();
+            self.reset_pending.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Runs a single asynchronous snapshot while Paused and exits the worker thread immediately upon completion.
+    pub fn request_one_shot(&self) -> u64 {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        self.active_epoch.store(ep, Ordering::SeqCst);
+        if let Some(prev) = guard.gen_state.take() {
+            prev.stopped.store(true, Ordering::SeqCst);
+            prev.pending_refresh.store(false, Ordering::SeqCst);
+        }
+        guard.tx.take();
+        reap_finished_handles(&mut guard.retired_handles);
+
+        let active_ep = self.active_epoch.clone();
+        let reset_pending = self.reset_pending.clone();
+        let collector = self.collector.clone();
+        let cb = self.on_snapshot.clone();
+        self.one_shots_in_flight.fetch_add(1, Ordering::SeqCst);
+        let flight_guard = OneShotGuard(self.one_shots_in_flight.clone());
+
+        if let Ok(handle) = thread::Builder::new()
+            .name("banyux-net".to_string())
+            .spawn(move || {
+                let _guard = flight_guard;
+                let snap = {
+                    let mut col = collector.lock().unwrap_or_else(|e| e.into_inner());
+                    if reset_pending.swap(false, Ordering::SeqCst) {
+                        col.reset_baselines();
+                    }
+                    col.collect_live()
+                };
+                if active_ep.load(Ordering::SeqCst) == ep {
+                    cb(ep, snap);
+                }
+            })
+        {
+            guard.retired_handles.push(handle);
+        }
+        ep
     }
 
     pub fn request_refresh(&self, epoch: u64) {
@@ -1205,33 +1382,57 @@ impl NetworkMonitorWorker {
         if epoch == 0 || self.active_epoch.load(Ordering::SeqCst) != epoch {
             return;
         }
+        reap_finished_handles(&mut guard.retired_handles);
+
+        let gen = match &guard.gen_state {
+            Some(g) if g.epoch == epoch && !g.stopped.load(Ordering::SeqCst) => g.clone(),
+            _ => {
+                let fresh = Arc::new(WorkerGenState {
+                    epoch,
+                    in_flight: AtomicBool::new(false),
+                    pending_refresh: AtomicBool::new(false),
+                    stopped: AtomicBool::new(false),
+                });
+                guard.gen_state = Some(fresh.clone());
+                guard.tx.take();
+                fresh
+            }
+        };
 
         if guard.tx.is_none() {
-            let (tx, rx) = mpsc::channel::<u64>();
+            let (tx, rx) = mpsc::channel::<()>();
             let active_ep = self.active_epoch.clone();
-            let in_flight = self.in_flight.clone();
-            let pending = self.pending_refresh.clone();
+            let reset_pending = self.reset_pending.clone();
+            let collector = self.collector.clone();
+            let gen_thread = gen.clone();
             let cb = self.on_snapshot.clone();
-            let handle = thread::Builder::new()
+            match thread::Builder::new()
                 .name("banyux-net".to_string())
-                .spawn(move || run_net_worker_loop(rx, active_ep, in_flight, pending, cb))
-                .expect("spawn banyux-net worker thread");
-            guard.tx = Some(tx);
-            guard.handle = Some(handle);
+                .spawn(move || {
+                    run_net_worker_loop(rx, active_ep, reset_pending, collector, gen_thread, cb)
+                }) {
+                Ok(handle) => {
+                    guard.tx = Some(tx);
+                    guard.retired_handles.push(handle);
+                }
+                Err(_) => {
+                    return;
+                }
+            }
         }
 
-        if self
+        if gen
             .in_flight
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
             if let Some(tx) = &guard.tx {
-                if tx.send(epoch).is_err() {
-                    self.in_flight.store(false, Ordering::SeqCst);
+                if tx.send(()).is_err() {
+                    gen.in_flight.store(false, Ordering::SeqCst);
                 }
             }
         } else {
-            self.pending_refresh.store(true, Ordering::SeqCst);
+            gen.pending_refresh.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1240,68 +1441,82 @@ impl NetworkMonitorWorker {
     }
 
     pub fn is_worker_spawned(&self) -> bool {
-        let guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        reap_finished_handles(&mut guard.retired_handles);
         guard.tx.is_some()
+            || (self.active_epoch.load(Ordering::SeqCst) != 0
+                && self.one_shots_in_flight.load(Ordering::SeqCst) > 0)
     }
 }
 
 impl Drop for NetworkMonitorWorker {
     fn drop(&mut self) {
-        let handle = {
+        let handles = {
             let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             self.active_epoch.store(0, Ordering::SeqCst);
-            self.pending_refresh.store(false, Ordering::SeqCst);
+            if let Some(prev) = guard.gen_state.take() {
+                prev.stopped.store(true, Ordering::SeqCst);
+                prev.pending_refresh.store(false, Ordering::SeqCst);
+            }
             guard.tx.take();
-            guard.handle.take()
+            std::mem::take(&mut guard.retired_handles)
         };
-        if let Some(h) = handle {
+        for h in handles {
             let _ = h.join();
         }
     }
 }
 
 fn run_net_worker_loop(
-    rx: mpsc::Receiver<u64>,
+    rx: mpsc::Receiver<()>,
     active_epoch: Arc<AtomicU64>,
-    in_flight: Arc<AtomicBool>,
-    pending_refresh: Arc<AtomicBool>,
+    reset_pending: Arc<AtomicBool>,
+    collector: Arc<Mutex<NetworkMonitorCollector>>,
+    gen: Arc<WorkerGenState>,
     on_snapshot: Arc<dyn Fn(u64, NetworkMonitorSnapshot) + Send + Sync>,
 ) {
-    let mut collector = NetworkMonitorCollector::new();
-    let mut worker_epoch: u64 = 0;
-
     while rx.recv().is_ok() {
         while rx.try_recv().is_ok() {}
 
         loop {
-            pending_refresh.store(false, Ordering::SeqCst);
-            let cur_active = active_epoch.load(Ordering::SeqCst);
-            if cur_active == 0 {
-                collector.reset_baselines();
-                worker_epoch = 0;
-                in_flight.store(false, Ordering::SeqCst);
-                break;
-            }
-            if worker_epoch != cur_active {
-                collector.reset_baselines();
-                worker_epoch = cur_active;
+            gen.pending_refresh.store(false, Ordering::SeqCst);
+            if gen.stopped.load(Ordering::SeqCst)
+                || active_epoch.load(Ordering::SeqCst) != gen.epoch
+            {
+                gen.in_flight.store(false, Ordering::SeqCst);
+                return;
             }
 
-            let snap = collector.collect_live();
-            if active_epoch.load(Ordering::SeqCst) == cur_active {
-                on_snapshot(cur_active, snap);
+            let snap = {
+                let mut col = collector.lock().unwrap_or_else(|e| e.into_inner());
+                if reset_pending.swap(false, Ordering::SeqCst) {
+                    col.reset_baselines();
+                }
+                col.collect_live()
+            };
+
+            if !gen.stopped.load(Ordering::SeqCst)
+                && active_epoch.load(Ordering::SeqCst) == gen.epoch
+            {
+                on_snapshot(gen.epoch, snap);
+            } else {
+                gen.in_flight.store(false, Ordering::SeqCst);
+                return;
             }
 
-            if pending_refresh.swap(false, Ordering::SeqCst)
-                && active_epoch.load(Ordering::SeqCst) == cur_active
+            if gen.pending_refresh.swap(false, Ordering::SeqCst)
+                && !gen.stopped.load(Ordering::SeqCst)
+                && active_epoch.load(Ordering::SeqCst) == gen.epoch
             {
                 continue;
             }
 
-            in_flight.store(false, Ordering::SeqCst);
-            if pending_refresh.swap(false, Ordering::SeqCst)
-                && active_epoch.load(Ordering::SeqCst) == cur_active
-                && in_flight
+            gen.in_flight.store(false, Ordering::SeqCst);
+            if gen.pending_refresh.swap(false, Ordering::SeqCst)
+                && !gen.stopped.load(Ordering::SeqCst)
+                && active_epoch.load(Ordering::SeqCst) == gen.epoch
+                && gen
+                    .in_flight
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
             {
@@ -1877,8 +2092,208 @@ wg0\t00000000\t00000000\t0001\t0\t0\t50\t00000000\t0\t0\t0
         }
         assert!(received.lock().unwrap().contains(&ep1));
 
+        // I1: pause_monitoring stops worker thread without wiping baselines/history;
+        // request_one_shot delivers a single sample and exits the worker thread promptly.
+        worker.pause_monitoring();
+        assert_eq!(worker.active_epoch(), 0);
+        assert!(!worker.is_worker_spawned());
+
+        let one_shot_ep = worker.request_one_shot();
+        assert!(one_shot_ep > ep1);
+        let one_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < one_deadline && !received.lock().unwrap().contains(&one_shot_ep) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(received.lock().unwrap().contains(&one_shot_ep));
+        let exit_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < exit_deadline && worker.is_worker_spawned() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !worker.is_worker_spawned(),
+            "one-shot manual refresh while Paused must not leave a persistent worker thread"
+        );
+
+        // C1: Rapid deactivate_and_reset + reactivate while mid-flight must never lose queued epochs or leak threads
+        for _ in 0..8 {
+            let ep = worker.activate_new_epoch();
+            worker.request_refresh(ep);
+            worker.deactivate_and_reset();
+        }
+        let final_ep = worker.activate_new_epoch();
+        worker.request_refresh(final_ep);
+        let race_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < race_deadline && !received.lock().unwrap().contains(&final_ep) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(received.lock().unwrap().contains(&final_ep));
+
         worker.deactivate_and_reset();
         assert_eq!(worker.active_epoch(), 0);
         assert!(!worker.is_worker_spawned());
+    }
+
+    #[test]
+    fn review_regressions_rapid_sample_unplugged_route_reject_wwan_ipv6_subnet_and_no_expect() {
+        // C3: Verify production network_monitor.rs has zero .expect( or .unwrap( outside #[cfg(test)]
+        let self_src = fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/system/network_monitor.rs"
+        ))
+        .unwrap();
+        let prod_part = self_src.split("#[cfg(test)]").next().unwrap_or(&self_src);
+        assert!(
+            !prod_part.contains(".expect("),
+            "production network_monitor.rs must not contain .expect("
+        );
+        assert!(
+            !prod_part.contains(".unwrap("),
+            "production network_monitor.rs must not contain .unwrap("
+        );
+
+        // I5: < 100 ms rapid sample guard preserves previous Active speed without advancing baseline or pushing duplicate history
+        let sys = TempSysNet::new("review_reg");
+        sys.add_iface(TestIface {
+            name: "enp3s0",
+            driver: Some("r8169"),
+            is_wifi: false,
+            is_bridge: false,
+            arphrd: "1",
+            flags: "0x1003", // IFF_UP, but carrier = 0 (unplugged cable!)
+            operstate: "down",
+            carrier: Some("0"),
+            mtu: "1500",
+            speed: Some("-1"),
+            mac: "bc:24:11:00:11:22",
+        });
+        sys.add_iface(TestIface {
+            name: "docker0",
+            driver: None,
+            is_wifi: false,
+            is_bridge: true,
+            arphrd: "1",
+            flags: "0x1003",
+            operstate: "up",
+            carrier: Some("1"),
+            mtu: "1500",
+            speed: None,
+            mac: "02:42:ac:11:00:01",
+        });
+        sys.add_iface(TestIface {
+            name: "wwan0",
+            driver: Some("qmi_wwan"),
+            is_wifi: false,
+            is_bridge: false,
+            arphrd: "65534",  // raw-ip WWAN
+            flags: "0x10091", // IFF_UP | IFF_POINTOPOINT | IFF_LOWER_UP
+            operstate: "unknown",
+            carrier: None,
+            mtu: "1500",
+            speed: None,
+            mac: "",
+        });
+        fs::write(sys.net_dir.join("wwan0/uevent"), "DEVTYPE=wwan\n").unwrap();
+
+        let mut addrs = IfAddrMap::default();
+        addrs
+            .ipv4
+            .insert("enp3s0".to_string(), vec!["192.168.1.99/24".to_string()]);
+        addrs
+            .ipv4
+            .insert("docker0".to_string(), vec!["172.17.0.1/16".to_string()]);
+        addrs
+            .ipv6
+            .insert("docker0".to_string(), vec!["fd00:db8::1/64".to_string()]);
+
+        // C2: Unplugged enp3s0 has a lingering default route AND an RTF_REJECT (0x0201) route exists;
+        // system connectivity MUST be LocalOnly (from docker0), NEVER RoutedActive!
+        let routes_unplugged_and_reject = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+enp3s0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+docker0\t00000000\t00000000\t0201\t0\t0\t50\t00000000\t0\t0\t0\n\
+docker0\t000011AC\t00000000\t0001\t0\t0\t0\t00FF00FF\t0\t0\t0\n";
+        // I4: IPv6 subnet route on docker0 (fd00:db8::/64) must be retained!
+        let routes6_subnet = "\
+fd000db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 docker0\n";
+
+        let mut col = NetworkMonitorCollector::new();
+        let t0 = Instant::now();
+        let dev0 = "Inter-|\n face |\nenp3s0: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\ndocker0: 1000 10 0 0 0 0 0 0 500 5 0 0 0 0 0 0\nwwan0: 5000 50 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n";
+        let s0 = col.collect_from_raw(RawNetworkInputs {
+            sys_net_dir: &sys.net_dir,
+            addrs: &addrs,
+            proc_net_dev: dev0,
+            proc_net_route: routes_unplugged_and_reject,
+            proc_net_ipv6_route: routes6_subnet,
+            etc_resolv_conf: "",
+            systemd_resolv_conf: None,
+            now: t0,
+        });
+
+        assert_eq!(
+            s0.connectivity,
+            SystemConnectivity::LocalOnly,
+            "unplugged enp3s0 default route + RTF_REJECT route must not produce RoutedActive"
+        );
+        assert!(s0.default_route.is_none());
+        let enp = s0.interfaces.iter().find(|i| i.name == "enp3s0").unwrap();
+        assert!(!enp.assessment.default_route_present);
+
+        // I2: Non-contiguous mask 00FF00FF -> 255.0.255.0 formatted explicitly rather than fabricated /16
+        let dkr = s0.interfaces.iter().find(|i| i.name == "docker0").unwrap();
+        assert!(
+            dkr.routes
+                .iter()
+                .any(|r| r.destination.contains("255.0.255.0")),
+            "expected non-contiguous mask route to show explicit mask, got {:?}",
+            dkr.routes
+        );
+        // I4: IPv6 subnet route fd00:db8::/64 retained
+        assert!(
+            dkr.routes.iter().any(|r| r.destination == "fd00:db8::/64"),
+            "expected IPv6 subnet route on docker0, got {:?}",
+            dkr.routes
+        );
+
+        // I3: Raw-IP Cellular wwan0 with IFF_UP | IFF_LOWER_UP and unknown operstate is Connected
+        let wwan = s0.interfaces.iter().find(|i| i.name == "wwan0").unwrap();
+        assert_eq!(wwan.kind, InterfaceKind::Cellular);
+        assert_eq!(wwan.link_state, LinkState::Connected);
+        assert!(wwan.assessment.link_connected);
+
+        // Advance 1s -> Active speed on docker0, 1 history point
+        let dev1 = "Inter-|\n face |\nenp3s0: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\ndocker0: 11000 110 0 0 0 0 0 0 5500 55 0 0 0 0 0 0\nwwan0: 5000 50 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n";
+        let s1 = col.collect_from_raw(RawNetworkInputs {
+            sys_net_dir: &sys.net_dir,
+            addrs: &addrs,
+            proc_net_dev: dev1,
+            proc_net_route: routes_unplugged_and_reject,
+            proc_net_ipv6_route: routes6_subnet,
+            etc_resolv_conf: "",
+            systemd_resolv_conf: None,
+            now: t0 + Duration::from_secs(1),
+        });
+        let dkr1 = s1.interfaces.iter().find(|i| i.name == "docker0").unwrap();
+        assert_eq!(dkr1.history.len(), 1);
+
+        // Rapid sample +40ms later (< 100ms guard) must preserve Active speed and keep history len == 1
+        let dev_rapid = "Inter-|\n face |\nenp3s0: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\ndocker0: 19000 150 0 0 0 0 0 0 9000 90 0 0 0 0 0 0\nwwan0: 5000 50 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n";
+        let s_rapid = col.collect_from_raw(RawNetworkInputs {
+            sys_net_dir: &sys.net_dir,
+            addrs: &addrs,
+            proc_net_dev: dev_rapid,
+            proc_net_route: routes_unplugged_and_reject,
+            proc_net_ipv6_route: routes6_subnet,
+            etc_resolv_conf: "",
+            systemd_resolv_conf: None,
+            now: t0 + Duration::from_millis(1_040),
+        });
+        let dkr_rapid = s_rapid
+            .interfaces
+            .iter()
+            .find(|i| i.name == "docker0")
+            .unwrap();
+        assert_eq!(dkr_rapid.throughput, dkr1.throughput);
+        assert_eq!(dkr_rapid.history.len(), 1);
     }
 }

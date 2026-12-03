@@ -3,12 +3,15 @@
 
 use crate::ui::icons::{icon_image, IconName, IconTone};
 use gtk4::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Clone)]
 pub struct PageHeader {
     root: gtk4::Box,
     subtitle_label: gtk4::Label,
     sampled_label: Option<gtk4::Label>,
+    last_sampled_text: Rc<RefCell<String>>,
 }
 
 impl PageHeader {
@@ -18,6 +21,7 @@ impl PageHeader {
             root,
             subtitle_label,
             sampled_label: None,
+            last_sampled_text: Rc::new(RefCell::new(String::new())),
         }
     }
 
@@ -27,7 +31,8 @@ impl PageHeader {
         let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         actions.set_valign(gtk4::Align::Center);
 
-        let sampled_label = gtk4::Label::new(Some("Sampled --:--:--"));
+        let initial_sampled = "Sampled --:--:--";
+        let sampled_label = gtk4::Label::new(Some(initial_sampled));
         sampled_label.add_css_class("mono-sm-muted");
         sampled_label.add_css_class("tabular-nums");
 
@@ -50,6 +55,7 @@ impl PageHeader {
             root,
             subtitle_label,
             sampled_label: Some(sampled_label),
+            last_sampled_text: Rc::new(RefCell::new(initial_sampled.to_string())),
         }
     }
 
@@ -64,9 +70,10 @@ impl PageHeader {
     }
 
     pub fn set_sampled_time(&self, hms: &str) {
+        let formatted = format!("Sampled {hms}");
+        *self.last_sampled_text.borrow_mut() = formatted.clone();
         if let Some(lbl) = &self.sampled_label {
             lbl.remove_css_class("tone-primary");
-            let formatted = format!("Sampled {hms}");
             if lbl.text().as_str() != formatted {
                 lbl.set_text(&formatted);
             }
@@ -82,6 +89,12 @@ impl PageHeader {
                 }
             } else {
                 lbl.remove_css_class("tone-primary");
+                if lbl.text().as_str() == "Refreshing…" {
+                    let prev = self.last_sampled_text.borrow().clone();
+                    if !prev.is_empty() {
+                        lbl.set_text(&prev);
+                    }
+                }
             }
         }
     }
