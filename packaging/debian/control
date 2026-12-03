@@ -1,0 +1,15 @@
+Source: banyux-control-center
+Section: utils
+Priority: optional
+Maintainer: Mukutist <banyux-dev@mukutist.my.id>
+Standards-Version: 4.6.2
+Homepage: https://mukutist.my.id
+
+Package: banyux-control-center
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}, libgtk-4-1 (>= 4.10)
+Description: Native GTK4 system management utility for BANYUX OS
+ BANYUX Control Center consolidates system health overview, hardware
+ diagnostics, process inspection, storage analysis, network monitoring,
+ startup management, system care, and backup utilities into a single
+ lightweight native GTK4 desktop application without background daemons.

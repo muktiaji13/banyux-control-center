@@ -1,0 +1,14 @@
+[package]
+name = "banyux-control-center"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Native GTK4 system management utility for BANYUX OS"
+homepage = "https://mukutist.my.id"
+license = "GPL-3.0-or-later"
+authors = ["Mukutist <banyux-dev@mukutist.my.id>"]
+
+[dependencies]
+gtk4 = { version = "0.9", features = ["v4_10"] }
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
+libc = "0.2"

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BANYUX Control Center
+GenericName=System Control Center
+Comment=Monitor hardware health, system resources, storage, network, and maintenance on BANYUX OS
+Exec=banyux-control-center
+Icon=org.banyux.ControlCenter
+Terminal=false
+Categories=System;Monitor;Settings;GTK;
+StartupNotify=true
+StartupWMClass=org.banyux.ControlCenter
+X-Banyux-AppId=org.banyux.ControlCenter
+X-Banyux-Developer=Mukutist
