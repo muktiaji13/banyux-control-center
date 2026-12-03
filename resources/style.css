@@ -688,3 +688,104 @@ window.banyux-modal {
     border-radius: 8px;
     padding: 20px;
 }
+
+/* Stage 4: Storage Analyzer Controls, Volume Selector & Explorer */
+button.btn-primary {
+    background-image: none;
+    background-color: #38BDF8;
+    color: #001E2C;
+    border: 1px solid #38BDF8;
+    border-radius: 6px;
+    padding: 7px 14px;
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 600;
+    transition: background-color 100ms ease-out, opacity 100ms ease-out;
+}
+
+button.btn-primary label {
+    color: inherit;
+}
+
+button.btn-primary:hover {
+    background-color: #7DD3FC;
+    border-color: #7DD3FC;
+}
+
+button.btn-primary:disabled {
+    background-color: #1F2937;
+    color: #9CA3AF;
+    border-color: #334155;
+    opacity: 0.65;
+}
+
+button.btn-secondary:disabled {
+    opacity: 0.55;
+}
+
+button.sa-volume-row {
+    background-image: none;
+    background-color: transparent;
+    color: #F9FAFB;
+    border: none;
+    border-bottom: 1px solid #1E293B;
+    border-left: 3px solid transparent;
+    border-radius: 0;
+    padding: 7px 14px 7px 11px;
+    box-shadow: none;
+    transition: background-color 100ms ease-out, border-color 100ms ease-out;
+}
+
+button.sa-volume-row:hover {
+    background-color: #233044;
+}
+
+button.sa-volume-row.active {
+    background-color: #273449;
+    border-left-color: #38BDF8;
+}
+
+.sa-scan-strip {
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 6px;
+    padding: 8px 12px;
+}
+
+.sa-subbar {
+    background-color: #162032;
+    border-bottom: 1px solid #1E293B;
+    padding: 6px 14px;
+}
+
+button.sa-open-btn {
+    background-image: none;
+    background-color: #162032;
+    color: #38BDF8;
+    border: 1px solid #334155;
+    border-radius: 4px;
+    padding: 2px 8px;
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+button.sa-open-btn label {
+    color: inherit;
+}
+
+button.sa-open-btn:hover {
+    background-color: #00354A;
+    border-color: #38BDF8;
+    color: #C4E7FF;
+}
+
+.sa-type-pill {
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 11px;
+    font-weight: 500;
+    color: #9CA3AF;
+}

@@ -33,8 +33,9 @@ fn main() {
     verify_sidebar_and_placeholders();
     verify_device_health_page_in_place_updates();
     verify_task_manager_page_sorting_filtering_and_inspector();
+    verify_storage_analyzer_volumes_explorer_large_files_and_scan_lifecycle();
     verify_dashboard_and_page_scoped_timers();
-    println!("gtk_lifecycle: all Stage 0, Stage 1, Stage 2 & Stage 3 GTK4 UI and timer lifecycle checks ok");
+    println!("gtk_lifecycle: all Stage 0–4 GTK4 UI, virtualization, and lifecycle checks ok");
 }
 
 fn verify_stylesheet_and_icons() {
@@ -74,14 +75,13 @@ fn verify_sidebar_and_placeholders() {
     sidebar.set_active(PageId::Dashboard);
 
     let placeholders = [
-        storage_analyzer::build_page(),
         network_monitor::build_page(),
         startup_manager::build_page(),
         system_care::build_page(),
         backup_recovery::build_page(),
         settings::build_page(),
     ];
-    assert_eq!(placeholders.len(), 6);
+    assert_eq!(placeholders.len(), 5);
 }
 
 fn verify_device_health_page_in_place_updates() {
@@ -336,6 +336,276 @@ fn verify_task_manager_page_sorting_filtering_and_inspector() {
     );
 }
 
+fn verify_storage_analyzer_volumes_explorer_large_files_and_scan_lifecycle() {
+    use banyux_control_center::config::HealthThresholds;
+    use banyux_control_center::system::storage::StorageVolume;
+    use banyux_control_center::system::storage_scan::{
+        scan_directory_tree, DirNode, DirSortColumn, DirTreeIndex, LargeFileEntry, ScanOptions,
+        ScanOutcome, ScanProgress, ScanSummary, ScanWorkerEvent,
+    };
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let page = storage_analyzer::StorageAnalyzerPage::new(
+        HealthThresholds::default(),
+        Rc::new(|| {}),
+        Rc::new(|_| {}),
+        Rc::new(|| {}),
+        Rc::new(|| {}),
+    );
+
+    let gib = 1024_u64 * 1024 * 1024;
+    let vols = vec![
+        StorageVolume {
+            mount_point: "/".to_string(),
+            device: "/dev/nvme0n1p2".to_string(),
+            fs_type: "ext4".to_string(),
+            total_bytes: 256 * gib,
+            used_bytes: 128 * gib,
+            avail_bytes: 115 * gib,
+            usage_percent: 50.0,
+            dev_id: 66306,
+        },
+        StorageVolume {
+            mount_point: "/mnt/hdd".to_string(),
+            device: "/dev/sda1".to_string(),
+            fs_type: "ext4".to_string(),
+            total_bytes: 500 * gib,
+            used_bytes: 440 * gib,
+            avail_bytes: 60 * gib,
+            usage_percent: 88.0,
+            dev_id: 2049,
+        },
+    ];
+
+    page.apply_volumes(vols, "16:50:00");
+    assert_eq!(page.volume_count(), 2);
+    assert_eq!(page.selected_mount_point().as_deref(), Some("/"));
+    assert_eq!(page.status_badge_text(), "Ready");
+
+    page.select_volume(1);
+    assert_eq!(page.selected_mount_point().as_deref(), Some("/mnt/hdd"));
+    assert_eq!(page.scan_target_path(), PathBuf::from("/mnt/hdd"));
+
+    // Build a real synthetic directory tree in /tmp and scan it
+    let tmp_root = std::env::temp_dir().join(format!("banyux_gtk_sa_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_root);
+    fs::create_dir_all(tmp_root.join("media")).unwrap();
+    fs::create_dir_all(tmp_root.join("projects/rust")).unwrap();
+    fs::create_dir_all(tmp_root.join("docs")).unwrap();
+    fs::write(tmp_root.join("media/banyux.iso"), vec![1u8; 32_000]).unwrap();
+    fs::write(
+        tmp_root.join("projects/rust/archive.tar.gz"),
+        vec![2u8; 16_000],
+    )
+    .unwrap();
+    fs::write(tmp_root.join("docs/notes.md"), vec![3u8; 4_000]).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let ScanOutcome::Completed(real_summary) =
+        scan_directory_tree(&tmp_root, &ScanOptions::default(), &cancel, |_| {})
+    else {
+        let _ = fs::remove_dir_all(&tmp_root);
+        panic!("expected synthetic scan to succeed");
+    };
+    let _ = fs::remove_dir_all(&tmp_root);
+
+    page.mark_scan_started(10, &tmp_root);
+    assert_eq!(page.status_badge_text(), "Scanning");
+
+    // Stale scan_id=9 event must be ignored while active_scan_id=10
+    page.handle_worker_event(
+        10,
+        ScanWorkerEvent::Finished {
+            scan_id: 9,
+            outcome: ScanOutcome::Cancelled {
+                dirs_scanned: 1,
+                files_scanned: 1,
+            },
+        },
+    );
+    assert_eq!(page.status_badge_text(), "Scanning");
+
+    page.handle_worker_event(
+        10,
+        ScanWorkerEvent::Progress {
+            scan_id: 10,
+            progress: ScanProgress {
+                dirs_scanned: 3,
+                files_scanned: 2,
+                bytes_scanned: 48_000,
+                permission_denied_count: 0,
+                current_path: tmp_root.to_string_lossy().into_owned(),
+            },
+        },
+    );
+    assert_eq!(page.status_badge_text(), "Scanning");
+
+    page.handle_worker_event(
+        10,
+        ScanWorkerEvent::Finished {
+            scan_id: 10,
+            outcome: ScanOutcome::Completed(real_summary),
+        },
+    );
+    assert_eq!(page.status_badge_text(), "Completed");
+
+    // Directory Usage Explorer: default sorted by Size descending
+    assert_eq!(
+        page.displayed_dir_names(),
+        vec!["media", "projects", "docs"]
+    );
+    assert!(!page.can_navigate_parent());
+
+    // Sort by Name ascending
+    page.set_dir_sort(DirSortColumn::Name);
+    assert_eq!(
+        page.displayed_dir_names(),
+        vec!["docs", "media", "projects"]
+    );
+
+    // Drill into "projects" (index 2) and navigate back to parent
+    assert!(page.open_directory_at(2));
+    assert!(page.can_navigate_parent());
+    assert_eq!(page.displayed_dir_names(), vec!["rust"]);
+    assert!(page.navigate_parent());
+    assert!(!page.can_navigate_parent());
+    assert_eq!(
+        page.displayed_dir_names(),
+        vec!["docs", "media", "projects"]
+    );
+
+    // Largest Files: default Size descending + filename filter + sort toggle
+    assert_eq!(
+        page.displayed_large_file_names(),
+        vec!["banyux.iso", "archive.tar.gz", "notes.md"]
+    );
+    page.set_file_search("tar");
+    assert_eq!(page.displayed_large_file_names(), vec!["archive.tar.gz"]);
+    page.set_file_search("nonexistent_file_xyz");
+    assert!(page.displayed_large_file_names().is_empty());
+    page.set_file_search("");
+    page.toggle_file_sort();
+    assert_eq!(
+        page.displayed_large_file_names(),
+        vec!["notes.md", "archive.tar.gz", "banyux.iso"]
+    );
+
+    // Cancel & Clear Scan Status resets UI and frees scan buffers
+    page.mark_scan_cancelled();
+    assert_eq!(page.status_badge_text(), "Cancelled");
+    page.clear_scan_state();
+    assert_eq!(page.status_badge_text(), "Ready");
+    assert!(page.displayed_dir_names().is_empty());
+    assert!(page.displayed_large_file_names().is_empty());
+
+    // Realized 1280x800 GTK4 window virtualization guard (< 25 ms for 500 subdirs + 200 large files)
+    let perf_page = storage_analyzer::StorageAnalyzerPage::new(
+        HealthThresholds::default(),
+        Rc::new(|| {}),
+        Rc::new(|_| {}),
+        Rc::new(|| {}),
+        Rc::new(|| {}),
+    );
+    let win = gtk4::Window::builder()
+        .default_width(1280)
+        .default_height(800)
+        .child(perf_page.widget())
+        .build();
+    win.present();
+    let ctx = glib::MainContext::default();
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+
+    let mut nodes = Vec::with_capacity(501);
+    let mut by_path = HashMap::with_capacity(501);
+    let root_p = PathBuf::from("/synthetic");
+    nodes.push(DirNode {
+        path: root_p.clone(),
+        name: Arc::from("/synthetic"),
+        parent: None,
+        children: (1..=500).collect(),
+        total_bytes: 500 * 1024 * 1024,
+        direct_file_bytes: 0,
+        recursive_files: 5_000,
+        direct_files: 0,
+        direct_subdirs: 500,
+        unreadable: false,
+    });
+    by_path.insert(root_p, 0);
+    for i in 1..=500usize {
+        let p = PathBuf::from(format!("/synthetic/folder_{i:03}"));
+        by_path.insert(p.clone(), i);
+        nodes.push(DirNode {
+            path: p,
+            name: Arc::from(format!("folder_{i:03}").as_str()),
+            parent: Some(0),
+            children: Vec::new(),
+            total_bytes: (i as u64) * 1024 * 1024,
+            direct_file_bytes: (i as u64) * 1024 * 1024,
+            recursive_files: 10,
+            direct_files: 10,
+            direct_subdirs: 0,
+            unreadable: false,
+        });
+    }
+    let large_files: Vec<LargeFileEntry> = (0..200usize)
+        .map(|i| LargeFileEntry {
+            name: Arc::from(format!("dataset_{i:03}.tar.zst").as_str()),
+            parent_dir: Arc::from("/synthetic"),
+            full_path: PathBuf::from(format!("/synthetic/dataset_{i:03}.tar.zst")),
+            size_bytes: ((200 - i) as u64) * 10 * 1024 * 1024,
+            file_type: "Archive",
+        })
+        .collect();
+
+    perf_page.handle_worker_event(
+        1,
+        ScanWorkerEvent::Finished {
+            scan_id: 1,
+            outcome: ScanOutcome::Completed(ScanSummary {
+                root_path: PathBuf::from("/synthetic"),
+                sampled_time_hms: "17:00:00".to_string(),
+                elapsed_ms: 42,
+                total_bytes: 500 * 1024 * 1024,
+                total_files: 5_000,
+                total_dirs: 501,
+                symlinks_skipped: 0,
+                special_files_skipped: 0,
+                permission_denied_count: 0,
+                missing_entries_skipped: 0,
+                mounts_skipped: 0,
+                tree: DirTreeIndex {
+                    nodes,
+                    by_path,
+                    dirs_truncated: false,
+                },
+                large_files,
+            }),
+        },
+    );
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+
+    let t_resort = Instant::now();
+    perf_page.set_dir_sort(DirSortColumn::Name);
+    let elapsed_ms = t_resort.elapsed().as_secs_f64() * 1000.0;
+    win.close();
+    assert!(
+        elapsed_ms < 25.0,
+        "500-directory virtualized UI sort stalled main thread for {elapsed_ms:.2} ms (must be < 25 ms)"
+    );
+}
+
 fn verify_dashboard_and_page_scoped_timers() {
     let shell = BanyuxShell::new(AppConfig::default());
     assert_eq!(shell.active_page(), PageId::Dashboard);
@@ -369,10 +639,11 @@ fn verify_dashboard_and_page_scoped_timers() {
     }
     assert_eq!(shell.active_timer_count(), 1);
 
-    // Switching from TaskManager to an unimplemented placeholder (StorageAnalyzer) stops ALL polling
+    // Switching from TaskManager to StorageAnalyzer stops polling timers and does NOT auto-start a background scan
     shell.navigate_to(PageId::StorageAnalyzer);
     assert_eq!(shell.active_page(), PageId::StorageAnalyzer);
     assert_eq!(shell.active_timer_count(), 0);
+    assert!(!shell.is_storage_scan_worker_spawned());
 
     // Navigating back to TaskManager never creates duplicate timers
     shell.navigate_to(PageId::TaskManager);
@@ -394,9 +665,10 @@ fn verify_dashboard_and_page_scoped_timers() {
     shell.shutdown();
     assert_eq!(shell.active_timer_count(), 0);
 
-    // Dropping BanyuxShell after visiting TaskManager without explicit shutdown() must release GtkStack
+    // Dropping BanyuxShell after visiting TaskManager and StorageAnalyzer without explicit shutdown() must release GtkStack
     let leak_probe_shell = BanyuxShell::new(AppConfig::default());
     leak_probe_shell.navigate_to(PageId::TaskManager);
+    leak_probe_shell.navigate_to(PageId::StorageAnalyzer);
     let weak_stack = leak_probe_shell.debug_weak_stack();
     drop(leak_probe_shell);
     while ctx.iteration(false) {}

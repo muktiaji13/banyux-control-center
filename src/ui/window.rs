@@ -2,12 +2,16 @@
 // Copyright (C) 2026 Mukutist
 
 use crate::config::{AppConfig, HealthThresholds, APP_NAME, CPU_WARMUP_MS};
+use crate::system::current_time_hms;
 use crate::system::host::{collect_host_summary, HostSummary};
 use crate::system::process::ProcessRefreshWorker;
+use crate::system::storage::collect_mounted_volumes;
+use crate::system::storage_scan::{ScanOptions, ScanWorkerEvent, StorageScanWorker};
 use crate::system::DashboardCollector;
 use crate::ui::pages::{
     backup_recovery, dashboard::DashboardPage, device_health::DeviceHealthPage, network_monitor,
-    settings, startup_manager, storage_analyzer, system_care, task_manager::TaskManagerPage,
+    settings, startup_manager, storage_analyzer::StorageAnalyzerPage, system_care,
+    task_manager::TaskManagerPage,
 };
 use crate::ui::sidebar::SidebarView;
 use crate::ui::{load_css_provider, PageId};
@@ -52,8 +56,10 @@ struct LazyPageRegistry {
     thresholds: HealthThresholds,
     collector: Rc<RefCell<DashboardCollector>>,
     proc_worker: Rc<ProcessRefreshWorker>,
+    storage_worker: Rc<StorageScanWorker>,
     device_health: Rc<RefCell<Option<DeviceHealthPage>>>,
     task_manager: Rc<RefCell<Option<TaskManagerPage>>>,
+    storage_analyzer: Rc<RefCell<Option<StorageAnalyzerPage>>>,
     containers: HashMap<PageId, gtk4::Box>,
     built: HashMap<PageId, bool>,
 }
@@ -100,7 +106,64 @@ impl LazyPageRegistry {
                 slot_box.append(tm_page.widget());
                 *self.task_manager.borrow_mut() = Some(tm_page);
             }
-            PageId::StorageAnalyzer => slot_box.append(&storage_analyzer::build_page()),
+            PageId::StorageAnalyzer => {
+                let sa_weak_ref = Rc::downgrade(&self.storage_analyzer);
+                let on_refresh_vols: Rc<dyn Fn()> = Rc::new(move || {
+                    if let Some(sa_rc) = sa_weak_ref.upgrade() {
+                        refresh_storage_volumes_once(&sa_rc);
+                    }
+                });
+
+                let wk_start = Rc::downgrade(&self.storage_worker);
+                let sa_weak_start = Rc::downgrade(&self.storage_analyzer);
+                let on_start_scan: Rc<dyn Fn(std::path::PathBuf)> = Rc::new(move |target| {
+                    let Some(worker) = wk_start.upgrade() else {
+                        return;
+                    };
+                    let scan_id = worker.start_scan(target.clone(), ScanOptions::default());
+                    if let Some(sa_rc) = sa_weak_start.upgrade() {
+                        if let Some(p) = sa_rc.borrow().as_ref() {
+                            p.mark_scan_started(scan_id, &target);
+                        }
+                    }
+                });
+
+                let wk_cancel = Rc::downgrade(&self.storage_worker);
+                let sa_weak_cancel = Rc::downgrade(&self.storage_analyzer);
+                let on_cancel_scan: Rc<dyn Fn()> = Rc::new(move || {
+                    if let Some(worker) = wk_cancel.upgrade() {
+                        worker.clear_active_scan();
+                    }
+                    if let Some(sa_rc) = sa_weak_cancel.upgrade() {
+                        if let Some(p) = sa_rc.borrow().as_ref() {
+                            p.mark_scan_cancelled();
+                        }
+                    }
+                });
+
+                let wk_clear = Rc::downgrade(&self.storage_worker);
+                let sa_weak_clear = Rc::downgrade(&self.storage_analyzer);
+                let on_clear_scan: Rc<dyn Fn()> = Rc::new(move || {
+                    if let Some(worker) = wk_clear.upgrade() {
+                        worker.clear_active_scan();
+                    }
+                    if let Some(sa_rc) = sa_weak_clear.upgrade() {
+                        if let Some(p) = sa_rc.borrow().as_ref() {
+                            p.clear_scan_state();
+                        }
+                    }
+                });
+
+                let sa_page = StorageAnalyzerPage::new(
+                    self.thresholds,
+                    on_refresh_vols,
+                    on_start_scan,
+                    on_cancel_scan,
+                    on_clear_scan,
+                );
+                slot_box.append(sa_page.widget());
+                *self.storage_analyzer.borrow_mut() = Some(sa_page);
+            }
             PageId::NetworkMonitor => slot_box.append(&network_monitor::build_page()),
             PageId::StartupManager => slot_box.append(&startup_manager::build_page()),
             PageId::SystemCare => slot_box.append(&system_care::build_page()),
@@ -119,6 +182,8 @@ pub struct BanyuxShell {
     sidebar: SidebarView,
     timers: Rc<RefCell<ActiveTimers>>,
     proc_worker: Rc<ProcessRefreshWorker>,
+    storage_worker: Rc<StorageScanWorker>,
+    storage_analyzer_slot: Rc<RefCell<Option<StorageAnalyzerPage>>>,
 }
 
 impl BanyuxShell {
@@ -151,6 +216,8 @@ impl BanyuxShell {
         let dashboard_slot: Rc<RefCell<Option<DashboardPage>>> = Rc::new(RefCell::new(None));
         let device_health_slot: Rc<RefCell<Option<DeviceHealthPage>>> = Rc::new(RefCell::new(None));
         let task_manager_slot: Rc<RefCell<Option<TaskManagerPage>>> = Rc::new(RefCell::new(None));
+        let storage_analyzer_slot: Rc<RefCell<Option<StorageAnalyzerPage>>> =
+            Rc::new(RefCell::new(None));
 
         // Non-blocking Task Manager worker marshaling snapshots onto GTK main thread
         let tm_for_worker = Rc::downgrade(&task_manager_slot);
@@ -165,6 +232,19 @@ impl BanyuxShell {
 
         let drain_id =
             register_main_thread_receiver(Rc::downgrade(&proc_worker), tm_for_worker, snap_rx);
+
+        // Non-blocking Storage Analyzer scan worker marshaling progress & results onto GTK main thread
+        let sa_for_worker = Rc::downgrade(&storage_analyzer_slot);
+        let (sa_tx, sa_rx) = std::sync::mpsc::channel::<ScanWorkerEvent>();
+        let sa_rx = Rc::new(RefCell::new(sa_rx));
+
+        let storage_worker = Rc::new(StorageScanWorker::new(move |event| {
+            let _ = sa_tx.send(event);
+            glib::MainContext::default().invoke(dispatch_pending_worker_snapshots);
+        }));
+
+        let sa_drain_id =
+            register_storage_receiver(Rc::downgrade(&storage_worker), sa_for_worker, sa_rx);
 
         let collector_dash_manual = collector.clone();
         let dash_manual = Rc::downgrade(&dashboard_slot);
@@ -202,8 +282,10 @@ impl BanyuxShell {
             thresholds,
             collector: collector.clone(),
             proc_worker: proc_worker.clone(),
+            storage_worker: storage_worker.clone(),
             device_health: device_health_slot.clone(),
             task_manager: task_manager_slot.clone(),
+            storage_analyzer: storage_analyzer_slot.clone(),
             containers,
             built,
         }));
@@ -227,15 +309,17 @@ impl BanyuxShell {
         let reg_for_notify = registry;
         let collector_for_notify = collector.clone();
         let worker_for_notify = proc_worker.clone();
+        let storage_worker_for_notify = storage_worker.clone();
         let dash_for_notify = dashboard_slot.clone();
         let dh_for_notify = device_health_slot;
         let tm_for_notify = task_manager_slot;
+        let sa_for_notify = storage_analyzer_slot.clone();
         let dashboard_interval = config.refresh.dashboard_secs.max(1);
         let device_health_interval = config.refresh.device_health_secs.max(1);
         let task_manager_interval = config.refresh.task_manager_secs.max(1);
 
         stack.connect_visible_child_name_notify(move |stk| {
-            let _keep_drain_registration = &drain_id;
+            let _keep_drain_registration = (&drain_id, &sa_drain_id);
             let Some(timers_rc) = timers_weak.upgrade() else {
                 return;
             };
@@ -250,6 +334,15 @@ impl BanyuxShell {
 
             if active != PageId::TaskManager {
                 worker_for_notify.deactivate_and_reset();
+            }
+            if active != PageId::StorageAnalyzer && storage_worker_for_notify.active_scan_id() != 0
+            {
+                storage_worker_for_notify.clear_active_scan();
+                if let Some(sa) = sa_for_notify.borrow().as_ref() {
+                    if sa.is_scanning() {
+                        sa.mark_scan_cancelled();
+                    }
+                }
             }
 
             match active {
@@ -272,6 +365,10 @@ impl BanyuxShell {
                     &tm_for_notify,
                     task_manager_interval,
                 ),
+                PageId::StorageAnalyzer => {
+                    // Refresh volume overview via lightweight statvfs only; never auto-start a filesystem scan.
+                    refresh_storage_volumes_once(&sa_for_notify);
+                }
                 _ => {}
             }
         });
@@ -287,6 +384,8 @@ impl BanyuxShell {
             sidebar,
             timers,
             proc_worker,
+            storage_worker,
+            storage_analyzer_slot,
         }
     }
 
@@ -310,9 +409,24 @@ impl BanyuxShell {
         self.timers.borrow().count()
     }
 
+    pub fn is_storage_scan_worker_spawned(&self) -> bool {
+        self.storage_worker.is_worker_spawned()
+    }
+
+    pub fn start_storage_scan_for_path(&self, target: std::path::PathBuf) {
+        self.navigate_to(PageId::StorageAnalyzer);
+        let scan_id = self
+            .storage_worker
+            .start_scan(target.clone(), ScanOptions::default());
+        if let Some(page) = self.storage_analyzer_slot.borrow().as_ref() {
+            page.mark_scan_started(scan_id, &target);
+        }
+    }
+
     pub fn shutdown(&self) {
         self.timers.borrow_mut().stop_all();
         self.proc_worker.deactivate_and_reset();
+        self.storage_worker.clear_active_scan();
     }
 
     pub fn debug_weak_stack(&self) -> glib::WeakRef<gtk4::Stack> {
@@ -336,14 +450,18 @@ impl Drop for DrainGuard {
     }
 }
 
+fn next_drain_handler_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 fn register_main_thread_receiver(
     worker_weak: Weak<ProcessRefreshWorker>,
     tm_weak: Weak<RefCell<Option<TaskManagerPage>>>,
     rx: Rc<RefCell<std::sync::mpsc::Receiver<(u64, crate::system::TaskManagerSnapshot)>>>,
 ) -> DrainGuard {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = next_drain_handler_id();
 
     DRAIN_HANDLERS.with(|map| {
         map.borrow_mut().insert(
@@ -375,6 +493,69 @@ fn register_main_thread_receiver(
     });
 
     DrainGuard(id)
+}
+
+fn register_storage_receiver(
+    worker_weak: Weak<StorageScanWorker>,
+    sa_weak: Weak<RefCell<Option<StorageAnalyzerPage>>>,
+    rx: Rc<RefCell<std::sync::mpsc::Receiver<ScanWorkerEvent>>>,
+) -> DrainGuard {
+    let id = next_drain_handler_id();
+
+    DRAIN_HANDLERS.with(|map| {
+        map.borrow_mut().insert(
+            id,
+            Rc::new(move || {
+                let Some(worker) = worker_weak.upgrade() else {
+                    while rx.borrow().try_recv().is_ok() {}
+                    return;
+                };
+                let cur_id = worker.active_scan_id();
+                let mut latest_progress: Option<ScanWorkerEvent> = None;
+                let mut finished_event: Option<ScanWorkerEvent> = None;
+                {
+                    let rx_guard = rx.borrow();
+                    while let Ok(ev) = rx_guard.try_recv() {
+                        match &ev {
+                            ScanWorkerEvent::Progress { scan_id, .. }
+                                if cur_id != 0 && *scan_id == cur_id =>
+                            {
+                                latest_progress = Some(ev);
+                            }
+                            ScanWorkerEvent::Finished { scan_id, .. }
+                                if cur_id != 0 && *scan_id == cur_id =>
+                            {
+                                finished_event = Some(ev);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                let Some(sa_rc) = sa_weak.upgrade() else {
+                    return;
+                };
+                let Some(page) = sa_rc.borrow().as_ref().cloned() else {
+                    return;
+                };
+                if let Some(fin) = finished_event {
+                    page.handle_worker_event(cur_id, fin);
+                } else if let Some(prog) = latest_progress {
+                    page.handle_worker_event(cur_id, prog);
+                }
+            }),
+        );
+    });
+
+    DrainGuard(id)
+}
+
+fn refresh_storage_volumes_once(storage_page: &Rc<RefCell<Option<StorageAnalyzerPage>>>) {
+    let vols = collect_mounted_volumes();
+    let hms = current_time_hms();
+    if let Some(page) = storage_page.borrow().as_ref() {
+        page.apply_volumes(vols, &hms);
+    }
 }
 
 fn dispatch_pending_worker_snapshots() {
@@ -543,6 +724,12 @@ pub fn build_application_window(
     if let Ok(initial) = std::env::var("BANYUX_INITIAL_PAGE") {
         if let Some(page) = PageId::from_stack_name(initial.trim()) {
             shell.navigate_to(page);
+        }
+    }
+    if let Ok(scan_path) = std::env::var("BANYUX_SA_SCAN_PATH") {
+        let trimmed = scan_path.trim();
+        if !trimmed.is_empty() {
+            shell.start_storage_scan_for_path(std::path::PathBuf::from(trimmed));
         }
     }
 
