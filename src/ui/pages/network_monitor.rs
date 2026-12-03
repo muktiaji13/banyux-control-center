@@ -667,7 +667,7 @@ fn append_detail_row(parent: &gtk4::Box, label: &str, with_border: bool) -> gtk4
     dt.add_css_class("label-md-muted");
     dt.set_halign(gtk4::Align::Start);
     dt.set_valign(gtk4::Align::Start);
-    dt.set_size_request(126, -1);
+    dt.set_size_request(112, -1);
     dt.set_xalign(0.0);
 
     let dd = gtk4::Label::new(Some("—"));
@@ -997,11 +997,15 @@ fn refresh_summary_chart_and_details(inner: &NetworkMonitorInner) {
         &inner.conn_iface_lbl,
         &format!("{} ({})", iface.name, iface.kind.label()),
     );
+    let ip_short = match iface.assessment.ip_state {
+        IpConfigState::GlobalAddressing => "IP OK",
+        IpConfigState::LinkLocalOnly => "Link-Local",
+        IpConfigState::Unconfigured => "No IP",
+    };
     let compact_layers = format!(
-        "Admin {} • Link {} • {} • Route: {}",
+        "{} • {} • {ip_short} • Route: {}",
         iface.admin_state.label(),
         iface.link_state.label(),
-        iface.assessment.ip_state.label(),
         if iface.assessment.default_route_present {
             "Default"
         } else if !iface.routes.is_empty() {
@@ -1011,19 +1015,25 @@ fn refresh_summary_chart_and_details(inner: &NetworkMonitorInner) {
         }
     );
     set_text_if_changed(&inner.conn_layers_lbl, &compact_layers);
-    set_tooltip_if_long(&inner.conn_layers_lbl, &compact_layers, 40);
+    set_tooltip_if_long(&inner.conn_layers_lbl, &compact_layers, 44);
 
     // Cards 2 & 3: Download & Upload Rates + Totals
-    let (rx_rate_str, tx_rate_str) = match iface.throughput {
-        ThroughputState::Calibrating => ("Calibrating…".to_string(), "Calibrating…".to_string()),
-        ThroughputState::Active {
-            rx_bytes_per_sec,
-            tx_bytes_per_sec,
-            ..
-        } => (
-            format_rate_bytes_per_sec(rx_bytes_per_sec),
-            format_rate_bytes_per_sec(tx_bytes_per_sec),
-        ),
+    let (rx_rate_str, tx_rate_str) = if iface.counters.is_none() {
+        ("Unavailable".to_string(), "Unavailable".to_string())
+    } else {
+        match iface.throughput {
+            ThroughputState::Calibrating => {
+                ("Calibrating…".to_string(), "Calibrating…".to_string())
+            }
+            ThroughputState::Active {
+                rx_bytes_per_sec,
+                tx_bytes_per_sec,
+                ..
+            } => (
+                format_rate_bytes_per_sec(rx_bytes_per_sec),
+                format_rate_bytes_per_sec(tx_bytes_per_sec),
+            ),
+        }
     };
     set_text_if_changed(&inner.rx_rate_lbl, &rx_rate_str);
     set_text_if_changed(&inner.tx_rate_lbl, &tx_rate_str);
@@ -1090,14 +1100,13 @@ fn refresh_summary_chart_and_details(inner: &NetworkMonitorInner) {
     set_text_if_changed(&inner.details.type_val, &drv_str);
 
     let full_layers = format!(
-        "Up: {} • Link: {} • {} • Default Route: {}",
+        "Up: {} • Link: {} • {ip_short} • Def Route: {}",
         if iface.assessment.interface_up {
             "Yes"
         } else {
             "No"
         },
         iface.link_state.label(),
-        iface.assessment.ip_state.label(),
         if iface.assessment.default_route_present {
             "Yes"
         } else {
