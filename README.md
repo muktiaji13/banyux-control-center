@@ -2,7 +2,7 @@
 
 **BANYUX Control Center** (`org.banyux.ControlCenter`) is the native GTK4 desktop system-management utility for **BANYUX OS**, an Ubuntu-based Linux distribution developed by **Mukutist**.
 
-Engineered for entry-level and mainstream desktop/laptop hardware (4–8 GB RAM, dual-core and low-power Intel/AMD processors), it consolidates system monitoring and maintenance into a single native Rust + `gtk4-rs` binary with **zero permanent background daemons**, **zero automatic startup hooks**, and **zero polling on inactive pages**.
+Engineered for entry-level and mainstream desktop/laptop hardware (such as Intel Celeron N4020 dual-core systems with 4–8 GB RAM and integrated graphics), it consolidates system monitoring and maintenance into a single native Rust + `gtk4-rs` binary with **zero permanent background daemons**, **zero automatic startup hooks**, and **zero polling on inactive pages**.
 
 ## Project Identity
 
@@ -23,11 +23,12 @@ Engineered for entry-level and mainstream desktop/laptop hardware (4–8 GB RAM,
 - **Support:** `support@mukutist.my.id`
 - **Security:** `security@mukutist.my.id`
 
-## Current Implementation Status (Stage 0 & Stage 1)
+## Current Implementation Status (Stage 0, Stage 1 & Stage 2)
 
-- **Stage 0 (Complete):** Cargo crate (`edition = "2021"`, `rust-version = "1.75"`), centralized `src/config.rs`, Stitch GTK4 CSS theme (`resources/style.css`), 17 embedded vector icons (`resources/icons/`), shared UI components (`ProgressMetricCard`, `DualRateMetricCard`, `StatusBadge`, `PageHeader`, `PlaceholderPage`), 220px sidebar with OS/kernel identity footer, 8 core module routes, and separate `Settings` configuration route.
-- **Stage 1 (Complete):** Live **Dashboard** with baseline-calibrated CPU usage (`250ms` warm-up, `4s` active interval), optional `/sys/class/hwmon` & thermal-zone CPU temperature (`Unavailable` when absent), granular RAM usage, explicit `Root Filesystem (/)` `statvfs` capacity & filesystem identification, default-route RX/TX byte-delta network throughput, `/proc/loadavg` kernel task count (zero `/proc/[pid]` enumeration), Ubuntu/Linux system advisories, and strict page-scoped timer cancellation on tab switch and window close.
-- **Stages 2–8 (Placeholders Ready):** `Device Health`, `Task Manager`, `Storage Analyzer`, `Network Monitor`, `Startup Manager`, `System Care`, and `Backup & Recovery` (plus `Settings`).
+- **Stage 0 (Complete):** Cargo crate (`edition = "2021"`, `rust-version = "1.75"`), centralized `src/config.rs` (`RefreshIntervals` & `HealthThresholds`), Stitch GTK4 CSS theme (`resources/style.css`), 17 embedded vector icons (`resources/icons/`), shared UI components (`ProgressMetricCard`, `DualRateMetricCard`, `StatusBadge`, `PageHeader`, `PlaceholderPage`), 220px sidebar with OS/kernel identity footer, 8 core module routes, and separate `Settings` configuration route.
+- **Stage 1 (Complete):** Live **Dashboard** with baseline-calibrated CPU usage (`250ms` warm-up, `4s` active interval), optional `/sys/class/hwmon` & thermal-zone CPU temperature (`Unavailable` when absent), granular RAM usage, explicit `Root Filesystem (/)` `statvfs` capacity & filesystem identification, default-route RX/TX byte-delta network throughput, `/proc/loadavg` kernel task count (zero `/proc/[pid]` enumeration), and Ubuntu/Linux system advisories.
+- **Stage 2 (Complete):** Live **Device Health** with cached `/proc/cpuinfo` processor model detection, logical core count, CPU load & thermal sensor status, RAM total/used/available + Swap usage (`Unavailable` when unconfigured), `Root Filesystem (/)` capacity + honest unprivileged SMART reporting (`Unavailable`), System Information (`hostname`, OS, kernel, `uname` CPU architecture, uptime), configurable `HealthThresholds` (`Healthy`, `Attention Needed`, `Critical`, `Unavailable`), in-place GTK4 updates, and `4s` page-scoped timer teardown.
+- **Stages 3–8 (Placeholders Ready):** `Task Manager`, `Storage Analyzer`, `Network Monitor`, `Startup Manager`, `System Care`, and `Backup & Recovery` (plus `Settings`).
 
 ## Prerequisites (Ubuntu 24.04 LTS / BANYUX OS)
 
@@ -40,7 +41,7 @@ sudo apt install -y build-essential pkg-config libgtk-4-dev cargo rustc
 
 ## Build, Verification, and Launch
 
-Run all Stage 1 verification checks from the `banyux-control-center/` directory:
+Run all verification checks from the `banyux-control-center/` directory:
 
 ```bash
 cargo fmt --check
@@ -59,11 +60,11 @@ Launch the release binary as a standard desktop user (do **not** launch as `root
 
 ## Resource Measurement Instructions
 
-To measure real memory (`VmRSS`, `RssAnon`, `Pss`), thread count (`Threads`), and CPU usage on an active Dashboard versus an idle placeholder page:
+To measure real memory (`VmRSS`, `RssAnon`, `Pss`), thread count (`Threads`), and CPU usage across `Dashboard`, `Device Health`, or an idle placeholder page:
 
 ```bash
 # 1. Launch release binary in background on a desktop session
-#    (Optional: set BANYUX_INITIAL_PAGE=device-health to measure idle placeholder overhead)
+#    (Optional: BANYUX_INITIAL_PAGE=dashboard | device-health | task-manager)
 ./target/release/banyux-control-center &
 APP_PID=$!
 
@@ -87,21 +88,12 @@ print(f"CPU usage: {((t1 - t0) / clk) / (w1 - w0) * 100:.3f}% of 1 core")
 EOF
 ```
 
-### Recorded Stage 1 Measurements (Release Profile, `1280×800`)
-
-- **Release Binary Size:** `1.04 MiB` (`target/release/banyux-control-center`)
-- **Dashboard Active (`4s` page-scoped timer running):**
-  - **CPU Usage:** `~0.35% – 0.59%` of 1 core across `4s` refresh intervals
-  - **Private Heap (`RssAnon`):** `~28.4 – 30.0 MiB` (`VmRSS ~96.5 – 98.9 MiB` including shared `libgtk-4` / Pango / font libraries)
-  - **Rayon / Background Collector Threads:** `0` (`sysinfo` `multithread` disabled)
-- **Dashboard Inactive / Placeholder Page (`0` active timers):**
-  - **CPU Usage:** `0.000%` (`0` CPU jiffies over `8.5s` window)
-  - **Private Heap (`RssAnon`):** `~25.7 MiB` (`VmRSS ~93.0 MiB`), constant (`0 kB` drift)
-
 ## Architecture & Plan Documents
 
 - **Stage 0–1 Design Specification:** [docs/superpowers/specs/2026-12-03-banyux-control-center-stage0-1-design.md](docs/superpowers/specs/2026-12-03-banyux-control-center-stage0-1-design.md)
 - **Stage 0–1 Implementation Plan:** [docs/superpowers/plans/2026-12-03-banyux-control-center-stage0-1.md](docs/superpowers/plans/2026-12-03-banyux-control-center-stage0-1.md)
+- **Stage 2 Design Specification:** [docs/superpowers/specs/2026-12-03-banyux-control-center-stage2-device-health-design.md](docs/superpowers/specs/2026-12-03-banyux-control-center-stage2-device-health-design.md)
+- **Stage 2 Implementation Plan:** [docs/superpowers/plans/2026-12-03-banyux-control-center-stage2-device-health.md](docs/superpowers/plans/2026-12-03-banyux-control-center-stage2-device-health.md)
 
 ## License
 

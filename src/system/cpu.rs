@@ -96,6 +96,7 @@ impl CpuCollector {
 
 pub fn parse_cpu_model_from_str(content: &str) -> Option<String> {
     let mut primary = None;
+    let mut arm_model = None;
     let mut fallback = None;
 
     for line in content.lines() {
@@ -107,19 +108,22 @@ pub fn parse_cpu_model_from_str(content: &str) -> Option<String> {
         if val.is_empty() {
             continue;
         }
-        if key.eq_ignore_ascii_case("model name") || key.eq_ignore_ascii_case("model") {
+        if key.eq_ignore_ascii_case("model name") {
             primary = Some(val.to_string());
             break;
         }
-        if fallback.is_none()
-            && (key.eq_ignore_ascii_case("hardware")
-                || (key == "Processor" && val.chars().any(|c| !c.is_ascii_digit())))
+        let has_non_digit = val.chars().any(|c| !c.is_ascii_digit());
+        if arm_model.is_none() && key == "Model" && has_non_digit {
+            arm_model = Some(val.to_string());
+        } else if fallback.is_none()
+            && has_non_digit
+            && (key.eq_ignore_ascii_case("hardware") || key == "Processor")
         {
             fallback = Some(val.to_string());
         }
     }
 
-    primary.or(fallback)
+    primary.or(arm_model).or(fallback)
 }
 
 pub fn read_cpu_temperature_from_roots(hwmon_root: &Path, thermal_root: &Path) -> Option<f32> {
@@ -321,13 +325,14 @@ mod tests {
 
     #[test]
     fn cpu_model_parser_handles_x86_arm_and_missing_fields() {
-        let x86 = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Celeron(R) N4020 CPU @ 1.10GHz\n";
+        let x86 = "processor\t: 0\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 122\nmodel name\t: Intel(R) Celeron(R) N4020 CPU @ 1.10GHz\n";
         assert_eq!(
             parse_cpu_model_from_str(x86),
             Some("Intel(R) Celeron(R) N4020 CPU @ 1.10GHz".to_string())
         );
 
-        let arm = "Processor\t: AArch64 Processor rev 4 (aarch64)\nModel\t\t: Raspberry Pi 4 Model B\n";
+        let arm =
+            "Processor\t: AArch64 Processor rev 4 (aarch64)\nModel\t\t: Raspberry Pi 4 Model B\n";
         assert_eq!(
             parse_cpu_model_from_str(arm),
             Some("Raspberry Pi 4 Model B".to_string())
@@ -335,7 +340,7 @@ mod tests {
 
         assert_eq!(parse_cpu_model_from_str(""), None);
         assert_eq!(
-            parse_cpu_model_from_str("processor\t: 0\nvendor_id\t: KVM\n"),
+            parse_cpu_model_from_str("processor\t: 0\nvendor_id\t: KVM\nmodel\t\t: 122\n"),
             None
         );
     }

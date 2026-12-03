@@ -6,7 +6,6 @@ use crate::system::health::HealthStatus;
 use crate::system::host::HostSummary;
 use crate::system::DeviceHealthSnapshot;
 use crate::ui::components::page_header::PageHeader;
-use crate::ui::components::placeholder_page::{build_placeholder_page, PlaceholderPageSpec};
 use crate::ui::components::status_badge::{BadgeTone, StatusBadge};
 use crate::ui::icons::{icon_image, set_icon_tone, IconName, IconTone};
 use crate::utils::format::{
@@ -22,12 +21,7 @@ const SUMMARY_ICON_CLASSES: [&str; 4] = [
     "status-icon-box-muted",
 ];
 
-const VALUE_TONE_CLASSES: [&str; 4] = [
-    "tone-success",
-    "tone-warning",
-    "tone-danger",
-    "tone-muted",
-];
+const VALUE_TONE_CLASSES: [&str; 4] = ["tone-success", "tone-warning", "tone-danger", "tone-muted"];
 
 pub struct DeviceHealthPage {
     root: gtk4::Box,
@@ -136,8 +130,7 @@ impl DeviceHealthPage {
         let (pill_thermal, pill_thermal_val) =
             build_inset_pill("CPU Thermal Sensor", "Unavailable");
         let (pill_mem, pill_memory_val) = build_inset_pill("Memory & Swap", "Measuring…");
-        let (pill_stor, pill_storage_val) =
-            build_inset_pill("Root (/) & SMART", "SMART Unavailable");
+        let (pill_stor, pill_storage_val) = build_inset_pill("Root Filesystem (/)", "Measuring…");
 
         strip_grid.attach(&pill_thermal, 0, 0, 1, 1);
         strip_grid.attach(&pill_mem, 1, 0, 1, 1);
@@ -397,13 +390,14 @@ impl DeviceHealthPage {
             );
         }
 
-        // Pill 3: Root Storage & SMART
+        // Pill 3: Root Filesystem (/)
         match &snap.root_storage {
             Some(root) => set_label_with_status_tone(
                 &self.pill_storage_val,
                 &format!(
-                    "/ ({}) • SMART Unavailable",
-                    format_percent(root.usage_percent)
+                    "{} used • {}",
+                    format_percent(root.usage_percent),
+                    snap.report.storage_status.label()
                 ),
                 Some(snap.report.storage_status),
             ),
@@ -607,11 +601,7 @@ fn status_to_badge_tone(status: HealthStatus) -> BadgeTone {
     }
 }
 
-fn set_label_with_status_tone(
-    label: &gtk4::Label,
-    text: &str,
-    status_tone: Option<HealthStatus>,
-) {
+fn set_label_with_status_tone(label: &gtk4::Label, text: &str, status_tone: Option<HealthStatus>) {
     for cls in VALUE_TONE_CLASSES {
         label.remove_css_class(cls);
     }
@@ -727,15 +717,4 @@ fn build_subsystem_card(
     };
 
     (card, badge, val_labels, progress)
-}
-
-pub fn build_page() -> gtk4::Box {
-    build_placeholder_page(&PlaceholderPageSpec {
-        title: "Device Health",
-        subtitle: "Hardware telemetry, thermal sensors, storage health, and diagnostic checks",
-        stage_badge: "Scheduled for Stage 2",
-        icon: IconName::MonitorHeart,
-        summary: "Placeholder",
-        planned_items: &[],
-    })
 }

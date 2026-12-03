@@ -68,7 +68,11 @@ pub fn evaluate_device_health(
 ) -> DeviceHealthReport {
     let thermal_sensor_status = match cpu.temperature_celsius {
         None => HealthStatus::Unavailable,
-        Some(t) => classify_metric(t, thresholds.cpu_temp_warning_c, thresholds.cpu_temp_critical_c),
+        Some(t) => classify_metric(
+            t,
+            thresholds.cpu_temp_warning_c,
+            thresholds.cpu_temp_critical_c,
+        ),
     };
 
     let cpu_load_status = match cpu.usage {
@@ -179,7 +183,10 @@ fn build_summary_copy(
     }
     unavailable_notes.push("unprivileged SMART telemetry");
 
-    let optional_note = format!("Unavailable/unconfigured: {}.", unavailable_notes.join(", "));
+    let optional_note = format!(
+        "Unavailable/unconfigured: {}.",
+        unavailable_notes.join(", ")
+    );
 
     match overall {
         HealthStatus::Healthy => format!(
@@ -269,8 +276,7 @@ mod tests {
         assert_eq!(custom_warn.overall_status, HealthStatus::AttentionNeeded);
 
         let crit_storage = sample_root(96.5);
-        let crit_eval =
-            evaluate_device_health(&cpu_65c, &mem_ok, Some(&crit_storage), &thresholds);
+        let crit_eval = evaluate_device_health(&cpu_65c, &mem_ok, Some(&crit_storage), &thresholds);
         assert_eq!(crit_eval.storage_status, HealthStatus::Critical);
         assert_eq!(crit_eval.overall_status, HealthStatus::Critical);
     }

@@ -73,7 +73,6 @@ fn verify_sidebar_and_placeholders() {
     sidebar.set_active(PageId::Dashboard);
 
     let placeholders = [
-        device_health::build_page(),
         task_manager::build_page(),
         storage_analyzer::build_page(),
         network_monitor::build_page(),
@@ -82,7 +81,7 @@ fn verify_sidebar_and_placeholders() {
         backup_recovery::build_page(),
         settings::build_page(),
     ];
-    assert_eq!(placeholders.len(), 8);
+    assert_eq!(placeholders.len(), 7);
 }
 
 fn verify_device_health_page_in_place_updates() {
@@ -147,13 +146,9 @@ fn verify_dashboard_and_page_scoped_timers() {
     // Warmup + periodic timer active initially on Dashboard
     assert_eq!(shell.active_timer_count(), 2);
 
-    // Pre-warmup switch to DeviceHealth must cancel both warmup and periodic timers
+    // Switching to DeviceHealth cancels Dashboard timers and starts DeviceHealth warmup + periodic timers
     shell.navigate_to(PageId::DeviceHealth);
     assert_eq!(shell.active_page(), PageId::DeviceHealth);
-    assert_eq!(shell.active_timer_count(), 0);
-
-    // Returning to Dashboard restarts timers; let 250ms warmup fire on MainContext
-    shell.navigate_to(PageId::Dashboard);
     assert_eq!(shell.active_timer_count(), 2);
 
     let ctx = glib::MainContext::default();
@@ -163,17 +158,26 @@ fn verify_dashboard_and_page_scoped_timers() {
         std::thread::sleep(Duration::from_millis(15));
     }
 
-    // One-shot warmup has now completed cleanly; only periodic 4s timer remains
+    // DeviceHealth one-shot warmup has settled; only its 4s periodic timer remains
     assert_eq!(shell.active_timer_count(), 1);
 
-    // Switching to Settings cancels periodic timer
+    // Switching from DeviceHealth to an unimplemented placeholder (TaskManager) stops ALL polling
+    shell.navigate_to(PageId::TaskManager);
+    assert_eq!(shell.active_page(), PageId::TaskManager);
+    assert_eq!(shell.active_timer_count(), 0);
+
+    // Switching to Settings also keeps 0 active timers
     shell.navigate_to(PageId::Settings);
     assert_eq!(shell.active_page(), PageId::Settings);
     assert_eq!(shell.active_timer_count(), 0);
 
-    // Returning to Dashboard and shutting down (window close path) leaves 0 active timers
+    // Re-entering DeviceHealth restarts warmup + periodic timers cleanly
+    shell.navigate_to(PageId::DeviceHealth);
+    assert_eq!(shell.active_timer_count(), 2);
+
+    // Switching back to Dashboard transitions cleanly and shutdown (window close) leaves 0 timers
     shell.navigate_to(PageId::Dashboard);
-    assert!(shell.active_timer_count() >= 1);
+    assert_eq!(shell.active_timer_count(), 2);
     shell.shutdown();
     assert_eq!(shell.active_timer_count(), 0);
 }

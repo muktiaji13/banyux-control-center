@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
-use crate::config::{AppConfig, APP_NAME, CPU_WARMUP_MS};
+use crate::config::{AppConfig, HealthThresholds, APP_NAME, CPU_WARMUP_MS};
 use crate::system::host::collect_host_summary;
 use crate::system::DashboardCollector;
 use crate::ui::pages::{
-    backup_recovery, dashboard::DashboardPage, device_health, network_monitor, settings,
-    startup_manager, storage_analyzer, system_care, task_manager,
+    backup_recovery, dashboard::DashboardPage, device_health::DeviceHealthPage, network_monitor,
+    settings, startup_manager, storage_analyzer, system_care, task_manager,
 };
 use crate::ui::sidebar::SidebarView;
 use crate::ui::{load_css_provider, PageId};
@@ -52,6 +52,7 @@ impl BanyuxShell {
         let host = collect_host_summary();
         let collector = Rc::new(RefCell::new(DashboardCollector::new()));
         let timers = Rc::new(RefCell::new(ActiveTimers::default()));
+        let thresholds = config.thresholds;
 
         let stack = gtk4::Stack::new();
         stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
@@ -70,26 +71,37 @@ impl BanyuxShell {
         });
 
         let dashboard_slot: Rc<RefCell<Option<DashboardPage>>> = Rc::new(RefCell::new(None));
-
-        let collector_manual = collector.clone();
+        let collector_dash_manual = collector.clone();
         let dash_manual = Rc::downgrade(&dashboard_slot);
-        let on_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
+        let on_dash_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
             if let Some(dash_rc) = dash_manual.upgrade() {
-                refresh_dashboard_once(&collector_manual, &dash_rc);
+                refresh_dashboard_once(&collector_dash_manual, &dash_rc);
             }
         });
 
-        let dashboard_page = DashboardPage::new(&host, on_navigate, on_manual_refresh);
+        let dashboard_page = DashboardPage::new(&host, on_navigate, on_dash_manual_refresh);
         stack.add_named(
             dashboard_page.widget(),
             Some(PageId::Dashboard.stack_name()),
         );
         *dashboard_slot.borrow_mut() = Some(dashboard_page);
 
+        let device_health_slot: Rc<RefCell<Option<DeviceHealthPage>>> = Rc::new(RefCell::new(None));
+        let collector_dh_manual = collector.clone();
+        let dh_manual = Rc::downgrade(&device_health_slot);
+        let on_dh_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
+            if let Some(dh_rc) = dh_manual.upgrade() {
+                refresh_device_health_once(&collector_dh_manual, &dh_rc, &thresholds);
+            }
+        });
+
+        let device_health_page = DeviceHealthPage::new(&host, on_dh_manual_refresh);
         stack.add_named(
-            &device_health::build_page(),
+            device_health_page.widget(),
             Some(PageId::DeviceHealth.stack_name()),
         );
+        *device_health_slot.borrow_mut() = Some(device_health_page);
+
         stack.add_named(
             &task_manager::build_page(),
             Some(PageId::TaskManager.stack_name()),
@@ -134,7 +146,9 @@ impl BanyuxShell {
         let timers_for_notify = timers.clone();
         let collector_for_notify = collector.clone();
         let dash_for_notify = dashboard_slot.clone();
+        let dh_for_notify = device_health_slot;
         let dashboard_interval = config.refresh.dashboard_secs.max(1);
+        let device_health_interval = config.refresh.device_health_secs.max(1);
 
         stack.connect_visible_child_name_notify(move |stk| {
             timers_for_notify.borrow_mut().stop_all();
@@ -144,13 +158,21 @@ impl BanyuxShell {
                 .unwrap_or(PageId::Dashboard);
             sidebar_for_notify.set_active(active);
 
-            if active == PageId::Dashboard {
-                activate_dashboard_monitoring(
+            match active {
+                PageId::Dashboard => activate_dashboard_monitoring(
                     &timers_for_notify,
                     &collector_for_notify,
                     &dash_for_notify,
                     dashboard_interval,
-                );
+                ),
+                PageId::DeviceHealth => activate_device_health_monitoring(
+                    &timers_for_notify,
+                    &collector_for_notify,
+                    &dh_for_notify,
+                    device_health_interval,
+                    thresholds,
+                ),
+                _ => {}
             }
         });
 
@@ -202,34 +224,73 @@ fn refresh_dashboard_once(
     }
 }
 
-fn activate_dashboard_monitoring(
-    timers: &Rc<RefCell<ActiveTimers>>,
+fn refresh_device_health_once(
     collector: &Rc<RefCell<DashboardCollector>>,
-    dashboard: &Rc<RefCell<Option<DashboardPage>>>,
+    device_health: &Rc<RefCell<Option<DeviceHealthPage>>>,
+    thresholds: &HealthThresholds,
+) {
+    let snap = collector.borrow_mut().collect_device_health(thresholds);
+    if let Some(page) = device_health.borrow().as_ref() {
+        page.apply_snapshot(&snap);
+    }
+}
+
+fn schedule_page_timers(
+    timers: &Rc<RefCell<ActiveTimers>>,
     interval_secs: u32,
+    tick: Rc<dyn Fn()>,
 ) {
     timers.borrow_mut().stop_all();
-    collector.borrow_mut().reset_baselines();
-    refresh_dashboard_once(collector, dashboard);
+    tick();
 
     let timers_warmup = timers.clone();
-    let collector_warmup = collector.clone();
-    let dash_warmup = dashboard.clone();
+    let tick_warmup = tick.clone();
     let warmup_id = glib::timeout_add_local_once(Duration::from_millis(CPU_WARMUP_MS), move || {
         timers_warmup.borrow_mut().warmup = None;
-        refresh_dashboard_once(&collector_warmup, &dash_warmup);
+        tick_warmup();
     });
 
-    let collector_periodic = collector.clone();
-    let dash_periodic = dashboard.clone();
     let periodic_id = glib::timeout_add_seconds_local(interval_secs, move || {
-        refresh_dashboard_once(&collector_periodic, &dash_periodic);
+        tick();
         glib::ControlFlow::Continue
     });
 
     let mut guard = timers.borrow_mut();
     guard.warmup = Some(warmup_id);
     guard.periodic = Some(periodic_id);
+}
+
+fn activate_dashboard_monitoring(
+    timers: &Rc<RefCell<ActiveTimers>>,
+    collector: &Rc<RefCell<DashboardCollector>>,
+    dashboard: &Rc<RefCell<Option<DashboardPage>>>,
+    interval_secs: u32,
+) {
+    collector.borrow_mut().reset_baselines();
+    let col = collector.clone();
+    let dash = dashboard.clone();
+    schedule_page_timers(
+        timers,
+        interval_secs,
+        Rc::new(move || refresh_dashboard_once(&col, &dash)),
+    );
+}
+
+fn activate_device_health_monitoring(
+    timers: &Rc<RefCell<ActiveTimers>>,
+    collector: &Rc<RefCell<DashboardCollector>>,
+    device_health: &Rc<RefCell<Option<DeviceHealthPage>>>,
+    interval_secs: u32,
+    thresholds: HealthThresholds,
+) {
+    collector.borrow_mut().reset_baselines();
+    let col = collector.clone();
+    let dh = device_health.clone();
+    schedule_page_timers(
+        timers,
+        interval_secs,
+        Rc::new(move || refresh_device_health_once(&col, &dh, &thresholds)),
+    );
 }
 
 static CSS_INSTALLED: Once = Once::new();

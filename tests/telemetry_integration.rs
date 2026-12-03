@@ -197,7 +197,8 @@ fn live_dashboard_collector_never_enumerates_processes_and_resets_baselines() {
     assert_eq!(collector.debug_tracked_process_count(), 0);
 
     collector.reset_baselines();
-    let dh = collector.collect_device_health(&banyux_control_center::config::HealthThresholds::default());
+    let dh = collector
+        .collect_device_health(&banyux_control_center::config::HealthThresholds::default());
     assert!(!dh.host.hostname.is_empty());
     assert!(!dh.host.cpu_arch.is_empty());
     assert!(dh.memory.total_bytes > 0);
