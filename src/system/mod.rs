@@ -7,6 +7,7 @@ pub mod health;
 pub mod host;
 pub mod memory;
 pub mod network;
+pub mod network_monitor;
 pub mod process;
 pub mod storage;
 pub mod storage_scan;
