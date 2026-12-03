@@ -1891,10 +1891,15 @@ fn verify_backup_recovery_page_modals_conflict_policies_and_lifecycle() {
     assert_eq!(src_prev_calls.get(), 1);
     assert!(backup_confirmed.borrow().is_none());
     assert!(page.is_cancel_enabled());
-    // Changing source folder mid-preview immediately cancels the stale preview!
+    // Changing source folder mid-preview immediately cancels the stale preview AND resets badge from "Scanning…"
     page.set_source_path(src.clone());
     assert_eq!(cancel_calls.get(), 1);
     assert!(!page.is_cancel_enabled());
+    assert_ne!(
+        page.status_badge_text(),
+        "Scanning…",
+        "I3.2: cancelled preview must not leave status badge stuck on Scanning…"
+    );
 
     let mk_snapshots = |count: usize| -> Vec<BackupSnapshotSummary> {
         (0..count)
@@ -2046,11 +2051,25 @@ fn verify_backup_recovery_page_modals_conflict_policies_and_lifecycle() {
             break;
         }
     }
-    for m in [&bk_modal, &rst_modal, &diag_modal] {
+    let bk_weak = bk_modal.downgrade();
+    let rst_weak = rst_modal.downgrade();
+    let diag_weak = diag_modal.downgrade();
+    for m in [bk_modal, rst_modal, diag_modal] {
         assert!(m.is_visible());
         assert_eq!(m.transient_for().as_ref(), Some(&host_win));
         m.close();
     }
+    for _ in 0..12 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    assert!(
+        bk_weak.upgrade().is_none()
+            && rst_weak.upgrade().is_none()
+            && diag_weak.upgrade().is_none(),
+        "I1: closed modals must be completely disposed with zero GObject reference cycle leaks"
+    );
 
     // Explicit confirmation helpers dispatch exact requests
     page.confirm_backup_for_test();
@@ -2104,6 +2123,7 @@ fn verify_backup_recovery_page_modals_conflict_policies_and_lifecycle() {
             dirs_verified: 5,
             files_verified: 119,
             bytes_verified: 17 * 1024 * 1024,
+            total_issue_count: 1,
             duration_ms: 40,
             summary_message: "1 file failed SHA-256 check".to_string(),
             issues: vec!["SHA-256 mismatch on corrupt.bin".to_string()],
@@ -2184,6 +2204,39 @@ fn verify_backup_recovery_page_modals_conflict_policies_and_lifecycle() {
             break;
         }
     }
+    page_720.set_orphan_staging_count(2);
+    page_720.apply_destination_listing(
+        dst.clone(),
+        38 * 1024 * 1024 * 1024,
+        Ok(snaps_24.clone()),
+        "05:32:08",
+    );
+    assert!(page_720.select_snapshot_by_path(&dst.join("banyux-backup-20261204-050001-0001")));
+
+    // I7: 16 FAT32/exFAT compatibility warnings inside Backup Preview modal at 1280x720 must fit in ScrolledWindow and dispose cleanly
+    let mut warn_preview = sample_src_preview;
+    warn_preview.has_fs_incompatibility = true;
+    warn_preview.compatibility_warnings = (1..=16)
+        .map(|i| format!("file_with:colon_{i:02}.txt contains character disallowed on FAT32/exFAT"))
+        .collect();
+    let warn_modal = page_720.open_backup_preview_modal_for_test(&warn_preview);
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    let warn_weak = warn_modal.downgrade();
+    assert!(warn_modal.is_visible());
+    assert!(warn_modal.height() <= 720);
+    warn_modal.close();
+    drop(warn_modal);
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    assert!(warn_weak.upgrade().is_none());
+
     let t_720 = Instant::now();
     page_720.apply_destination_listing(dst, 38 * 1024 * 1024 * 1024, Ok(snaps_24), "05:32:10");
     let ms_720 = t_720.elapsed().as_secs_f64() * 1000.0;

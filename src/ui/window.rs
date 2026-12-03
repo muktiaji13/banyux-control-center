@@ -408,9 +408,17 @@ impl LazyPageRegistry {
             }
             PageId::BackupRecovery => {
                 let wk_list = Rc::downgrade(&self.backup_recovery_worker);
+                let br_list = Rc::downgrade(&self.backup_recovery);
                 let on_refresh_destination: Rc<dyn Fn(std::path::PathBuf)> = Rc::new(move |dest| {
-                    if let Some(w) = wk_list.upgrade() {
-                        let _ = w.request_destination_refresh(dest);
+                    let Some(w) = wk_list.upgrade() else {
+                        return;
+                    };
+                    if w.request_destination_refresh(dest) == 0 {
+                        if let Some(br_rc) = br_list.upgrade() {
+                            if let Some(p) = br_rc.borrow().as_ref() {
+                                p.set_refreshing_indicator(false);
+                            }
+                        }
                     }
                 });
 
@@ -435,24 +443,33 @@ impl LazyPageRegistry {
 
                 let wk_bk = Rc::downgrade(&self.backup_recovery_worker);
                 let br_bk = Rc::downgrade(&self.backup_recovery);
-                let on_confirm_backup: Rc<dyn Fn(std::path::PathBuf, std::path::PathBuf)> =
-                    Rc::new(move |src, dst| {
+                let on_confirm_backup: Rc<dyn Fn(std::path::PathBuf, std::path::PathBuf)> = Rc::new(
+                    move |src, dst| {
                         let Some(w) = wk_bk.upgrade() else {
                             return;
                         };
                         if w.has_job_in_flight() {
                             return;
                         }
-                        if let Some(br_rc) = br_bk.upgrade() {
+                        if w.request_backup(src, dst) != 0 {
+                            if let Some(br_rc) = br_bk.upgrade() {
+                                if let Some(p) = br_rc.borrow().as_ref() {
+                                    p.mark_job_started(
+                                        BackupProgressPhase::BackingUp,
+                                        "Streaming files to staging and sealing SHA-256 manifest…",
+                                    );
+                                }
+                            }
+                        } else if let Some(br_rc) = br_bk.upgrade() {
                             if let Some(p) = br_rc.borrow().as_ref() {
-                                p.mark_job_started(
-                                    BackupProgressPhase::BackingUp,
-                                    "Streaming files to staging and sealing SHA-256 manifest…",
+                                p.mark_job_dispatch_failed(
+                                    "Could not start background backup worker (another operation may already be running)."
+                                        .to_string(),
                                 );
                             }
                         }
-                        let _ = w.request_backup(src, dst);
-                    });
+                    },
+                );
 
                 let wk_vf = Rc::downgrade(&self.backup_recovery_worker);
                 let br_vf = Rc::downgrade(&self.backup_recovery);
@@ -463,15 +480,23 @@ impl LazyPageRegistry {
                     if w.has_job_in_flight() {
                         return;
                     }
-                    if let Some(br_rc) = br_vf.upgrade() {
+                    if w.request_verify(bundle) != 0 {
+                        if let Some(br_rc) = br_vf.upgrade() {
+                            if let Some(p) = br_rc.borrow().as_ref() {
+                                p.mark_job_started(
+                                    BackupProgressPhase::Verifying,
+                                    "Verifying manifest seal and payload SHA-256 digests…",
+                                );
+                            }
+                        }
+                    } else if let Some(br_rc) = br_vf.upgrade() {
                         if let Some(p) = br_rc.borrow().as_ref() {
-                            p.mark_job_started(
-                                BackupProgressPhase::Verifying,
-                                "Verifying manifest seal and payload SHA-256 digests…",
+                            p.mark_job_dispatch_failed(
+                                "Could not start background integrity verification worker."
+                                    .to_string(),
                             );
                         }
                     }
-                    let _ = w.request_verify(bundle);
                 });
 
                 let wk_rp = Rc::downgrade(&self.backup_recovery_worker);
@@ -504,15 +529,22 @@ impl LazyPageRegistry {
                     if w.has_job_in_flight() {
                         return;
                     }
-                    if let Some(br_rc) = br_rs.upgrade() {
+                    if w.request_restore(bundle, target, policy) != 0 {
+                        if let Some(br_rc) = br_rs.upgrade() {
+                            if let Some(p) = br_rc.borrow().as_ref() {
+                                p.mark_job_started(
+                                    BackupProgressPhase::Restoring,
+                                    "Verifying payload SHA-256 digests and restoring non-destructively…",
+                                );
+                            }
+                        }
+                    } else if let Some(br_rc) = br_rs.upgrade() {
                         if let Some(p) = br_rc.borrow().as_ref() {
-                            p.mark_job_started(
-                                BackupProgressPhase::Restoring,
-                                "Verifying payload SHA-256 digests and restoring non-destructively…",
+                            p.mark_job_dispatch_failed(
+                                "Could not start background restore worker.".to_string(),
                             );
                         }
                     }
-                    let _ = w.request_restore(bundle, target, policy);
                 });
 
                 let wk_cn = Rc::downgrade(&self.backup_recovery_worker);
@@ -1440,10 +1472,17 @@ fn register_backup_recovery_receiver(
                                 epoch,
                                 dest_path,
                                 avail_bytes,
+                                orphan_staging_count,
                                 result,
                             } => {
                                 if cur_dest_ep != 0 && epoch == cur_dest_ep {
-                                    latest_dest = Some((dest_path, avail_bytes, result));
+                                    latest_dest = Some((
+                                        epoch,
+                                        dest_path,
+                                        avail_bytes,
+                                        orphan_staging_count,
+                                        result,
+                                    ));
                                 }
                             }
                             BackupWorkerEvent::SourcePreviewReady { epoch, result } => {
@@ -1497,8 +1536,15 @@ fn register_backup_recovery_receiver(
                     }
                 }
 
-                if let Some((dest_path, avail_bytes, result)) = latest_dest {
-                    page.apply_destination_listing(dest_path, avail_bytes, result, &hms);
+                // Re-check `worker.active_dest_list_epoch()` AFTER `completed_jobs` runs so a newly
+                // triggered post-backup refresh never gets overwritten by an earlier pre-backup listing!
+                if let Some((dest_ep, dest_path, avail_bytes, orphan_staging_count, result)) =
+                    latest_dest
+                {
+                    if dest_ep == worker.active_dest_list_epoch() {
+                        page.set_orphan_staging_count(orphan_staging_count);
+                        page.apply_destination_listing(dest_path, avail_bytes, result, &hms);
+                    }
                 }
 
                 if let Some(res) = latest_src_prev {

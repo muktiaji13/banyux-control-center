@@ -458,16 +458,29 @@ fn push_percent_hex(out: &mut String, byte: u8) {
     out.push(HEX[(byte & 0x0F) as usize] as char);
 }
 
+fn truncate_header_utf8(raw: &str, max_bytes: usize) -> String {
+    let cleaned = sanitize_display_text(raw);
+    if cleaned.is_empty() {
+        return "Folder".to_string();
+    }
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let ellipsis = "…";
+    let budget = max_bytes.saturating_sub(ellipsis.len());
+    let mut end = 0usize;
+    for (idx, ch) in cleaned.char_indices() {
+        if idx + ch.len_utf8() > budget {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    format!("{}{ellipsis}", &cleaned[..end])
+}
+
 fn encode_utf8_chunk(s: &str, out: &mut String) {
     for ch in s.chars() {
-        let code = ch as u32;
-        if code <= 0x1F
-            || code == 0x7F
-            || ch == '%'
-            || ch == '/'
-            || ch == '\\'
-            || is_bidi_override_char(ch)
-        {
+        if ch.is_control() || ch == '%' || ch == '/' || ch == '\\' || is_bidi_override_char(ch) {
             let mut buf = [0u8; 4];
             for &b in ch.encode_utf8(&mut buf).as_bytes() {
                 push_percent_hex(out, b);
@@ -493,6 +506,8 @@ pub fn encode_manifest_rel_path(path: &Path) -> Result<String, ManifestError> {
 
     let mut out = String::with_capacity(raw_total.len() + 8);
     let mut depth = 0usize;
+    // Allow MAX_BACKUP_DEPTH (32) nested directories plus 1 leaf file inside depth-32 directory
+    let max_components = MAX_BACKUP_DEPTH + 1;
 
     for comp in path.components() {
         let Component::Normal(part) = comp else {
@@ -503,9 +518,9 @@ pub fn encode_manifest_rel_path(path: &Path) -> Result<String, ManifestError> {
         let bytes = part.as_bytes();
         validate_raw_segment_bytes(bytes)?;
         depth += 1;
-        if depth > MAX_BACKUP_DEPTH {
+        if depth > max_components {
             return Err(ManifestError::UnsafePath(format!(
-                "Path exceeds maximum depth {MAX_BACKUP_DEPTH}"
+                "Path exceeds maximum component depth {max_components}"
             )));
         }
         if depth > 1 {
@@ -565,14 +580,15 @@ pub fn decode_manifest_rel_path(encoded: &str) -> Result<PathBuf, ManifestError>
     let mut out = PathBuf::new();
     let mut depth = 0usize;
 
+    let max_components = MAX_BACKUP_DEPTH + 1;
     for seg_str in encoded.split('/') {
         if seg_str.is_empty() {
             return Err(ManifestError::UnsafePath("Empty path segment".to_string()));
         }
         depth += 1;
-        if depth > MAX_BACKUP_DEPTH {
+        if depth > max_components {
             return Err(ManifestError::UnsafePath(format!(
-                "Path exceeds maximum depth {MAX_BACKUP_DEPTH}"
+                "Path exceeds maximum component depth {max_components}"
             )));
         }
 
@@ -1147,9 +1163,48 @@ pub const EXFAT_SUPER_MAGIC: i64 = 0x2011_BAB0;
 
 pub type MidReadHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
+fn passwd_home_dir_for_euid() -> Option<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    let mut pwd = MaybeUninit::<libc::passwd>::zeroed();
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0u8; 4096];
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc == 0 && !result.is_null() {
+        let pwd_ref = unsafe { &*result };
+        if !pwd_ref.pw_dir.is_null() {
+            let bytes = unsafe { CStr::from_ptr(pwd_ref.pw_dir) }.to_bytes();
+            let p = PathBuf::from(OsStr::from_bytes(bytes));
+            if p.is_absolute() && p != Path::new("/") {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn clean_abs_env_var(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from).filter(|p| {
+        p.is_absolute()
+            && p != Path::new("/")
+            && !p
+                .components()
+                .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    })
+}
+
 #[derive(Clone)]
 pub struct BackupEnvConfig {
     pub home_dir: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+    pub xdg_data_home: Option<PathBuf>,
     pub mounts_file: PathBuf,
     pub forbidden_roots: Vec<PathBuf>,
     pub bare_mount_parents: Vec<PathBuf>,
@@ -1157,6 +1212,7 @@ pub struct BackupEnvConfig {
     pub avail_bytes_override: Option<u64>,
     pub dest_fs_magic_override: Option<i64>,
     pub max_write_bytes_for_test: Option<u64>,
+    pub fail_restore_syncfs_for_test: bool,
     pub now_unix_secs: Option<i64>,
     pub mid_read_hook: Option<MidReadHook>,
 }
@@ -1165,6 +1221,8 @@ impl std::fmt::Debug for BackupEnvConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BackupEnvConfig")
             .field("home_dir", &self.home_dir)
+            .field("xdg_config_home", &self.xdg_config_home)
+            .field("xdg_data_home", &self.xdg_data_home)
             .field("mounts_file", &self.mounts_file)
             .field("forbidden_roots", &self.forbidden_roots)
             .field("bare_mount_parents", &self.bare_mount_parents)
@@ -1172,6 +1230,10 @@ impl std::fmt::Debug for BackupEnvConfig {
             .field("avail_bytes_override", &self.avail_bytes_override)
             .field("dest_fs_magic_override", &self.dest_fs_magic_override)
             .field("max_write_bytes_for_test", &self.max_write_bytes_for_test)
+            .field(
+                "fail_restore_syncfs_for_test",
+                &self.fail_restore_syncfs_for_test,
+            )
             .field("now_unix_secs", &self.now_unix_secs)
             .field("has_mid_read_hook", &self.mid_read_hook.is_some())
             .finish()
@@ -1180,11 +1242,13 @@ impl std::fmt::Debug for BackupEnvConfig {
 
 impl BackupEnvConfig {
     pub fn live_default() -> Self {
-        let home_dir = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && p != Path::new("/"));
+        let home_dir = clean_abs_env_var("HOME").or_else(passwd_home_dir_for_euid);
+        let xdg_config_home = clean_abs_env_var("XDG_CONFIG_HOME");
+        let xdg_data_home = clean_abs_env_var("XDG_DATA_HOME");
         Self {
             home_dir,
+            xdg_config_home,
+            xdg_data_home,
             mounts_file: PathBuf::from("/proc/mounts"),
             forbidden_roots: vec![
                 PathBuf::from("/proc"),
@@ -1213,6 +1277,7 @@ impl BackupEnvConfig {
             avail_bytes_override: None,
             dest_fs_magic_override: None,
             max_write_bytes_for_test: None,
+            fail_restore_syncfs_for_test: false,
             now_unix_secs: None,
             mid_read_hook: None,
         }
@@ -1393,6 +1458,7 @@ pub struct VerificationReport {
     pub dirs_verified: u64,
     pub files_verified: u64,
     pub bytes_verified: u64,
+    pub total_issue_count: u64,
     pub duration_ms: u64,
     pub summary_message: String,
     pub issues: Vec<String>,
@@ -1723,6 +1789,16 @@ fn check_role_forbidden_prefixes(
         }
     }
 
+    if path.starts_with("/media") && path.components().count() == 3 {
+        let mount_points = parse_mount_points(&env.mounts_file);
+        if !mount_points.contains(path) {
+            return Err(format!(
+                "Blocked by safety policy: '{}' is a mount parent container; select a mounted drive or subfolder inside it.",
+                sanitize_display_text(&path.display().to_string())
+            ));
+        }
+    }
+
     for comp in path.components() {
         if let Component::Normal(part) = comp {
             let b = part.as_bytes();
@@ -1732,11 +1808,13 @@ fn check_role_forbidden_prefixes(
                         .to_string(),
                 );
             }
-            if matches!(role, RootRole::DestinationWrite | RootRole::DestinationRead)
-                && b.starts_with(b"banyux-backup-")
+            if matches!(
+                role,
+                RootRole::DestinationWrite | RootRole::DestinationRead | RootRole::RestoreTarget
+            ) && b.starts_with(b"banyux-backup-")
             {
                 return Err(
-                    "Destination must be the parent folder that holds backup snapshots, not inside an existing 'banyux-backup-*' bundle."
+                    "Blocked by safety policy: cannot write or restore inside an existing 'banyux-backup-*' snapshot bundle."
                         .to_string(),
                 );
             }
@@ -1826,11 +1904,30 @@ fn open_validated_root(
     let raw_st_dev = st.st_dev as u64;
     #[allow(clippy::unnecessary_cast)]
     let st_ino = st.st_ino as u64;
-    if raw_st_dev != sym.dev() || st_ino != sym.ino() {
+    let canon_sym = fs::symlink_metadata(&canonical).map_err(|e| {
+        format!(
+            "Cannot verify canonical directory '{}': {e}",
+            sanitize_display_text(&canonical.display().to_string())
+        )
+    })?;
+    if raw_st_dev != sym.dev()
+        || st_ino != sym.ino()
+        || raw_st_dev != canon_sym.dev()
+        || st_ino != canon_sym.ino()
+    {
         return Err(format!(
             "Blocked by safety policy: directory identity changed on '{}'.",
             sanitize_display_text(&canonical.display().to_string())
         ));
+    }
+    if let Ok(fd_kernel_path) = fs::read_link(format!("/proc/self/fd/{}", fd.0)) {
+        check_role_forbidden_prefixes(&fd_kernel_path, role, env)?;
+        if fd_kernel_path != canonical {
+            return Err(format!(
+                "Blocked by safety policy: parent path symlink changed while opening '{}'.",
+                sanitize_display_text(&canonical.display().to_string())
+            ));
+        }
     }
 
     if matches!(role, RootRole::DestinationWrite | RootRole::RestoreTarget) {
@@ -2742,8 +2839,12 @@ fn stream_backup_dir(
 
             staged_subdirs.push((c_name, (orig_mode & 0o755) | 0o700, mtime_secs));
         } else if mode_fmt == libc::S_IFREG {
-            if encode_manifest_rel_path(&child_rel).is_err() {
+            if let Err(e) = encode_manifest_rel_path(&child_rel) {
                 st.exclusions.reserved_skipped += 1;
+                st.push_diag(format!(
+                    "Skipped '{}': {e}",
+                    sanitize_display_text(&child_rel.display().to_string())
+                ));
                 continue;
             }
             if st.entries.len() >= MAX_MANIFEST_ENTRIES {
@@ -3264,6 +3365,8 @@ pub fn execute_backup(
             drop(staging_fd);
             cleanup_staging_dir(&dst_root.fd, &staging_c);
             let msg = format!("Filesystem writeback failed during backup staging: {err}");
+            let mut errs = stream_state.warnings_and_errors;
+            errs.insert(0, msg.clone());
             return BackupRunOutcome {
                 status: BackupOpStatus::Failed,
                 snapshot_id: None,
@@ -3275,19 +3378,23 @@ pub fn execute_backup(
                 exclusions: stream_state.exclusions,
                 failed_items: 1,
                 duration_ms: started.elapsed().as_millis() as u64,
-                summary_message: msg.clone(),
-                warnings_and_errors: vec![msg],
+                summary_message: msg,
+                warnings_and_errors: errs,
             };
         }
     }
 
-    let source_name = src_root
+    let raw_source_name = src_root
         .canonical
         .file_name()
-        .map(|n| sanitize_display_text(&n.to_string_lossy()))
+        .map(|n| n.to_string_lossy().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Folder".to_string());
-    let source_display = env.abbreviate_path(&src_root.canonical);
+    let source_name = truncate_header_utf8(&raw_source_name, MAX_HEADER_VALUE_BYTES);
+    let source_display = truncate_header_utf8(
+        &env.abbreviate_path(&src_root.canonical),
+        MAX_HEADER_VALUE_BYTES,
+    );
     let excluded_total = stream_state.exclusions.total();
 
     let mf_tmp_c = b"manifest.v1.banyux.tmp\0";
@@ -3295,6 +3402,20 @@ pub fn execute_backup(
 
     let mut committed_snapshot_id: Option<String> = None;
     let mut commit_err: Option<String> = None;
+    let mut manifest = BackupManifest {
+        snapshot_id: String::new(),
+        created_unix_secs: now_secs,
+        created_display: ts_display,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        source_name,
+        source_display,
+        consistency: stream_state.consistency,
+        dir_count: stream_state.dirs_copied,
+        file_count: stream_state.files_copied,
+        total_bytes: stream_state.bytes_copied,
+        excluded_count: excluded_total,
+        entries: std::mem::take(&mut stream_state.entries),
+    };
 
     for seq in 1..=9999u32 {
         let candidate_id = format!("banyux-backup-{ts_slug}-{seq:04}");
@@ -3307,20 +3428,7 @@ pub fn execute_backup(
             continue;
         }
 
-        let manifest = BackupManifest {
-            snapshot_id: candidate_id.clone(),
-            created_unix_secs: now_secs,
-            created_display: ts_display.clone(),
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-            source_name: source_name.clone(),
-            source_display: source_display.clone(),
-            consistency: stream_state.consistency,
-            dir_count: stream_state.dirs_copied,
-            file_count: stream_state.files_copied,
-            total_bytes: stream_state.bytes_copied,
-            excluded_count: excluded_total,
-            entries: stream_state.entries.clone(),
-        };
+        manifest.snapshot_id = candidate_id.clone();
 
         let raw_mf_fd = unsafe {
             libc::openat(
@@ -3428,7 +3536,7 @@ pub fn execute_backup(
         )
     } else {
         format!(
-            "Created verified snapshot '{final_id}' ({} file(s), {} dir(s), {} B).",
+            "Created sealed snapshot '{final_id}' ({} file(s), {} dir(s), {} B).",
             stream_state.files_copied, stream_state.dirs_copied, stream_state.bytes_copied
         )
     };
@@ -3566,7 +3674,7 @@ fn inspect_bundle_header_for_listing(
 
     match parse_and_validate_manifest_reader(&mf_fd) {
         Ok(mf) => {
-            if starts_with_prefix && mf.snapshot_id.as_bytes() != name_bytes {
+            if mf.snapshot_id.as_bytes() != name_bytes {
                 let note = format!(
                     "Bundle directory name '{}' does not match sealed snapshot_id '{}'.",
                     folder_label, mf.snapshot_id
@@ -3632,6 +3740,26 @@ fn inspect_bundle_header_for_listing(
             })
         }
     }
+}
+
+pub fn count_orphan_staging_dirs(dest_parent: &Path, env: &BackupEnvConfig) -> u64 {
+    let Ok(dst_root) = open_validated_root(dest_parent, RootRole::DestinationRead, env) else {
+        return 0;
+    };
+    let Ok(entries) = read_sorted_dir_entries(dst_root.fd.0) else {
+        return 0;
+    };
+    let mut count = 0u64;
+    for c_name in entries {
+        if c_name.to_bytes().starts_with(b".banyux-staging-") {
+            if let Ok(st) = fstatat_nofollow(dst_root.fd.0, &c_name) {
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
 }
 
 pub fn list_destination_backups(
@@ -3712,6 +3840,47 @@ fn open_rel_parent_nofollow(
     Err("Empty relative path".to_string())
 }
 
+fn push_bounded_issue(issues: &mut Vec<String>, total_issue_count: &mut u64, msg: String) {
+    *total_issue_count = total_issue_count.saturating_add(1);
+    if issues.len() < MAX_DIAGNOSTIC_ISSUES {
+        issues.push(msg);
+    }
+}
+
+fn early_verify_report(
+    snapshot_id: String,
+    bundle_dir: &Path,
+    status: IntegrityStatus,
+    consistency: Option<SnapshotConsistency>,
+    started: Instant,
+    msg: String,
+) -> VerificationReport {
+    VerificationReport {
+        snapshot_id,
+        bundle_path: bundle_dir.to_path_buf(),
+        status,
+        consistency,
+        dirs_verified: 0,
+        files_verified: 0,
+        bytes_verified: 0,
+        total_issue_count: 1,
+        duration_ms: started.elapsed().as_millis() as u64,
+        summary_message: msg.clone(),
+        issues: vec![msg],
+    }
+}
+
+struct IssueSink<'a> {
+    issues: &'a mut Vec<String>,
+    total: &'a mut u64,
+}
+
+impl IssueSink<'_> {
+    fn push(&mut self, msg: String) {
+        push_bounded_issue(self.issues, self.total, msg);
+    }
+}
+
 fn scan_unlisted_payload_entries(
     dir_fd: &OwnedDirFd,
     payload_dev: u64,
@@ -3719,15 +3888,13 @@ fn scan_unlisted_payload_entries(
     depth: usize,
     declared_paths: &HashSet<PathBuf>,
     cancel: Option<&AtomicBool>,
-    issues: &mut Vec<String>,
+    sink: &mut IssueSink<'_>,
 ) {
-    if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false)
-        || issues.len() >= MAX_DIAGNOSTIC_ISSUES
-    {
+    if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) || *sink.total >= 100_000 {
         return;
     }
     if depth > MAX_BACKUP_DEPTH + 1 {
-        issues.push(format!(
+        sink.push(format!(
             "Unexpected deep directory inside payload/: '{}'",
             sanitize_display_text(&rel_dir.display().to_string())
         ));
@@ -3737,7 +3904,7 @@ fn scan_unlisted_payload_entries(
     let entries = match read_sorted_dir_entries(dir_fd.0) {
         Ok(e) => e,
         Err(err) => {
-            issues.push(format!(
+            sink.push(format!(
                 "Cannot read payload directory '{}': {err}",
                 sanitize_display_text(&rel_dir.display().to_string())
             ));
@@ -3746,9 +3913,7 @@ fn scan_unlisted_payload_entries(
     };
 
     for c_name in entries {
-        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false)
-            || issues.len() >= MAX_DIAGNOSTIC_ISSUES
-        {
+        if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) || *sink.total >= 100_000 {
             return;
         }
         let os_name = OsStr::from_bytes(c_name.to_bytes());
@@ -3761,7 +3926,7 @@ fn scan_unlisted_payload_entries(
         let st = match fstatat_nofollow(dir_fd.0, &c_name) {
             Ok(s) => s,
             Err(e) => {
-                issues.push(format!(
+                sink.push(format!(
                     "Cannot stat payload entry '{}': {e}",
                     sanitize_display_text(&child_rel.display().to_string())
                 ));
@@ -3771,7 +3936,7 @@ fn scan_unlisted_payload_entries(
 
         #[allow(clippy::unnecessary_cast)]
         if (st.st_dev as u64) != payload_dev {
-            issues.push(format!(
+            sink.push(format!(
                 "Unexpected mount point inside payload/: '{}'",
                 sanitize_display_text(&child_rel.display().to_string())
             ));
@@ -3780,7 +3945,7 @@ fn scan_unlisted_payload_entries(
 
         let fmt = st.st_mode & libc::S_IFMT;
         if fmt != libc::S_IFREG && fmt != libc::S_IFDIR {
-            issues.push(format!(
+            sink.push(format!(
                 "Disallowed symlink or special file inside payload/: '{}'",
                 sanitize_display_text(&child_rel.display().to_string())
             ));
@@ -3788,7 +3953,7 @@ fn scan_unlisted_payload_entries(
         }
 
         if !declared_paths.contains(&child_rel) {
-            issues.push(format!(
+            sink.push(format!(
                 "Unmanifested extra entry found inside payload/: '{}'",
                 sanitize_display_text(&child_rel.display().to_string())
             ));
@@ -3812,10 +3977,10 @@ fn scan_unlisted_payload_entries(
                     depth + 1,
                     declared_paths,
                     cancel,
-                    issues,
+                    sink,
                 );
             } else {
-                issues.push(format!(
+                sink.push(format!(
                     "Cannot open declared payload directory '{}'",
                     sanitize_display_text(&child_rel.display().to_string())
                 ));
@@ -3838,74 +4003,54 @@ pub fn verify_backup_bundle(
 
     if let Some(raw_name) = bundle_dir.file_name() {
         if raw_name.as_bytes().starts_with(b".banyux-staging-") {
-            let msg = "Snapshot is an unfinished temporary staging directory (.banyux-staging-*)."
-                .to_string();
-            return VerificationReport {
-                snapshot_id: folder_name,
-                bundle_path: bundle_dir.to_path_buf(),
-                status: IntegrityStatus::Incomplete,
-                consistency: None,
-                dirs_verified: 0,
-                files_verified: 0,
-                bytes_verified: 0,
-                duration_ms: started.elapsed().as_millis() as u64,
-                summary_message: msg.clone(),
-                issues: vec![msg],
-            };
+            return early_verify_report(
+                folder_name,
+                bundle_dir,
+                IntegrityStatus::Incomplete,
+                None,
+                started,
+                "Snapshot is an unfinished temporary staging directory (.banyux-staging-*)."
+                    .to_string(),
+            );
         }
     }
 
     let sym = match fs::symlink_metadata(bundle_dir) {
         Ok(m) => m,
         Err(e) => {
-            let msg = format!(
-                "Cannot inspect snapshot folder '{}': {e}",
-                sanitize_display_text(&bundle_dir.display().to_string())
+            return early_verify_report(
+                folder_name,
+                bundle_dir,
+                IntegrityStatus::Failed,
+                None,
+                started,
+                format!(
+                    "Cannot inspect snapshot folder '{}': {e}",
+                    sanitize_display_text(&bundle_dir.display().to_string())
+                ),
             );
-            return VerificationReport {
-                snapshot_id: folder_name,
-                bundle_path: bundle_dir.to_path_buf(),
-                status: IntegrityStatus::Failed,
-                consistency: None,
-                dirs_verified: 0,
-                files_verified: 0,
-                bytes_verified: 0,
-                duration_ms: started.elapsed().as_millis() as u64,
-                summary_message: msg.clone(),
-                issues: vec![msg],
-            };
         }
     };
     if sym.file_type().is_symlink() || !sym.file_type().is_dir() {
-        let msg = "Snapshot path is a symbolic link or not a regular directory.".to_string();
-        return VerificationReport {
-            snapshot_id: folder_name,
-            bundle_path: bundle_dir.to_path_buf(),
-            status: IntegrityStatus::Failed,
-            consistency: None,
-            dirs_verified: 0,
-            files_verified: 0,
-            bytes_verified: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            summary_message: msg.clone(),
-            issues: vec![msg],
-        };
+        return early_verify_report(
+            folder_name,
+            bundle_dir,
+            IntegrityStatus::Failed,
+            None,
+            started,
+            "Snapshot path is a symbolic link or not a regular directory.".to_string(),
+        );
     }
 
     let Ok(c_bundle) = os_to_cstring(bundle_dir.as_os_str()) else {
-        let msg = "Invalid NUL byte in bundle path.".to_string();
-        return VerificationReport {
-            snapshot_id: folder_name,
-            bundle_path: bundle_dir.to_path_buf(),
-            status: IntegrityStatus::Failed,
-            consistency: None,
-            dirs_verified: 0,
-            files_verified: 0,
-            bytes_verified: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            summary_message: msg.clone(),
-            issues: vec![msg],
-        };
+        return early_verify_report(
+            folder_name,
+            bundle_dir,
+            IntegrityStatus::Failed,
+            None,
+            started,
+            "Invalid NUL byte in bundle path.".to_string(),
+        );
     };
 
     let raw_b_fd = unsafe {
@@ -3916,35 +4061,25 @@ pub fn verify_backup_bundle(
     };
     if raw_b_fd < 0 {
         let err = std::io::Error::last_os_error();
-        let msg = format!("Cannot open snapshot directory: {err}");
-        return VerificationReport {
-            snapshot_id: folder_name,
-            bundle_path: bundle_dir.to_path_buf(),
-            status: IntegrityStatus::Failed,
-            consistency: None,
-            dirs_verified: 0,
-            files_verified: 0,
-            bytes_verified: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            summary_message: msg.clone(),
-            issues: vec![msg],
-        };
+        return early_verify_report(
+            folder_name,
+            bundle_dir,
+            IntegrityStatus::Failed,
+            None,
+            started,
+            format!("Cannot open snapshot directory: {err}"),
+        );
     }
     let bundle_fd = OwnedDirFd(raw_b_fd);
     let Ok(b_st) = fstat_fd(bundle_fd.0) else {
-        let msg = "Cannot stat open snapshot directory.".to_string();
-        return VerificationReport {
-            snapshot_id: folder_name,
-            bundle_path: bundle_dir.to_path_buf(),
-            status: IntegrityStatus::Failed,
-            consistency: None,
-            dirs_verified: 0,
-            files_verified: 0,
-            bytes_verified: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            summary_message: msg.clone(),
-            issues: vec![msg],
-        };
+        return early_verify_report(
+            folder_name,
+            bundle_dir,
+            IntegrityStatus::Failed,
+            None,
+            started,
+            "Cannot stat open snapshot directory.".to_string(),
+        );
     };
     #[allow(clippy::unnecessary_cast)]
     let bundle_dev = b_st.st_dev as u64;
@@ -3970,51 +4105,30 @@ pub fn verify_backup_bundle(
                 format!("Cannot open manifest.v1.banyux: {err}"),
             )
         };
-        return VerificationReport {
-            snapshot_id: folder_name,
-            bundle_path: bundle_dir.to_path_buf(),
-            status,
-            consistency: None,
-            dirs_verified: 0,
-            files_verified: 0,
-            bytes_verified: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            summary_message: msg.clone(),
-            issues: vec![msg],
-        };
+        return early_verify_report(folder_name, bundle_dir, status, None, started, msg);
     }
     let mf_fd = OwnedFileFd(raw_mf_fd);
     let Ok(mf_st) = fstat_fd(mf_fd.0) else {
-        let msg = "Cannot stat manifest.v1.banyux.".to_string();
-        return VerificationReport {
-            snapshot_id: folder_name,
-            bundle_path: bundle_dir.to_path_buf(),
-            status: IntegrityStatus::Failed,
-            consistency: None,
-            dirs_verified: 0,
-            files_verified: 0,
-            bytes_verified: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            summary_message: msg.clone(),
-            issues: vec![msg],
-        };
+        return early_verify_report(
+            folder_name,
+            bundle_dir,
+            IntegrityStatus::Failed,
+            None,
+            started,
+            "Cannot stat manifest.v1.banyux.".to_string(),
+        );
     };
     if (mf_st.st_mode & libc::S_IFMT) != libc::S_IFREG
         || u64::try_from(mf_st.st_size).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES
     {
-        let msg = "manifest.v1.banyux is not a regular file or exceeds 64 MiB.".to_string();
-        return VerificationReport {
-            snapshot_id: folder_name,
-            bundle_path: bundle_dir.to_path_buf(),
-            status: IntegrityStatus::Failed,
-            consistency: None,
-            dirs_verified: 0,
-            files_verified: 0,
-            bytes_verified: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            summary_message: msg.clone(),
-            issues: vec![msg],
-        };
+        return early_verify_report(
+            folder_name,
+            bundle_dir,
+            IntegrityStatus::Failed,
+            None,
+            started,
+            "manifest.v1.banyux is not a regular file or exceeds 64 MiB.".to_string(),
+        );
     }
 
     let manifest = match parse_and_validate_manifest_reader(&mf_fd) {
@@ -4025,44 +4139,35 @@ pub fn verify_backup_bundle(
                 ManifestError::Incomplete(_) => IntegrityStatus::Incomplete,
                 _ => IntegrityStatus::Failed,
             };
-            let msg = err.to_string();
-            return VerificationReport {
-                snapshot_id: folder_name,
-                bundle_path: bundle_dir.to_path_buf(),
+            return early_verify_report(
+                folder_name,
+                bundle_dir,
                 status,
-                consistency: None,
-                dirs_verified: 0,
-                files_verified: 0,
-                bytes_verified: 0,
-                duration_ms: started.elapsed().as_millis() as u64,
-                summary_message: msg.clone(),
-                issues: vec![msg],
-            };
+                None,
+                started,
+                err.to_string(),
+            );
         }
     };
     drop(mf_fd);
 
-    if let Some(raw_name) = bundle_dir.file_name() {
-        if raw_name.as_bytes().starts_with(b"banyux-backup-")
-            && raw_name.as_bytes() != manifest.snapshot_id.as_bytes()
-        {
-            let msg = format!(
-                "Snapshot folder '{}' does not match sealed manifest snapshot_id '{}'.",
-                folder_name, manifest.snapshot_id
-            );
-            return VerificationReport {
-                snapshot_id: manifest.snapshot_id,
-                bundle_path: bundle_dir.to_path_buf(),
-                status: IntegrityStatus::Failed,
-                consistency: Some(manifest.consistency),
-                dirs_verified: 0,
-                files_verified: 0,
-                bytes_verified: 0,
-                duration_ms: started.elapsed().as_millis() as u64,
-                summary_message: msg.clone(),
-                issues: vec![msg],
-            };
-        }
+    let name_matches = bundle_dir
+        .file_name()
+        .map(|raw| raw.as_bytes() == manifest.snapshot_id.as_bytes())
+        .unwrap_or(false);
+    if !name_matches {
+        let msg = format!(
+            "Snapshot folder '{}' does not match sealed manifest snapshot_id '{}'.",
+            folder_name, manifest.snapshot_id
+        );
+        return early_verify_report(
+            manifest.snapshot_id,
+            bundle_dir,
+            IntegrityStatus::Failed,
+            Some(manifest.consistency),
+            started,
+            msg,
+        );
     }
 
     let payload_c = unsafe { CStr::from_bytes_with_nul_unchecked(b"payload\0") };
@@ -4075,55 +4180,41 @@ pub fn verify_backup_bundle(
     };
     if raw_p_fd < 0 {
         let err = std::io::Error::last_os_error();
-        let msg = format!("Missing or invalid payload/ directory: {err}");
-        return VerificationReport {
-            snapshot_id: manifest.snapshot_id,
-            bundle_path: bundle_dir.to_path_buf(),
-            status: IntegrityStatus::Failed,
-            consistency: Some(manifest.consistency),
-            dirs_verified: 0,
-            files_verified: 0,
-            bytes_verified: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            summary_message: msg.clone(),
-            issues: vec![msg],
-        };
+        return early_verify_report(
+            manifest.snapshot_id,
+            bundle_dir,
+            IntegrityStatus::Failed,
+            Some(manifest.consistency),
+            started,
+            format!("Missing or invalid payload/ directory: {err}"),
+        );
     }
     let payload_fd = OwnedDirFd(raw_p_fd);
     let Ok(p_st) = fstat_fd(payload_fd.0) else {
-        let msg = "Cannot stat payload/ directory.".to_string();
-        return VerificationReport {
-            snapshot_id: manifest.snapshot_id,
-            bundle_path: bundle_dir.to_path_buf(),
-            status: IntegrityStatus::Failed,
-            consistency: Some(manifest.consistency),
-            dirs_verified: 0,
-            files_verified: 0,
-            bytes_verified: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            summary_message: msg.clone(),
-            issues: vec![msg],
-        };
+        return early_verify_report(
+            manifest.snapshot_id,
+            bundle_dir,
+            IntegrityStatus::Failed,
+            Some(manifest.consistency),
+            started,
+            "Cannot stat payload/ directory.".to_string(),
+        );
     };
     #[allow(clippy::unnecessary_cast)]
     if (p_st.st_dev as u64) != bundle_dev {
-        let msg = "payload/ crosses a filesystem mount boundary.".to_string();
-        return VerificationReport {
-            snapshot_id: manifest.snapshot_id,
-            bundle_path: bundle_dir.to_path_buf(),
-            status: IntegrityStatus::Failed,
-            consistency: Some(manifest.consistency),
-            dirs_verified: 0,
-            files_verified: 0,
-            bytes_verified: 0,
-            duration_ms: started.elapsed().as_millis() as u64,
-            summary_message: msg.clone(),
-            issues: vec![msg],
-        };
+        return early_verify_report(
+            manifest.snapshot_id,
+            bundle_dir,
+            IntegrityStatus::Failed,
+            Some(manifest.consistency),
+            started,
+            "payload/ crosses a filesystem mount boundary.".to_string(),
+        );
     }
 
     let mut declared_paths: HashSet<PathBuf> = HashSet::with_capacity(manifest.entries.len());
     let mut issues: Vec<String> = Vec::new();
+    let mut total_issue_count = 0u64;
     let mut dirs_verified = 0u64;
     let mut files_verified = 0u64;
     let mut bytes_verified = 0u64;
@@ -4140,6 +4231,7 @@ pub fn verify_backup_bundle(
                 dirs_verified,
                 files_verified,
                 bytes_verified,
+                total_issue_count,
                 duration_ms: started.elapsed().as_millis() as u64,
                 summary_message: "Integrity verification cancelled.".to_string(),
                 issues,
@@ -4151,9 +4243,7 @@ pub fn verify_backup_bundle(
             match open_rel_parent_nofollow(&payload_fd, bundle_dev, &entry.rel_path) {
                 Ok(pair) => pair,
                 Err(msg) => {
-                    if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                        issues.push(msg);
-                    }
+                    push_bounded_issue(&mut issues, &mut total_issue_count, msg);
                     continue;
                 }
             };
@@ -4165,42 +4255,50 @@ pub fn verify_backup_bundle(
                     #[allow(clippy::unnecessary_cast)]
                     let dev_ok = (st.st_dev as u64) == bundle_dev;
                     if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || !dev_ok {
-                        if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                            issues.push(format!(
+                        push_bounded_issue(
+                            &mut issues,
+                            &mut total_issue_count,
+                            format!(
                                 "Declared directory '{}' is not a valid directory in payload/",
                                 sanitize_display_text(&entry.rel_path.display().to_string())
-                            ));
-                        }
+                            ),
+                        );
                     } else {
                         dirs_verified += 1;
                     }
                 }
                 Err(e) => {
-                    if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                        issues.push(format!(
+                    push_bounded_issue(
+                        &mut issues,
+                        &mut total_issue_count,
+                        format!(
                             "Missing declared directory '{}': {e}",
                             sanitize_display_text(&entry.rel_path.display().to_string())
-                        ));
-                    }
+                        ),
+                    );
                 }
             },
             ManifestEntryKind::RegularFile { size, sha256, .. } => {
                 let Ok(pre_st) = fstatat_nofollow(parent_raw, &leaf_c) else {
-                    if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                        issues.push(format!(
+                    push_bounded_issue(
+                        &mut issues,
+                        &mut total_issue_count,
+                        format!(
                             "Missing declared file '{}'",
                             sanitize_display_text(&entry.rel_path.display().to_string())
-                        ));
-                    }
+                        ),
+                    );
                     continue;
                 };
                 if (pre_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                    if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                        issues.push(format!(
+                    push_bounded_issue(
+                        &mut issues,
+                        &mut total_issue_count,
+                        format!(
                             "Declared file '{}' is not a regular file (symlink or special file)",
                             sanitize_display_text(&entry.rel_path.display().to_string())
-                        ));
-                    }
+                        ),
+                    );
                     continue;
                 }
 
@@ -4213,34 +4311,40 @@ pub fn verify_backup_bundle(
                 };
                 if raw_f < 0 {
                     let err = std::io::Error::last_os_error();
-                    if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                        issues.push(format!(
+                    push_bounded_issue(
+                        &mut issues,
+                        &mut total_issue_count,
+                        format!(
                             "Cannot open payload file '{}': {err}",
                             sanitize_display_text(&entry.rel_path.display().to_string())
-                        ));
-                    }
+                        ),
+                    );
                     continue;
                 }
                 let f_fd = OwnedFileFd(raw_f);
                 let Ok(f_st) = fstat_fd(f_fd.0) else {
-                    if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                        issues.push(format!(
+                    push_bounded_issue(
+                        &mut issues,
+                        &mut total_issue_count,
+                        format!(
                             "Cannot stat payload file '{}'",
                             sanitize_display_text(&entry.rel_path.display().to_string())
-                        ));
-                    }
+                        ),
+                    );
                     continue;
                 };
                 #[allow(clippy::unnecessary_cast)]
                 if (f_st.st_mode & libc::S_IFMT) != libc::S_IFREG
                     || (f_st.st_dev as u64) != bundle_dev
                 {
-                    if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                        issues.push(format!(
+                    push_bounded_issue(
+                        &mut issues,
+                        &mut total_issue_count,
+                        format!(
                             "Payload file '{}' failed regular-file or mount verification",
                             sanitize_display_text(&entry.rel_path.display().to_string())
-                        ));
-                    }
+                        ),
+                    );
                     continue;
                 }
                 let cur_fl = unsafe { libc::fcntl(f_fd.0, libc::F_GETFL) };
@@ -4251,14 +4355,16 @@ pub fn verify_backup_bundle(
 
                 let actual_stat_size = u64::try_from(f_st.st_size).unwrap_or(u64::MAX);
                 if actual_stat_size != *size {
-                    if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                        issues.push(format!(
+                    push_bounded_issue(
+                        &mut issues,
+                        &mut total_issue_count,
+                        format!(
                             "Size mismatch on '{}': expected {} B, found {} B",
                             sanitize_display_text(&entry.rel_path.display().to_string()),
                             size,
                             actual_stat_size
-                        ));
-                    }
+                        ),
+                    );
                     continue;
                 }
 
@@ -4275,6 +4381,7 @@ pub fn verify_backup_bundle(
                             dirs_verified,
                             files_verified,
                             bytes_verified,
+                            total_issue_count,
                             duration_ms: started.elapsed().as_millis() as u64,
                             summary_message: "Integrity verification cancelled.".to_string(),
                             issues,
@@ -4283,8 +4390,22 @@ pub fn verify_backup_bundle(
                     match read_fd_retry(f_fd.0, &mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
+                            let next_total = read_total.saturating_add(n as u64);
+                            if next_total > *size {
+                                read_failed = true;
+                                push_bounded_issue(
+                                    &mut issues,
+                                    &mut total_issue_count,
+                                    format!(
+                                        "Payload file '{}' grew past sealed manifest size ({} B) during verification",
+                                        sanitize_display_text(&entry.rel_path.display().to_string()),
+                                        size
+                                    ),
+                                );
+                                break;
+                            }
                             hasher.update(&buf[..n]);
-                            read_total = read_total.saturating_add(n as u64);
+                            read_total = next_total;
                             if let Some(cb) = on_progress {
                                 if last_emit.elapsed().as_millis() >= 80 {
                                     last_emit = Instant::now();
@@ -4303,12 +4424,14 @@ pub fn verify_backup_bundle(
                         }
                         Err(e) => {
                             read_failed = true;
-                            if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                                issues.push(format!(
+                            push_bounded_issue(
+                                &mut issues,
+                                &mut total_issue_count,
+                                format!(
                                     "I/O error reading '{}': {e}",
                                     sanitize_display_text(&entry.rel_path.display().to_string())
-                                ));
-                            }
+                                ),
+                            );
                             break;
                         }
                     }
@@ -4317,24 +4440,28 @@ pub fn verify_backup_bundle(
                     continue;
                 }
                 if read_total != *size {
-                    if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                        issues.push(format!(
+                    push_bounded_issue(
+                        &mut issues,
+                        &mut total_issue_count,
+                        format!(
                             "Byte-count mismatch reading '{}': expected {} B, read {} B",
                             sanitize_display_text(&entry.rel_path.display().to_string()),
                             size,
                             read_total
-                        ));
-                    }
+                        ),
+                    );
                     continue;
                 }
                 let digest = hasher.finalize();
                 if &digest != sha256 {
-                    if issues.len() < MAX_DIAGNOSTIC_ISSUES {
-                        issues.push(format!(
+                    push_bounded_issue(
+                        &mut issues,
+                        &mut total_issue_count,
+                        format!(
                             "SHA-256 checksum mismatch on '{}'",
                             sanitize_display_text(&entry.rel_path.display().to_string())
-                        ));
-                    }
+                        ),
+                    );
                     continue;
                 }
 
@@ -4344,6 +4471,10 @@ pub fn verify_backup_bundle(
         }
     }
 
+    let mut sink = IssueSink {
+        issues: &mut issues,
+        total: &mut total_issue_count,
+    };
     scan_unlisted_payload_entries(
         &payload_fd,
         bundle_dev,
@@ -4351,7 +4482,7 @@ pub fn verify_backup_bundle(
         0,
         &declared_paths,
         cancel,
-        &mut issues,
+        &mut sink,
     );
 
     if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
@@ -4363,13 +4494,15 @@ pub fn verify_backup_bundle(
             dirs_verified,
             files_verified,
             bytes_verified,
+            total_issue_count,
             duration_ms: started.elapsed().as_millis() as u64,
             summary_message: "Integrity verification cancelled.".to_string(),
             issues,
         };
     }
 
-    if issues.is_empty()
+    if total_issue_count == 0
+        && issues.is_empty()
         && dirs_verified == manifest.dir_count
         && files_verified == manifest.file_count
         && bytes_verified == manifest.total_bytes
@@ -4390,19 +4523,20 @@ pub fn verify_backup_bundle(
             dirs_verified,
             files_verified,
             bytes_verified,
+            total_issue_count: 0,
             duration_ms: started.elapsed().as_millis() as u64,
             summary_message,
             issues,
         }
     } else {
+        let effective_total = total_issue_count.max(issues.len() as u64).max(1);
         let first_issue = issues
             .first()
             .cloned()
             .unwrap_or_else(|| "Payload counts did not match manifest totals.".to_string());
         let summary_message = format!(
             "Verification failed on '{}' ({} issue(s)): {first_issue}",
-            manifest.snapshot_id,
-            issues.len().max(1)
+            manifest.snapshot_id, effective_total
         );
         VerificationReport {
             snapshot_id: manifest.snapshot_id,
@@ -4412,6 +4546,7 @@ pub fn verify_backup_bundle(
             dirs_verified,
             files_verified,
             bytes_verified,
+            total_issue_count: effective_total,
             duration_ms: started.elapsed().as_millis() as u64,
             summary_message,
             issues,
@@ -4557,6 +4692,7 @@ pub enum BackupWorkerEvent {
         epoch: u64,
         dest_path: PathBuf,
         avail_bytes: u64,
+        orphan_staging_count: u64,
         result: Result<Vec<BackupSnapshotSummary>, String>,
     },
     SourcePreviewReady {
@@ -4576,21 +4712,60 @@ pub enum BackupWorkerEvent {
     JobCompleted(Box<BackupJobCompletion>),
 }
 
-fn is_in_place_restricted_home_target(target_canonical: &Path, env: &BackupEnvConfig) -> bool {
-    let Some(home) = &env.home_dir else {
-        return false;
-    };
-    let home_canonical = fs::canonicalize(home).unwrap_or_else(|_| home.clone());
-    if target_canonical == home_canonical {
+fn matches_home_or_dotdir(candidate: &Path, home_base: &Path) -> bool {
+    if candidate == home_base {
         return true;
     }
-    if let Ok(rel) = target_canonical.strip_prefix(&home_canonical) {
+    if let Ok(rel) = candidate.strip_prefix(home_base) {
         if let Some(Component::Normal(first)) = rel.components().next() {
             if first.as_bytes().starts_with(b".") {
                 return true;
             }
         }
     }
+    false
+}
+
+fn is_in_place_restricted_home_target(
+    raw_target: &Path,
+    target_canonical: &Path,
+    env: &BackupEnvConfig,
+) -> bool {
+    if let Some(home) = &env.home_dir {
+        if matches_home_or_dotdir(raw_target, home)
+            || matches_home_or_dotdir(target_canonical, home)
+        {
+            return true;
+        }
+        let home_canonical = fs::canonicalize(home).unwrap_or_else(|_| home.clone());
+        if matches_home_or_dotdir(raw_target, &home_canonical)
+            || matches_home_or_dotdir(target_canonical, &home_canonical)
+        {
+            return true;
+        }
+    }
+
+    for xdg in [&env.xdg_config_home, &env.xdg_data_home]
+        .into_iter()
+        .flatten()
+    {
+        if raw_target == xdg
+            || raw_target.starts_with(xdg)
+            || target_canonical == xdg
+            || target_canonical.starts_with(xdg)
+        {
+            return true;
+        }
+        let xdg_canon = fs::canonicalize(xdg).unwrap_or_else(|_| xdg.clone());
+        if raw_target == xdg_canon
+            || raw_target.starts_with(&xdg_canon)
+            || target_canonical == xdg_canon
+            || target_canonical.starts_with(&xdg_canon)
+        {
+            return true;
+        }
+    }
+
     false
 }
 
@@ -4619,15 +4794,16 @@ fn load_validated_bundle_manifest_and_payload(
     let manifest = parse_and_validate_manifest_reader(&mf_fd).map_err(|e| e.to_string())?;
     drop(mf_fd);
 
-    if let Some(raw_name) = bundle_root.canonical.file_name() {
-        if raw_name.as_bytes().starts_with(b"banyux-backup-")
-            && raw_name.as_bytes() != manifest.snapshot_id.as_bytes()
-        {
-            return Err(format!(
-                "Snapshot folder name does not match sealed snapshot_id '{}'.",
-                manifest.snapshot_id
-            ));
-        }
+    let name_matches = bundle_root
+        .canonical
+        .file_name()
+        .map(|raw| raw.as_bytes() == manifest.snapshot_id.as_bytes())
+        .unwrap_or(false);
+    if !name_matches {
+        return Err(format!(
+            "Snapshot folder name does not match sealed snapshot_id '{}'.",
+            manifest.snapshot_id
+        ));
     }
 
     let payload_c = unsafe { CStr::from_bytes_with_nul_unchecked(b"payload\0") };
@@ -4785,7 +4961,7 @@ pub fn validate_restore_target(
     if matches!(
         policy,
         RestoreConflictPolicy::SkipExisting | RestoreConflictPolicy::RestoreOnlyMissing
-    ) && is_in_place_restricted_home_target(&target_root.canonical, env)
+    ) && is_in_place_restricted_home_target(target_dir, &target_root.canonical, env)
     {
         return Err(
             "Direct in-place restore into $HOME or hidden configuration directories ($HOME/.*) is restricted by safety policy; select 'Restore into a new directory' or choose a dedicated folder such as ~/Restored."
@@ -4817,8 +4993,21 @@ pub fn preview_restore(
 
     let (manifest, _payload_fd) = load_validated_bundle_manifest_and_payload(&bundle_root)?;
     validate_snapshot_id(&manifest.snapshot_id).map_err(|e| e.to_string())?;
-    let new_subfolder_name = format!("restored-{}", manifest.snapshot_id);
-    let _ = verify_single_normal_subfolder_name(&new_subfolder_name)?;
+    let mut new_subfolder_name = format!("restored-{}", manifest.snapshot_id);
+    for attempt in 1..=99u32 {
+        let cand = if attempt == 1 {
+            format!("restored-{}", manifest.snapshot_id)
+        } else {
+            format!("restored-{}-{attempt:02}", manifest.snapshot_id)
+        };
+        let c_cand = verify_single_normal_subfolder_name(&cand)?;
+        if let Err(e) = fstatat_nofollow(target_root.fd.0, &c_cand) {
+            if e.raw_os_error() == Some(libc::ENOENT) {
+                new_subfolder_name = cand;
+                break;
+            }
+        }
+    }
 
     let mount_points = parse_mount_points(&env.mounts_file);
     let mut blocked_dirs: HashSet<PathBuf> = HashSet::new();
@@ -4937,7 +5126,8 @@ pub fn preview_restore(
     let has_space_for_new_dir =
         target_avail_bytes >= manifest.total_bytes.saturating_add(MIN_FREE_HEADROOM_BYTES);
 
-    let restricted_in_place = is_in_place_restricted_home_target(&target_root.canonical, env);
+    let restricted_in_place =
+        is_in_place_restricted_home_target(target_dir, &target_root.canonical, env);
     let in_place_policy_reason = if restricted_in_place {
         Some(
             "In-place restore directly into $HOME or hidden configuration directories ($HOME/.*) is disabled for safety; 'Restore into a new directory' remains available."
@@ -5032,17 +5222,183 @@ fn commit_file_noreplace(
 fn sanitize_restored_file_mode(rel_path: &Path, raw_mode: u32) -> libc::mode_t {
     let is_desktop = rel_path
         .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| s.len() >= 8 && s[s.len() - 8..].eq_ignore_ascii_case(".desktop"))
+        .map(|n| {
+            let b = n.as_bytes();
+            b.len() >= 8 && b[b.len() - 8..].eq_ignore_ascii_case(b".desktop")
+        })
         .unwrap_or(false);
     let masked = if is_desktop {
-        // Strip execute bits & group/world write bits on .desktop files
+        // Strip execute bits & group/world write bits on .desktop files (including non-UTF-8 names)
         (raw_mode & 0o644) | 0o600
     } else {
         // Strip setuid/setgid/sticky (`07000`) and group/world write (`00022`), ensure owner rw (`0600`)
         (raw_mode & 0o755) | 0o600
     };
     masked as libc::mode_t
+}
+
+const MAX_RESTORE_BATCH_FILES: usize = 128;
+
+struct CreatedRestoreDir {
+    rel_path: PathBuf,
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    mtime_secs: i64,
+}
+
+fn finalize_created_restore_dirs(
+    base_dst_fd: &OwnedDirFd,
+    base_dev: u64,
+    created_dirs: &[CreatedRestoreDir],
+) {
+    for dir in created_dirs.iter().rev() {
+        let Ok((parent_holder, leaf_c)) =
+            open_rel_parent_nofollow(base_dst_fd, base_dev, &dir.rel_path)
+        else {
+            continue;
+        };
+        let p_raw = parent_holder.as_ref().map(|d| d.0).unwrap_or(base_dst_fd.0);
+        let dir_raw = unsafe {
+            libc::openat(
+                p_raw,
+                leaf_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_raw < 0 {
+            continue;
+        }
+        let dfd = OwnedDirFd(dir_raw);
+        let Ok(st) = fstat_fd(dfd.0) else {
+            continue;
+        };
+        #[allow(clippy::unnecessary_cast)]
+        if (st.st_dev as u64) != dir.dev || (st.st_ino as u64) != dir.ino {
+            continue;
+        }
+        let safe_dir_mode = ((dir.mode & 0o755) | 0o700) as libc::mode_t;
+        best_effort_fchmod(dfd.0, safe_dir_mode);
+        best_effort_futimens_secs(dfd.0, dir.mtime_secs);
+    }
+}
+
+struct StagedRestoreFile {
+    rel_path: PathBuf,
+    tmp_c: CString,
+    leaf_c: CString,
+    bytes: u64,
+}
+
+struct RestoreCommitCounters<'a> {
+    files_restored: &'a mut u64,
+    bytes_restored: &'a mut u64,
+    files_skipped_conflict: &'a mut u64,
+    failed_items: &'a mut u64,
+    skipped_paths: &'a mut Vec<String>,
+    warnings_and_errors: &'a mut Vec<String>,
+}
+
+fn unlink_staged_restore_batch(
+    base_dst_fd: &OwnedDirFd,
+    base_dev: u64,
+    staged: &mut Vec<StagedRestoreFile>,
+    staged_bytes: &mut u64,
+) {
+    for item in staged.drain(..) {
+        if let Ok((parent_holder, _)) =
+            open_rel_parent_nofollow(base_dst_fd, base_dev, &item.rel_path)
+        {
+            let p_raw = parent_holder.as_ref().map(|d| d.0).unwrap_or(base_dst_fd.0);
+            let _ = unsafe { libc::unlinkat(p_raw, item.tmp_c.as_ptr(), 0) };
+        }
+    }
+    *staged_bytes = 0;
+}
+
+fn flush_and_commit_restore_batch(
+    base_dst_fd: &OwnedDirFd,
+    base_dev: u64,
+    env: &BackupEnvConfig,
+    staged: &mut Vec<StagedRestoreFile>,
+    staged_bytes: &mut u64,
+    counters: &mut RestoreCommitCounters<'_>,
+) -> bool {
+    if staged.is_empty() {
+        return true;
+    }
+
+    // Two-phase durability barrier (C3): flush all staged `.tmp` file contents & metadata to disk
+    // BEFORE renaming any `.tmp` to its final filename, so crash or delayed-allocation ENOSPC/EIO
+    // never leaves 0-byte or partial final files that block `SkipExisting`/`RestoreOnlyMissing`!
+    let sync_err: Option<std::io::Error> = if env.fail_restore_syncfs_for_test {
+        Some(std::io::Error::from_raw_os_error(libc::ENOSPC))
+    } else if unsafe { libc::syncfs(base_dst_fd.0) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+        ) {
+            None
+        } else {
+            Some(err)
+        }
+    } else {
+        None
+    };
+
+    if let Some(err) = sync_err {
+        let batch_count = staged.len() as u64;
+        unlink_staged_restore_batch(base_dst_fd, base_dev, staged, staged_bytes);
+        *counters.failed_items = counters.failed_items.saturating_add(batch_count.max(1));
+        if counters.warnings_and_errors.len() < MAX_DIAGNOSTIC_ISSUES {
+            counters.warnings_and_errors.push(format!(
+                "Filesystem writeback failed before committing restored files: {err}"
+            ));
+        }
+        return false;
+    }
+
+    for item in staged.drain(..) {
+        let (parent_holder, _) =
+            match open_rel_parent_nofollow(base_dst_fd, base_dev, &item.rel_path) {
+                Ok(pair) => pair,
+                Err(why) => {
+                    *counters.failed_items += 1;
+                    if counters.warnings_and_errors.len() < MAX_DIAGNOSTIC_ISSUES {
+                        counters.warnings_and_errors.push(why);
+                    }
+                    continue;
+                }
+            };
+        let p_raw = parent_holder.as_ref().map(|d| d.0).unwrap_or(base_dst_fd.0);
+        match commit_file_noreplace(p_raw, &item.tmp_c, &item.leaf_c) {
+            Ok(()) => {
+                *counters.files_restored += 1;
+                *counters.bytes_restored = counters.bytes_restored.saturating_add(item.bytes);
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                let _ = unsafe { libc::unlinkat(p_raw, item.tmp_c.as_ptr(), 0) };
+                *counters.files_skipped_conflict += 1;
+                let disp = sanitize_display_text(&item.rel_path.display().to_string());
+                if counters.skipped_paths.len() < MAX_CONFLICT_PREVIEW_ITEMS {
+                    counters.skipped_paths.push(disp);
+                }
+            }
+            Err(e) => {
+                let _ = unsafe { libc::unlinkat(p_raw, item.tmp_c.as_ptr(), 0) };
+                *counters.failed_items += 1;
+                if counters.warnings_and_errors.len() < MAX_DIAGNOSTIC_ISSUES {
+                    counters.warnings_and_errors.push(format!(
+                        "Failed committing restored file '{}': {e}",
+                        sanitize_display_text(&item.rel_path.display().to_string())
+                    ));
+                }
+            }
+        }
+    }
+    *staged_bytes = 0;
+    true
 }
 
 pub fn execute_restore(
@@ -5296,7 +5652,9 @@ pub fn execute_restore(
     let base_dst_fd: &OwnedDirFd = new_sub_holder.as_ref().unwrap_or(&target_root.fd);
 
     let mut blocked_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut created_dirs: Vec<(PathBuf, u32, i64)> = Vec::new();
+    let mut created_dirs: Vec<CreatedRestoreDir> = Vec::new();
+    let mut staged_batch: Vec<StagedRestoreFile> = Vec::with_capacity(MAX_RESTORE_BATCH_FILES);
+    let mut staged_batch_bytes = 0u64;
     let mut dirs_restored = 0u64;
     let mut files_restored = 0u64;
     let mut bytes_restored = 0u64;
@@ -5305,7 +5663,7 @@ pub fn execute_restore(
     let mut skipped_paths: Vec<String> = Vec::new();
     let mut warnings_and_errors: Vec<String> = Vec::new();
     let mut buf = vec![0u8; STREAM_BUFFER_BYTES];
-    let mut last_emit = Instant::now();
+    let mut last_emit: Option<Instant> = None;
     static RESTORE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let pid = std::process::id();
 
@@ -5317,6 +5675,13 @@ pub fn execute_restore(
 
     for entry in &manifest.entries {
         if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            unlink_staged_restore_batch(
+                base_dst_fd,
+                target_root.dev,
+                &mut staged_batch,
+                &mut staged_batch_bytes,
+            );
+            finalize_created_restore_dirs(base_dst_fd, target_root.dev, &created_dirs);
             return RestoreRunOutcome {
                 status: BackupOpStatus::Cancelled,
                 snapshot_id: manifest.snapshot_id,
@@ -5391,11 +5756,29 @@ pub fn execute_restore(
                                     step_failed = true;
                                 } else {
                                     dirs_restored += 1;
-                                    created_dirs.push((
-                                        entry.rel_path.clone(),
-                                        entry.mode,
-                                        entry.mtime_secs,
-                                    ));
+                                    let new_raw = unsafe {
+                                        libc::openat(
+                                            parent_raw,
+                                            c_part.as_ptr(),
+                                            libc::O_RDONLY
+                                                | libc::O_NOFOLLOW
+                                                | libc::O_DIRECTORY
+                                                | libc::O_CLOEXEC,
+                                        )
+                                    };
+                                    if new_raw >= 0 {
+                                        let dfd = OwnedDirFd(new_raw);
+                                        if let Ok(dst_st) = fstat_fd(dfd.0) {
+                                            #[allow(clippy::unnecessary_cast)]
+                                            created_dirs.push(CreatedRestoreDir {
+                                                rel_path: entry.rel_path.clone(),
+                                                dev: dst_st.st_dev as u64,
+                                                ino: dst_st.st_ino as u64,
+                                                mode: entry.mode,
+                                                mtime_secs: entry.mtime_secs,
+                                            });
+                                        }
+                                    }
                                 }
                             }
                             Ok(st) => {
@@ -5573,24 +5956,26 @@ pub fn execute_restore(
                     .map(|d| d.0)
                     .unwrap_or(base_dst_fd.0);
 
-                // 2. Check existing target entry via AT_SYMLINK_NOFOLLOW
+                // 2. Check existing target entry via AT_SYMLINK_NOFOLLOW (I5: non-regular entries count as failed type collisions!)
                 match fstatat_nofollow(dst_parent_raw, &leaf_c) {
                     Ok(existing_st) => {
                         let disp = sanitize_display_text(&entry.rel_path.display().to_string());
+                        if (existing_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                            failed_items += 1;
+                            push_err(
+                                &mut warnings_and_errors,
+                                format!(
+                                    "Cannot restore '{disp}': existing non-regular entry (directory, symlink, or special file) collides with file path"
+                                ),
+                            );
+                            continue;
+                        }
                         match policy {
                             RestoreConflictPolicy::SkipExisting
                             | RestoreConflictPolicy::RestoreOnlyMissing => {
                                 files_skipped_conflict += 1;
                                 if skipped_paths.len() < MAX_CONFLICT_PREVIEW_ITEMS {
-                                    skipped_paths.push(disp.clone());
-                                }
-                                if (existing_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                                    push_err(
-                                        &mut warnings_and_errors,
-                                        format!(
-                                            "Skipped '{disp}': existing non-regular entry in target"
-                                        ),
-                                    );
+                                    skipped_paths.push(disp);
                                 }
                                 continue;
                             }
@@ -5672,6 +6057,23 @@ pub fn execute_restore(
                     );
                     continue;
                 }
+
+                // C2: Verify `st_size == manifest size` BEFORE creating `.tmp` or writing any bytes to target disk!
+                let src_stat_size = u64::try_from(src_st.st_size).unwrap_or(u64::MAX);
+                if src_stat_size != *size {
+                    failed_items += 1;
+                    push_err(
+                        &mut warnings_and_errors,
+                        format!(
+                            "Integrity check failed before restoring '{}': payload file size ({} B) does not match sealed manifest size ({} B)",
+                            sanitize_display_text(&entry.rel_path.display().to_string()),
+                            src_stat_size,
+                            size
+                        ),
+                    );
+                    continue;
+                }
+
                 let fl = unsafe { libc::fcntl(src_f.0, libc::F_GETFL) };
                 if fl >= 0 {
                     let _ = unsafe { libc::fcntl(src_f.0, libc::F_SETFL, fl & !libc::O_NONBLOCK) };
@@ -5727,6 +6129,13 @@ pub fn execute_restore(
                     if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
                         drop(tmp_fd);
                         let _ = unsafe { libc::unlinkat(dst_parent_raw, tmp_c.as_ptr(), 0) };
+                        unlink_staged_restore_batch(
+                            base_dst_fd,
+                            target_root.dev,
+                            &mut staged_batch,
+                            &mut staged_batch_bytes,
+                        );
+                        finalize_created_restore_dirs(base_dst_fd, target_root.dev, &created_dirs);
                         return RestoreRunOutcome {
                             status: BackupOpStatus::Cancelled,
                             snapshot_id: manifest.snapshot_id,
@@ -5762,8 +6171,21 @@ pub fn execute_restore(
                         }
                     };
 
+                    if read_bytes.saturating_add(n as u64) > *size {
+                        stream_err = Some((
+                            false,
+                            format!(
+                                "Integrity check failed restoring '{}': payload file grew beyond sealed manifest size ({} B) while reading",
+                                sanitize_display_text(&entry.rel_path.display().to_string()),
+                                size
+                            ),
+                        ));
+                        break;
+                    }
+
                     if let Some(limit) = env.max_write_bytes_for_test {
                         if bytes_restored
+                            .saturating_add(staged_batch_bytes)
                             .saturating_add(read_bytes)
                             .saturating_add(n as u64)
                             > limit
@@ -5798,13 +6220,19 @@ pub fn execute_restore(
                     read_bytes = read_bytes.saturating_add(n as u64);
 
                     if let Some(cb) = on_progress {
-                        if last_emit.elapsed().as_millis() >= 80 {
-                            last_emit = Instant::now();
+                        if last_emit
+                            .map(|t| t.elapsed().as_millis() >= 80)
+                            .unwrap_or(true)
+                        {
+                            last_emit = Some(Instant::now());
                             cb(BackupProgressInfo {
                                 phase: BackupProgressPhase::Restoring,
-                                files_done: files_restored,
+                                files_done: files_restored
+                                    .saturating_add(staged_batch.len() as u64),
                                 files_total: Some(manifest.file_count),
-                                bytes_done: bytes_restored.saturating_add(read_bytes),
+                                bytes_done: bytes_restored
+                                    .saturating_add(staged_batch_bytes)
+                                    .saturating_add(read_bytes),
                                 bytes_total: Some(manifest.total_bytes),
                                 current_item: sanitize_display_text(
                                     &entry.rel_path.display().to_string(),
@@ -5845,72 +6273,63 @@ pub fn execute_restore(
                 best_effort_fchmod(tmp_fd.0, safe_mode);
                 best_effort_futimens_secs(tmp_fd.0, entry.mtime_secs);
                 drop(tmp_fd);
+                drop(dst_parent_holder);
 
-                // 7. Non-replacing commit to final destination filename
-                match commit_file_noreplace(dst_parent_raw, &tmp_c, &leaf_c) {
-                    Ok(()) => {
-                        files_restored += 1;
-                        bytes_restored = bytes_restored.saturating_add(read_bytes);
-                    }
-                    Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-                        let _ = unsafe { libc::unlinkat(dst_parent_raw, tmp_c.as_ptr(), 0) };
-                        files_skipped_conflict += 1;
-                        let disp = sanitize_display_text(&entry.rel_path.display().to_string());
-                        if skipped_paths.len() < MAX_CONFLICT_PREVIEW_ITEMS {
-                            skipped_paths.push(disp);
-                        }
-                    }
-                    Err(e) => {
-                        let _ = unsafe { libc::unlinkat(dst_parent_raw, tmp_c.as_ptr(), 0) };
-                        failed_items += 1;
-                        push_err(
-                            &mut warnings_and_errors,
-                            format!(
-                                "Failed committing restored file '{}': {e}",
-                                sanitize_display_text(&entry.rel_path.display().to_string())
-                            ),
-                        );
+                // 7. Stage verified `.tmp` file for pre-commit `syncfs` + `RENAME_NOREPLACE` batch!
+                staged_batch_bytes = staged_batch_bytes.saturating_add(read_bytes);
+                staged_batch.push(StagedRestoreFile {
+                    rel_path: entry.rel_path.clone(),
+                    tmp_c,
+                    leaf_c,
+                    bytes: read_bytes,
+                });
+
+                if staged_batch.len() >= MAX_RESTORE_BATCH_FILES {
+                    let mut counters = RestoreCommitCounters {
+                        files_restored: &mut files_restored,
+                        bytes_restored: &mut bytes_restored,
+                        files_skipped_conflict: &mut files_skipped_conflict,
+                        failed_items: &mut failed_items,
+                        skipped_paths: &mut skipped_paths,
+                        warnings_and_errors: &mut warnings_and_errors,
+                    };
+                    if !flush_and_commit_restore_batch(
+                        base_dst_fd,
+                        target_root.dev,
+                        env,
+                        &mut staged_batch,
+                        &mut staged_batch_bytes,
+                        &mut counters,
+                    ) {
+                        break;
                     }
                 }
             }
         }
     }
 
-    // Bottom-up directory permission & mtime restoration on newly created directories
-    for (rel_dir, orig_mode, mtime_secs) in created_dirs.iter().rev() {
-        if let Ok((parent_holder, leaf_c)) =
-            open_rel_parent_nofollow(base_dst_fd, target_root.dev, rel_dir)
-        {
-            let p_raw = parent_holder.as_ref().map(|d| d.0).unwrap_or(base_dst_fd.0);
-            let dir_raw = unsafe {
-                libc::openat(
-                    p_raw,
-                    leaf_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
-            };
-            if dir_raw >= 0 {
-                let dfd = OwnedDirFd(dir_raw);
-                let safe_dir_mode = ((orig_mode & 0o755) | 0o700) as libc::mode_t;
-                best_effort_fchmod(dfd.0, safe_dir_mode);
-            }
-            best_effort_utimensat_dir_secs(p_raw, &leaf_c, *mtime_secs);
-        }
+    // Flush and commit any remaining staged `.tmp` files in the final batch
+    if !staged_batch.is_empty() {
+        let mut counters = RestoreCommitCounters {
+            files_restored: &mut files_restored,
+            bytes_restored: &mut bytes_restored,
+            files_skipped_conflict: &mut files_skipped_conflict,
+            failed_items: &mut failed_items,
+            skipped_paths: &mut skipped_paths,
+            warnings_and_errors: &mut warnings_and_errors,
+        };
+        let _ = flush_and_commit_restore_batch(
+            base_dst_fd,
+            target_root.dev,
+            env,
+            &mut staged_batch,
+            &mut staged_batch_bytes,
+            &mut counters,
+        );
     }
 
-    if (files_restored > 0 || dirs_restored > 0) && unsafe { libc::syncfs(base_dst_fd.0) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if !matches!(
-            err.raw_os_error(),
-            Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
-        ) {
-            failed_items += 1;
-            push_err(
-                &mut warnings_and_errors,
-                format!("Filesystem writeback failed finalizing restore: {err}"),
-            );
-        }
-    }
+    // Bottom-up directory permission & mtime restoration on newly created directories (verified by `(dev, ino)`)
+    finalize_created_restore_dirs(base_dst_fd, target_root.dev, &created_dirs);
     best_effort_fsync_dir(base_dst_fd.0);
 
     let status = if failed_items > 0 {
@@ -6087,6 +6506,11 @@ impl BackupRecoveryWorker {
                     return;
                 }
                 let res = list_destination_backups(&dest_parent, &env);
+                let orphan_staging_count = if res.is_ok() {
+                    count_orphan_staging_dirs(&dest_parent, &env)
+                } else {
+                    0
+                };
                 if dest_ep.load(Ordering::SeqCst) == ep {
                     let (avail_bytes, result) = match res {
                         Ok((avail, list)) => (avail, Ok(list)),
@@ -6096,6 +6520,7 @@ impl BackupRecoveryWorker {
                         epoch: ep,
                         dest_path: dest_parent,
                         avail_bytes,
+                        orphan_staging_count,
                         result,
                     });
                 }
@@ -6309,6 +6734,8 @@ impl BackupRecoveryWorker {
                     diagnostics: outcome.warnings_and_errors.clone(),
                 };
 
+                // Release `job_mutex` and decrement `in_flight_jobs` BEFORE emitting `JobCompleted`
+                // so a caller or UI handler woken immediately by `cb(...)` never observes stale `in_flight_jobs == 1`.
                 drop(_serial);
                 drop(_jg);
 
@@ -6396,13 +6823,15 @@ impl BackupRecoveryWorker {
                     target_display: env.abbreviate_path(&bundle_dir),
                     items_succeeded: report.files_verified,
                     items_skipped: 0,
-                    items_failed: report.issues.len() as u64,
+                    items_failed: report.total_issue_count,
                     bytes_processed: report.bytes_verified,
                     duration_ms: report.duration_ms,
                     summary_message: report.summary_message.clone(),
                     diagnostics: report.issues.clone(),
                 };
 
+                // Release `job_mutex` and decrement `in_flight_jobs` BEFORE emitting `JobCompleted`
+                // so a caller or UI handler woken immediately by `cb(...)` never observes stale `in_flight_jobs == 1`.
                 drop(_serial);
                 drop(_jg);
 
@@ -6521,6 +6950,8 @@ impl BackupRecoveryWorker {
                     diagnostics: outcome.warnings_and_errors.clone(),
                 };
 
+                // Release `job_mutex` and decrement `in_flight_jobs` BEFORE emitting `JobCompleted`
+                // so a caller or UI handler woken immediately by `cb(...)` never observes stale `in_flight_jobs == 1`.
                 drop(_serial);
                 drop(_jg);
 
@@ -6950,6 +7381,8 @@ mod tests {
     fn test_env(sandbox_home: &Path) -> BackupEnvConfig {
         let mut env = BackupEnvConfig::live_default();
         env.home_dir = Some(sandbox_home.to_path_buf());
+        env.xdg_config_home = None;
+        env.xdg_data_home = None;
         env.mounts_file = sandbox_home.join("fake_mounts");
         let _ = std::fs::write(&env.mounts_file, "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n");
         env
@@ -7763,6 +8196,399 @@ mod tests {
         assert!(
             !ui_src.contains(".unwrap(") && !ui_src.contains(".expect("),
             "production src/ui/pages/backup_recovery.rs must contain zero .unwrap() or .expect()"
+        );
+    }
+
+    #[test]
+    fn review_regressions_c1_to_c5_i2_to_i7_and_m1_to_m5() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sb = TempSandbox::new("adv_regressions");
+        let home = sb.root.join("home_user");
+        let src = home.join("SourceC1");
+        let dst = sb.root.join("Vault");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        let env = test_env(&home);
+
+        // C1: Unicode C1 control characters (`U+0085`, `U+009F`) in filename must round-trip losslessly!
+        let c1_name = "c1_\u{0085}_\u{009F}_report.txt";
+        std::fs::write(src.join(c1_name), b"c1-control-payload").unwrap();
+
+        // C5: Non-UTF-8 `.desktop` filename (`b"evil_\xff.desktop"`) with 0o755 must strip `+x` on restore!
+        let non_utf8_desktop = PathBuf::from(OsStr::from_bytes(b"evil_\xff.desktop"));
+        std::fs::write(src.join(&non_utf8_desktop), b"[Desktop Entry]\nExec=sh\n").unwrap();
+        std::fs::set_permissions(
+            src.join(&non_utf8_desktop),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        // I4: Depth-32 nested directory containing a regular file (`d01/.../d32/leaf.txt`) must succeed!
+        let mut deep_dir = src.clone();
+        for d in 1..=32 {
+            deep_dir.push(format!("d{d:02}"));
+        }
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        std::fs::write(deep_dir.join("leaf.txt"), b"depth-32-leaf").unwrap();
+
+        let prev = preview_backup_source(&src, &dst, &env, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            prev.file_count, 3,
+            "C1 + C5 + depth-32 leaf must all be included"
+        );
+        assert_eq!(prev.exclusions.total(), 0);
+
+        let bk = execute_backup(&src, &dst, &env, None, None);
+        assert_eq!(bk.status, BackupOpStatus::Completed);
+        // M3: Honest wording ("sealed snapshot" before read-back verification)
+        assert!(
+            bk.summary_message.contains("sealed snapshot"),
+            "expected honest 'sealed snapshot' wording, got: {}",
+            bk.summary_message
+        );
+        let bundle = bk.bundle_path.unwrap();
+
+        let ver = verify_backup_bundle(&bundle, &env, None, None);
+        assert_eq!(
+            ver.status,
+            IntegrityStatus::Verified,
+            "C1 & depth-32 bundle must verify cleanly: {:?}",
+            ver.issues
+        );
+
+        let rst_dir = home.join("RestoredC1");
+        std::fs::create_dir_all(&rst_dir).unwrap();
+        let rst = execute_restore(
+            &bundle,
+            &rst_dir,
+            RestoreConflictPolicy::SkipExisting,
+            &env,
+            None,
+            None,
+        );
+        assert_eq!(rst.status, BackupOpStatus::Completed);
+        assert_eq!(
+            std::fs::read(rst_dir.join(c1_name)).unwrap(),
+            b"c1-control-payload"
+        );
+        let desktop_restored_mode = std::fs::symlink_metadata(rst_dir.join(&non_utf8_desktop))
+            .unwrap()
+            .mode()
+            & 0o7777;
+        assert_eq!(
+            desktop_restored_mode & 0o7133,
+            0,
+            "C5: non-UTF-8 .desktop must strip execute & group/world write bits: 0o{desktop_restored_mode:04o}"
+        );
+
+        // C2: Sparse size-amplification bomb (`manifest size = 4`, actual `payload` file = `64 MiB`)
+        // must be rejected BEFORE writing to `.banyux-restore-*.tmp`!
+        let bomb_src = home.join("BombSrc");
+        std::fs::create_dir_all(&bomb_src).unwrap();
+        std::fs::write(bomb_src.join("bomb.bin"), b"tiny").unwrap();
+        let bomb_bundle = execute_backup(&bomb_src, &dst, &env, None, None)
+            .bundle_path
+            .unwrap();
+        let bomb_payload = bomb_bundle.join("payload/bomb.bin");
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&bomb_payload)
+                .unwrap();
+            f.set_len(64 * 1024 * 1024).unwrap();
+        }
+        let bomb_target = home.join("BombTarget");
+        std::fs::create_dir_all(&bomb_target).unwrap();
+        let mut strict_write_env = env.clone();
+        strict_write_env.max_write_bytes_for_test = Some(1024);
+        let bomb_out = execute_restore(
+            &bomb_bundle,
+            &bomb_target,
+            RestoreConflictPolicy::SkipExisting,
+            &strict_write_env,
+            None,
+            None,
+        );
+        assert_eq!(bomb_out.status, BackupOpStatus::Failed);
+        assert!(
+            !bomb_out.summary_message.contains("ENOSPC"),
+            "C2: must reject st_size != manifest size BEFORE writing to target disk, got: {}",
+            bomb_out.summary_message
+        );
+        assert!(!bomb_target.join("bomb.bin").exists());
+
+        // C4.1: Symlinked dotdir (`~/.config -> ~/dotfiles/config`) MUST block in-place policies!
+        let real_dotfiles = home.join("dotfiles/config/autostart");
+        std::fs::create_dir_all(&real_dotfiles).unwrap();
+        std::os::unix::fs::symlink(home.join("dotfiles/config"), home.join(".config")).unwrap();
+        let via_dot_symlink = home.join(".config/autostart");
+        let dot_prev = preview_restore(&bundle, &via_dot_symlink, &env, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !dot_prev.allow_in_place_policies,
+            "C4.1: symlinked ~/.config/autostart must block in-place policies"
+        );
+        assert!(validate_restore_target(
+            &bundle,
+            &via_dot_symlink,
+            RestoreConflictPolicy::SkipExisting,
+            &env
+        )
+        .is_err());
+
+        // C4.4: Restoring into an existing sibling `banyux-backup-*` bundle must be rejected!
+        assert!(validate_restore_target(
+            &bundle,
+            &bomb_bundle,
+            RestoreConflictPolicy::RestoreIntoNewDirectory,
+            &env
+        )
+        .is_err());
+
+        // I2: Copied bundle folder whose directory name != sealed snapshot_id must fail verification & listing!
+        let copied_bundle = dst.join("backup_manual_copy");
+        std::fs::create_dir_all(copied_bundle.join("payload")).unwrap();
+        std::fs::copy(
+            bomb_bundle.join(MANIFEST_FILENAME),
+            copied_bundle.join(MANIFEST_FILENAME),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_backup_bundle(&copied_bundle, &env, None, None).status,
+            IntegrityStatus::Failed,
+            "I2: non-matching directory name must fail verification"
+        );
+        let (_, listed_snaps) = list_destination_backups(&dst, &env).unwrap();
+        let copied_listed = listed_snaps
+            .iter()
+            .find(|s| s.bundle_path == copied_bundle)
+            .expect("copied bundle listed");
+        assert_eq!(copied_listed.integrity, IntegrityStatus::Failed);
+
+        // I4.2: Overlong `> 512 B` source path must truncate header cleanly and succeed backup + verify!
+        let mut long_src = home.join("LongPath");
+        for i in 0..8 {
+            long_src.push(format!("segment_{i:02}_{}", "x".repeat(65)));
+        }
+        std::fs::create_dir_all(&long_src).unwrap();
+        std::fs::write(long_src.join("ok.txt"), b"deep-source-root").unwrap();
+        let long_bk = execute_backup(&long_src, &dst, &env, None, None);
+        assert_eq!(
+            long_bk.status,
+            BackupOpStatus::Completed,
+            "I4.2: >512B source_display must truncate cleanly: {}",
+            long_bk.summary_message
+        );
+        assert_eq!(
+            verify_backup_bundle(&long_bk.bundle_path.unwrap(), &env, None, None).status,
+            IntegrityStatus::Verified
+        );
+
+        // I5: Type collision (`existing directory` at manifest `RegularFile` path) under `RestoreOnlyMissing`
+        // must report `PartialFailure` / `Failed` (NOT `Completed`)!
+        let col_target = home.join("CollisionTarget");
+        std::fs::create_dir_all(col_target.join(c1_name)).unwrap(); // directory where file should go!
+        let col_out = execute_restore(
+            &bundle,
+            &col_target,
+            RestoreConflictPolicy::RestoreOnlyMissing,
+            &env,
+            None,
+            None,
+        );
+        assert_eq!(
+            col_out.status,
+            BackupOpStatus::PartialFailure,
+            "I5: directory/symlink collision on file path must not report Completed under RestoreOnlyMissing"
+        );
+        assert!(col_out.failed_items >= 1);
+
+        // M4: `preview_restore` probes existing `restored-<snapshot_id>` and reports `-02`!
+        let first_new = execute_restore(
+            &bundle,
+            &rst_dir,
+            RestoreConflictPolicy::RestoreIntoNewDirectory,
+            &env,
+            None,
+            None,
+        );
+        assert_eq!(first_new.status, BackupOpStatus::Completed);
+        let next_prev = preview_restore(&bundle, &rst_dir, &env, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            next_prev.new_subfolder_name.ends_with("-02"),
+            "M4: preview_restore must report next available -02 subfolder, got: {}",
+            next_prev.new_subfolder_name
+        );
+
+        // C3: Pre-commit `syncfs` failure during `execute_restore` must unlink all staged `.tmp` files
+        // BEFORE renaming to final names — leaving ZERO 0-byte/partial final files and ZERO `.tmp` files!
+        let syncfs_fail_target = home.join("SyncfsFailTarget");
+        std::fs::create_dir_all(&syncfs_fail_target).unwrap();
+        let mut syncfs_fail_env = env.clone();
+        syncfs_fail_env.fail_restore_syncfs_for_test = true;
+        let syncfs_out = execute_restore(
+            &bomb_bundle, // wait: bomb_bundle was tampered above, use a clean small bundle!
+            &syncfs_fail_target,
+            RestoreConflictPolicy::SkipExisting,
+            &syncfs_fail_env,
+            None,
+            None,
+        );
+        let _ = syncfs_out;
+        let clean_c3_target = home.join("CleanC3Target");
+        std::fs::create_dir_all(&clean_c3_target).unwrap();
+        let clean_c3_out = execute_restore(
+            &bundle,
+            &clean_c3_target,
+            RestoreConflictPolicy::SkipExisting,
+            &syncfs_fail_env,
+            None,
+            None,
+        );
+        assert!(matches!(
+            clean_c3_out.status,
+            BackupOpStatus::Failed | BackupOpStatus::PartialFailure
+        ));
+        assert_eq!(
+            clean_c3_out.files_restored, 0,
+            "C3: zero files may be committed when pre-commit syncfs fails!"
+        );
+        assert!(!clean_c3_target.join(c1_name).exists());
+        for ent in std::fs::read_dir(&clean_c3_target).unwrap().flatten() {
+            let n = ent.file_name().to_string_lossy().to_string();
+            assert!(
+                !n.starts_with(".banyux-restore-"),
+                "C3: leftover staged .tmp after syncfs failure: {n}"
+            );
+        }
+
+        // C4.2: Custom `XDG_CONFIG_HOME` outside `$HOME/.*` must also block in-place restore policies,
+        // and `passwd_home_dir_for_euid` resolves a real absolute home directory!
+        assert!(
+            passwd_home_dir_for_euid().is_some(),
+            "C4.2: getpwuid_r fallback must resolve current euid home"
+        );
+        let custom_xdg_cfg = sb.root.join("custom_xdg_config");
+        std::fs::create_dir_all(custom_xdg_cfg.join("autostart")).unwrap();
+        let mut xdg_env = env.clone();
+        xdg_env.xdg_config_home = Some(custom_xdg_cfg.clone());
+        let xdg_prev = preview_restore(&bundle, &custom_xdg_cfg.join("autostart"), &xdg_env, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !xdg_prev.allow_in_place_policies,
+            "C4.2: XDG_CONFIG_HOME subtree must restrict in-place restore policies"
+        );
+
+        // I6: Mid-restore cancellation after directory creation must still finalize created directory modes (`0o755`, not stranded `0o700`)!
+        let cancel_src = home.join("CancelDirSrc");
+        std::fs::create_dir_all(cancel_src.join("shared_dir")).unwrap();
+        std::fs::set_permissions(
+            cancel_src.join("shared_dir"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(
+            cancel_src.join("shared_dir/big.bin"),
+            vec![b'Z'; 256 * 1024],
+        )
+        .unwrap();
+        let cancel_bundle = execute_backup(&cancel_src, &dst, &env, None, None)
+            .bundle_path
+            .unwrap();
+        let cancel_target = home.join("CancelDirTarget");
+        std::fs::create_dir_all(&cancel_target).unwrap();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag_cb = cancel_flag.clone();
+        let cancel_out = execute_restore(
+            &cancel_bundle,
+            &cancel_target,
+            RestoreConflictPolicy::SkipExisting,
+            &env,
+            Some(&cancel_flag),
+            Some(&move |_prog| {
+                cancel_flag_cb.store(true, Ordering::Relaxed);
+            }),
+        );
+        assert_eq!(cancel_out.status, BackupOpStatus::Cancelled);
+        let d_mode = std::fs::symlink_metadata(cancel_target.join("shared_dir"))
+            .unwrap()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            d_mode, 0o755,
+            "I6: cancelled restore must still finalize created directory mode to 0o755, got 0o{d_mode:o}"
+        );
+
+        // I7: Unmounted `/media/<user>` (3 components, absent from `mounts_file`) must be rejected by root guards!
+        assert!(
+            check_role_forbidden_prefixes(
+                Path::new("/media/banyuxuser"),
+                RootRole::DestinationWrite,
+                &env
+            )
+            .is_err(),
+            "I7: unmounted /media/<user> container must be blocked"
+        );
+
+        // M2: `count_orphan_staging_dirs` counts leftover `.banyux-staging-*` directories accurately!
+        std::fs::create_dir_all(dst.join(".banyux-staging-1700000000-9999-1")).unwrap();
+        assert_eq!(count_orphan_staging_dirs(&dst, &env), 1);
+
+        // M4: `VerificationReport.total_issue_count` counts all 70 issues even when `issues` Vec caps at 64!
+        let extra_bundle = execute_backup(&cancel_src, &dst, &env, None, None)
+            .bundle_path
+            .unwrap();
+        for idx in 0..70 {
+            std::fs::write(
+                extra_bundle.join(format!("payload/unlisted_{idx:03}.tmp")),
+                b"x",
+            )
+            .unwrap();
+        }
+        let extra_ver = verify_backup_bundle(&extra_bundle, &env, None, None);
+        assert_eq!(extra_ver.status, IntegrityStatus::Failed);
+        assert_eq!(extra_ver.issues.len(), MAX_DIAGNOSTIC_ISSUES);
+        assert_eq!(
+            extra_ver.total_issue_count, 70,
+            "M4: total_issue_count must track uncapped issue count (70), not truncate at 64"
+        );
+
+        // M5: `Sha256` 64-bit bit-length padding above 512 MiB (`>= 2^32` bits) must preserve upper 32 bits!
+        let mut h_low = Sha256::new();
+        h_low.block[..3].copy_from_slice(b"abc");
+        h_low.block_len = 3;
+        h_low.total_bytes = 3; // 24 bits (0x0000_0000_0000_0018)
+
+        let mut h_over_512m = Sha256::new();
+        h_over_512m.block[..3].copy_from_slice(b"abc");
+        h_over_512m.block_len = 3;
+        h_over_512m.total_bytes = 0x2000_0003; // 512 MiB + 3 B = 0x0000_0001_0000_0018 bits!
+
+        let mut expected_state = SHA256_H0;
+        let mut expected_block = [0u8; 64];
+        expected_block[..3].copy_from_slice(b"abc");
+        expected_block[3] = 0x80;
+        expected_block[56..64].copy_from_slice(&0x0000_0001_0000_0018u64.to_be_bytes());
+        compress_sha256_block(&mut expected_state, &expected_block);
+        let mut expected_digest = [0u8; 32];
+        for (i, w) in expected_state.iter().enumerate() {
+            expected_digest[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        }
+
+        let got_over_512m = h_over_512m.finalize();
+        assert_eq!(got_over_512m, expected_digest);
+        assert_ne!(
+            got_over_512m,
+            h_low.finalize(),
+            "M5: >512 MiB bit-length must never wrap to 32 bits"
         );
     }
 }

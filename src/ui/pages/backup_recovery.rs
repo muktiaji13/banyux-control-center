@@ -94,9 +94,11 @@ struct MutableState {
     dest_path: Option<PathBuf>,
     dest_avail_bytes: Option<u64>,
     dest_error: Option<String>,
+    orphan_staging_count: u64,
+    discard_verified_cache_on_next_list: bool,
     restore_target_path: Option<PathBuf>,
     snapshots: Vec<BackupSnapshotSummary>,
-    selected_snapshot_id: Option<String>,
+    selected_bundle_path: Option<PathBuf>,
     history: Vec<BackupHistoryRecord>,
     active_tab: BackupViewTab,
     preview_in_flight: bool,
@@ -177,8 +179,13 @@ impl BackupRecoveryPage {
                 if let Some(weak) = hdr_cb.borrow().as_ref() {
                     if let Some(rc) = weak.upgrade() {
                         let (dest_opt, busy) = {
-                            let st = rc.state.borrow();
-                            (st.dest_path.clone(), st.job_in_flight)
+                            let mut st = rc.state.borrow_mut();
+                            let busy = st.job_in_flight;
+                            let dest_opt = st.dest_path.clone();
+                            if !busy && dest_opt.is_some() {
+                                st.discard_verified_cache_on_next_list = true;
+                            }
+                            (dest_opt, busy)
                         };
                         if !busy {
                             if let Some(dest) = dest_opt {
@@ -301,15 +308,15 @@ impl BackupRecoveryPage {
         let tab_history_btn = gtk4::Button::with_label("Operation History (0)");
         tab_history_btn.add_css_class("sm-filter-pill");
 
-        let seg_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        seg_spacer.set_hexpand(true);
-
         let seg_note = gtk4::Label::new(Some("User-folder snapshots • Non-destructive restore"));
         seg_note.add_css_class("mono-xs-muted");
+        seg_note.set_hexpand(true);
+        seg_note.set_halign(gtk4::Align::Fill);
+        seg_note.set_xalign(1.0);
+        seg_note.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
         seg_bar.append(&tab_snapshots_btn);
         seg_bar.append(&tab_history_btn);
-        seg_bar.append(&seg_spacer);
         seg_bar.append(&seg_note);
         left_panel.append(&seg_bar);
 
@@ -490,9 +497,11 @@ impl BackupRecoveryPage {
                 dest_path: None,
                 dest_avail_bytes: None,
                 dest_error: None,
+                orphan_staging_count: 0,
+                discard_verified_cache_on_next_list: false,
                 restore_target_path: None,
                 snapshots: Vec::new(),
-                selected_snapshot_id: None,
+                selected_bundle_path: None,
                 history: Vec::new(),
                 active_tab: BackupViewTab::Snapshots,
                 preview_in_flight: false,
@@ -526,13 +535,7 @@ impl BackupRecoveryPage {
             let mut st = self.inner.state.borrow_mut();
             st.source_path = Some(path);
             st.last_source_preview = None;
-            if st.preview_in_flight {
-                st.preview_in_flight = false;
-                st.progress_pulse = false;
-                !st.job_in_flight
-            } else {
-                false
-            }
+            cancel_in_flight_preview_ui(&mut st)
         };
         refresh_all_ui(&self.inner);
         if cancel_stale_preview {
@@ -545,13 +548,8 @@ impl BackupRecoveryPage {
             let mut st = self.inner.state.borrow_mut();
             st.dest_path = Some(path.clone());
             st.dest_error = None;
-            let was_prev = if st.preview_in_flight {
-                st.preview_in_flight = false;
-                st.progress_pulse = false;
-                !st.job_in_flight
-            } else {
-                false
-            };
+            st.orphan_staging_count = 0;
+            let was_prev = cancel_in_flight_preview_ui(&mut st);
             (was_prev, !st.job_in_flight)
         };
         refresh_all_ui(&self.inner);
@@ -568,18 +566,37 @@ impl BackupRecoveryPage {
         let cancel_stale_preview = {
             let mut st = self.inner.state.borrow_mut();
             st.restore_target_path = Some(path);
-            if st.preview_in_flight {
-                st.preview_in_flight = false;
-                st.progress_pulse = false;
-                !st.job_in_flight
-            } else {
-                false
-            }
+            cancel_in_flight_preview_ui(&mut st)
         };
         refresh_all_ui(&self.inner);
         if cancel_stale_preview {
             (self.inner.callbacks.on_cancel_active)();
         }
+    }
+
+    pub fn set_orphan_staging_count(&self, count: u64) {
+        self.inner.state.borrow_mut().orphan_staging_count = count;
+    }
+
+    pub fn set_refreshing_indicator(&self, refreshing: bool) {
+        self.inner.header.set_refreshing(refreshing);
+    }
+
+    pub fn mark_job_dispatch_failed(&self, message: String) {
+        self.inner.header.set_refreshing(false);
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.job_in_flight = false;
+            st.preview_in_flight = false;
+            st.cancelling = false;
+            st.progress_pulse = false;
+            st.progress_fraction = 0.0;
+            st.status_tone = BadgeTone::Danger;
+            st.status_badge_txt = "Dispatch Failed".to_string();
+            st.status_detail_txt = message.clone();
+            st.latest_diagnostics = vec![message];
+        }
+        refresh_all_ui(&self.inner);
     }
 
     pub fn apply_destination_listing(
@@ -589,7 +606,10 @@ impl BackupRecoveryPage {
         result: Result<Vec<BackupSnapshotSummary>, String>,
         sampled_hms: &str,
     ) {
-        self.inner.header.set_refreshing(false);
+        let job_running = self.inner.state.borrow().job_in_flight;
+        if !job_running {
+            self.inner.header.set_refreshing(false);
+        }
         self.inner.header.set_sampled_time(sampled_hms);
 
         {
@@ -597,29 +617,34 @@ impl BackupRecoveryPage {
             if st.dest_path.as_ref() != Some(&dest_path) {
                 st.dest_path = Some(dest_path);
             }
+            let discard_cache = std::mem::take(&mut st.discard_verified_cache_on_next_list);
             match result {
                 Ok(list) => {
-                    // Preserve Verified status if already verified earlier in this session!
+                    // Preserve Verified status across automatic refreshes, keyed by exact `bundle_path`
+                    // (cleared when the user explicitly clicks Refresh in the page header).
                     let prev_verified: std::collections::HashMap<
-                        String,
+                        PathBuf,
                         (IntegrityStatus, String, Vec<String>),
-                    > = st
-                        .snapshots
-                        .iter()
-                        .filter(|s| s.integrity == IntegrityStatus::Verified)
-                        .map(|s| {
-                            (
-                                s.snapshot_id.clone(),
-                                (s.integrity, s.status_note.clone(), s.issues.clone()),
-                            )
-                        })
-                        .collect();
+                    > = if discard_cache {
+                        std::collections::HashMap::new()
+                    } else {
+                        st.snapshots
+                            .iter()
+                            .filter(|s| s.integrity == IntegrityStatus::Verified)
+                            .map(|s| {
+                                (
+                                    s.bundle_path.clone(),
+                                    (s.integrity, s.status_note.clone(), s.issues.clone()),
+                                )
+                            })
+                            .collect()
+                    };
 
                     let mut merged = list;
                     for item in &mut merged {
                         if item.integrity == IntegrityStatus::Unchecked {
                             if let Some((v_stat, v_note, v_issues)) =
-                                prev_verified.get(&item.snapshot_id)
+                                prev_verified.get(&item.bundle_path)
                             {
                                 item.integrity = *v_stat;
                                 item.status_note = v_note.clone();
@@ -629,26 +654,29 @@ impl BackupRecoveryPage {
                     }
 
                     let keep_sel = st
-                        .selected_snapshot_id
+                        .selected_bundle_path
                         .as_ref()
-                        .and_then(|sel| merged.iter().find(|s| &s.snapshot_id == sel))
-                        .map(|s| s.snapshot_id.clone())
-                        .or_else(|| merged.first().map(|s| s.snapshot_id.clone()));
+                        .and_then(|sel| merged.iter().find(|s| &s.bundle_path == sel))
+                        .map(|s| s.bundle_path.clone())
+                        .or_else(|| merged.first().map(|s| s.bundle_path.clone()));
 
                     st.dest_avail_bytes = Some(avail_bytes);
                     st.dest_error = None;
-                    st.selected_snapshot_id = keep_sel;
+                    st.selected_bundle_path = keep_sel;
                     st.snapshots = merged;
                 }
                 Err(err) => {
                     st.dest_avail_bytes = None;
                     st.dest_error = Some(err.clone());
+                    st.orphan_staging_count = 0;
                     st.snapshots.clear();
-                    st.selected_snapshot_id = None;
-                    st.status_tone = BadgeTone::Danger;
-                    st.status_badge_txt = "Destination Error".to_string();
-                    st.status_detail_txt = err.clone();
-                    st.latest_diagnostics = vec![err];
+                    st.selected_bundle_path = None;
+                    if !st.job_in_flight {
+                        st.status_tone = BadgeTone::Danger;
+                        st.status_badge_txt = "Destination Error".to_string();
+                        st.status_detail_txt = err.clone();
+                        st.latest_diagnostics = vec![err];
+                    }
                 }
             }
         }
@@ -844,13 +872,7 @@ impl BackupRecoveryPage {
     pub fn mark_previews_cancelled(&self) {
         let changed = {
             let mut st = self.inner.state.borrow_mut();
-            if st.preview_in_flight {
-                st.preview_in_flight = false;
-                st.progress_pulse = false;
-                true
-            } else {
-                false
-            }
+            cancel_in_flight_preview_ui(&mut st)
         };
         if changed {
             refresh_all_ui(&self.inner);
@@ -876,9 +898,11 @@ impl BackupRecoveryPage {
             st.latest_diagnostics = completion.history.diagnostics.clone();
 
             if let Some(v_rep) = &completion.verify {
-                if let Some(snap) = st.snapshots.iter_mut().find(|s| {
-                    s.bundle_path == v_rep.bundle_path || s.snapshot_id == v_rep.snapshot_id
-                }) {
+                if let Some(snap) = st
+                    .snapshots
+                    .iter_mut()
+                    .find(|s| s.bundle_path == v_rep.bundle_path)
+                {
                     snap.integrity = v_rep.status;
                     snap.status_note = v_rep.summary_message.clone();
                     snap.issues = v_rep.issues.clone();
@@ -890,8 +914,8 @@ impl BackupRecoveryPage {
 
             let mut need_dest_refresh = None;
             if let Some(b_out) = &completion.backup {
-                if let Some(id) = &b_out.snapshot_id {
-                    st.selected_snapshot_id = Some(id.clone());
+                if let Some(bp) = &b_out.bundle_path {
+                    st.selected_bundle_path = Some(bp.clone());
                 }
                 need_dest_refresh = st.dest_path.clone();
             }
@@ -923,18 +947,48 @@ impl BackupRecoveryPage {
     }
 
     pub fn selected_snapshot_id(&self) -> Option<String> {
-        self.inner.state.borrow().selected_snapshot_id.clone()
+        let st = self.inner.state.borrow();
+        selected_snapshot_ref(&st).map(|s| s.snapshot_id.clone())
     }
 
     pub fn select_snapshot_by_id(&self, snapshot_id: &str) -> bool {
         let idx_opt = {
             let mut st = self.inner.state.borrow_mut();
+            let found = st
+                .snapshots
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.snapshot_id == snapshot_id)
+                .map(|(idx, s)| (idx, s.bundle_path.clone()));
+            if let Some((idx, bp)) = found {
+                st.selected_bundle_path = Some(bp);
+                Some(idx)
+            } else {
+                None
+            }
+        };
+        if let Some(idx) = idx_opt {
+            self.inner.syncing_selection.set(true);
+            if let Some(slot) = self.inner.snap_slots.borrow().get(idx) {
+                self.inner.snap_list_box.select_row(Some(&slot.list_row));
+            }
+            self.inner.syncing_selection.set(false);
+            refresh_inspector_and_sensitivity(&self.inner);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn select_snapshot_by_path(&self, bundle_path: &Path) -> bool {
+        let idx_opt = {
+            let mut st = self.inner.state.borrow_mut();
             let pos = st
                 .snapshots
                 .iter()
-                .position(|s| s.snapshot_id == snapshot_id);
+                .position(|s| s.bundle_path == bundle_path);
             if pos.is_some() {
-                st.selected_snapshot_id = Some(snapshot_id.to_string());
+                st.selected_bundle_path = Some(bundle_path.to_path_buf());
             }
             pos
         };
@@ -1052,9 +1106,24 @@ fn integrity_visuals(status: IntegrityStatus) -> (BadgeTone, &'static str) {
     }
 }
 
+fn cancel_in_flight_preview_ui(st: &mut MutableState) -> bool {
+    if st.preview_in_flight {
+        st.preview_in_flight = false;
+        st.progress_pulse = false;
+        if !st.job_in_flight {
+            st.status_tone = BadgeTone::Muted;
+            st.status_badge_txt = "Idle".to_string();
+            st.status_detail_txt = "Ready.".to_string();
+            st.progress_fraction = 0.0;
+            return true;
+        }
+    }
+    false
+}
+
 fn selected_snapshot_ref(st: &MutableState) -> Option<&BackupSnapshotSummary> {
-    let sel = st.selected_snapshot_id.as_ref()?;
-    st.snapshots.iter().find(|s| &s.snapshot_id == sel)
+    let sel = st.selected_bundle_path.as_ref()?;
+    st.snapshots.iter().find(|s| &s.bundle_path == sel)
 }
 
 fn build_summary_card(
@@ -1488,7 +1557,7 @@ fn refresh_summary_cards(inner: &BackupRecoveryInner) {
             }
         ),
     );
-    let snap_sub = if st.dest_path.is_none() {
+    let mut snap_sub = if st.dest_path.is_none() {
         "Select destination to scan".to_string()
     } else if total_snaps == 0 {
         "No BANYUX snapshots yet".to_string()
@@ -1497,6 +1566,12 @@ fn refresh_summary_cards(inner: &BackupRecoveryInner) {
     } else {
         format!("{verified_cnt} payload-verified • all seals valid")
     };
+    if st.orphan_staging_count > 0 {
+        snap_sub.push_str(&format!(
+            " • {} unfinished staging",
+            st.orphan_staging_count
+        ));
+    }
     set_label_if_changed(&inner.snap_sub_lbl, &snap_sub);
 
     // Card 4: Latest Operation
@@ -1531,7 +1606,7 @@ fn refresh_summary_cards(inner: &BackupRecoveryInner) {
 }
 
 fn refresh_tabs_and_lists(inner: &BackupRecoveryInner) {
-    let (active_tab, snaps_len, hist_len, has_dest, dest_err, sel_id) = {
+    let (active_tab, snaps_len, hist_len, has_dest, dest_err, sel_bundle) = {
         let st = inner.state.borrow();
         (
             st.active_tab,
@@ -1539,7 +1614,7 @@ fn refresh_tabs_and_lists(inner: &BackupRecoveryInner) {
             st.history.len(),
             st.dest_path.is_some(),
             st.dest_error.clone(),
-            st.selected_snapshot_id.clone(),
+            st.selected_bundle_path.clone(),
         )
     };
 
@@ -1563,8 +1638,16 @@ fn refresh_tabs_and_lists(inner: &BackupRecoveryInner) {
         }
     }
 
-    // Update Snapshots list in-place (reusing row widgets)
+    // Update Snapshots list in-place (reusing row widgets while bounding hidden pool <= 64)
     if snaps_len == 0 {
+        {
+            let mut slots = inner.snap_slots.borrow_mut();
+            while slots.len() > 64 {
+                if let Some(extra) = slots.pop() {
+                    inner.snap_list_box.remove(&extra.list_row);
+                }
+            }
+        }
         let empty_msg = if let Some(err) = dest_err {
             format!("Destination unavailable:\n{err}")
         } else if !has_dest {
@@ -1581,6 +1664,12 @@ fn refresh_tabs_and_lists(inner: &BackupRecoveryInner) {
         let st = inner.state.borrow();
         let mut slots = inner.snap_slots.borrow_mut();
 
+        let keep_cap = st.snapshots.len().max(64);
+        while slots.len() > keep_cap {
+            if let Some(extra) = slots.pop() {
+                inner.snap_list_box.remove(&extra.list_row);
+            }
+        }
         while slots.len() < st.snapshots.len() {
             let slot = create_snapshot_row_slot();
             inner.snap_list_box.append(&slot.list_row);
@@ -1616,7 +1705,7 @@ fn refresh_tabs_and_lists(inner: &BackupRecoveryInner) {
                     slot.badge.set_state(next.badge_tone, next.badge_text);
                     *slot.rendered.borrow_mut() = Some(next);
                 }
-                if sel_id.as_deref() == Some(snap.snapshot_id.as_str()) {
+                if sel_bundle.as_deref() == Some(snap.bundle_path.as_path()) {
                     selected_idx = Some(idx);
                 }
             } else {
@@ -1928,6 +2017,9 @@ fn show_backup_preview_modal(
     hdr.set_halign(gtk4::Align::Start);
     card.append(&hdr);
 
+    // Scrollable inner body so footer buttons NEVER clip at 1280x720 even with 16+ compatibility warnings!
+    let body_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+
     let summary_txt = format!(
         "Source Folder:         {} ({})\nBackup Destination:    {} ({})\nIncluded Payload:      {} file(s) across {} directory(ies)\nEstimated Size:        {}\nDestination Available: {} (requires {} incl. 64 MiB headroom)\nExcluded Items:        {} ({})",
         preview.source_display,
@@ -1951,7 +2043,7 @@ fn show_backup_preview_modal(
     summary_lbl.set_wrap(true);
     summary_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
     summary_box.append(&summary_lbl);
-    card.append(&summary_box);
+    body_box.append(&summary_box);
 
     if !preview.has_sufficient_space {
         let dbox = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -1964,7 +2056,7 @@ fn show_backup_preview_modal(
         dlbl.set_xalign(0.0);
         dlbl.set_wrap(true);
         dbox.append(&dlbl);
-        card.append(&dbox);
+        body_box.append(&dbox);
     } else if preview.has_fs_incompatibility {
         let wbox = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         wbox.add_css_class("sc-warning-box");
@@ -1977,7 +2069,7 @@ fn show_backup_preview_modal(
         wlbl.set_xalign(0.0);
         wlbl.set_wrap(true);
         wbox.append(&wlbl);
-        card.append(&wbox);
+        body_box.append(&wbox);
     }
 
     let mut sample_report = String::with_capacity(1024);
@@ -2017,12 +2109,24 @@ fn show_backup_preview_modal(
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
         .propagate_natural_height(true)
         .min_content_height(90)
-        .max_content_height(190)
+        .max_content_height(170)
         .hexpand(true)
         .vexpand(true)
         .child(&tv)
         .build();
-    card.append(&scroller);
+    body_box.append(&scroller);
+
+    let body_scroller = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .propagate_natural_height(true)
+        .min_content_height(200)
+        .max_content_height(350)
+        .hexpand(true)
+        .vexpand(true)
+        .child(&body_box)
+        .build();
+    card.append(&body_scroller);
 
     let safety_note = gtk4::Label::new(Some(
         "Read-only on source • Streams into temporary staging (.banyux-staging-*) and seals manifest.v1.banyux before atomic commit • Existing backups are never overwritten.",
@@ -2038,8 +2142,12 @@ fn show_backup_preview_modal(
 
     let cancel_btn = gtk4::Button::with_label("Cancel");
     cancel_btn.add_css_class("btn-secondary");
-    let modal_cancel = modal.clone();
-    cancel_btn.connect_clicked(move |_| modal_cancel.close());
+    let modal_cancel = modal.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(m) = modal_cancel.upgrade() {
+            m.close();
+        }
+    });
 
     let start_btn = gtk4::Button::with_label(&format!(
         "Start Backup ({})",
@@ -2048,7 +2156,7 @@ fn show_backup_preview_modal(
     start_btn.add_css_class("btn-primary");
     start_btn.set_sensitive(preview.has_sufficient_space);
 
-    let modal_ok = modal.clone();
+    let modal_ok = modal.downgrade();
     let weak_inner = Rc::downgrade(inner);
     let src_p = preview.source_canonical.clone();
     let dst_p = preview.dest_canonical.clone();
@@ -2056,7 +2164,9 @@ fn show_backup_preview_modal(
         if let Some(rc) = weak_inner.upgrade() {
             (rc.callbacks.on_confirm_backup)(src_p.clone(), dst_p.clone());
         }
-        modal_ok.close();
+        if let Some(m) = modal_ok.upgrade() {
+            m.close();
+        }
     });
 
     btn_row.append(&cancel_btn);
@@ -2248,28 +2358,46 @@ fn show_restore_preview_modal(
     let space_new = preview.has_space_for_new_dir;
 
     let sync_policy_ui: Rc<dyn Fn(RestoreConflictPolicy)> = {
-        let bs = btn_skip.clone();
-        let bm = btn_missing.clone();
-        let bn = btn_new_dir.clone();
-        let cb = confirm_btn.clone();
+        let bs = btn_skip.downgrade();
+        let bm = btn_missing.downgrade();
+        let bn = btn_new_dir.downgrade();
+        let cb = confirm_btn.downgrade();
         let cp = chosen_policy.clone();
         Rc::new(move |pol| {
             cp.set(pol);
-            bs.remove_css_class("active");
-            bm.remove_css_class("active");
-            bn.remove_css_class("active");
+            if let Some(b) = bs.upgrade() {
+                b.remove_css_class("active");
+            }
+            if let Some(b) = bm.upgrade() {
+                b.remove_css_class("active");
+            }
+            if let Some(b) = bn.upgrade() {
+                b.remove_css_class("active");
+            }
             match pol {
                 RestoreConflictPolicy::SkipExisting => {
-                    bs.add_css_class("active");
-                    cb.set_sensitive(space_missing);
+                    if let Some(b) = bs.upgrade() {
+                        b.add_css_class("active");
+                    }
+                    if let Some(c) = cb.upgrade() {
+                        c.set_sensitive(space_missing);
+                    }
                 }
                 RestoreConflictPolicy::RestoreOnlyMissing => {
-                    bm.add_css_class("active");
-                    cb.set_sensitive(space_missing);
+                    if let Some(b) = bm.upgrade() {
+                        b.add_css_class("active");
+                    }
+                    if let Some(c) = cb.upgrade() {
+                        c.set_sensitive(space_missing);
+                    }
                 }
                 RestoreConflictPolicy::RestoreIntoNewDirectory => {
-                    bn.add_css_class("active");
-                    cb.set_sensitive(space_new);
+                    if let Some(b) = bn.upgrade() {
+                        b.add_css_class("active");
+                    }
+                    if let Some(c) = cb.upgrade() {
+                        c.set_sensitive(space_new);
+                    }
                 }
             }
         })
@@ -2294,10 +2422,14 @@ fn show_restore_preview_modal(
 
     let cancel_btn = gtk4::Button::with_label("Cancel");
     cancel_btn.add_css_class("btn-secondary");
-    let modal_cancel = modal.clone();
-    cancel_btn.connect_clicked(move |_| modal_cancel.close());
+    let modal_cancel = modal.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(m) = modal_cancel.upgrade() {
+            m.close();
+        }
+    });
 
-    let modal_ok = modal.clone();
+    let modal_ok = modal.downgrade();
     let weak_inner = Rc::downgrade(inner);
     let bundle_p = preview.bundle_canonical.clone();
     let target_p = preview.target_canonical.clone();
@@ -2306,7 +2438,9 @@ fn show_restore_preview_modal(
         if let Some(rc) = weak_inner.upgrade() {
             (rc.callbacks.on_confirm_restore)(bundle_p.clone(), target_p.clone(), pol_cell.get());
         }
-        modal_ok.close();
+        if let Some(m) = modal_ok.upgrade() {
+            m.close();
+        }
     });
 
     btn_row.append(&cancel_btn);
@@ -2430,8 +2564,12 @@ fn show_diagnostics_modal(inner: &BackupRecoveryInner) -> gtk4::Window {
     close_row.set_halign(gtk4::Align::End);
     let close_btn = gtk4::Button::with_label("Close");
     close_btn.add_css_class("btn-secondary");
-    let modal_close = modal.clone();
-    close_btn.connect_clicked(move |_| modal_close.close());
+    let modal_close = modal.downgrade();
+    close_btn.connect_clicked(move |_| {
+        if let Some(m) = modal_close.upgrade() {
+            m.close();
+        }
+    });
     close_row.append(&close_btn);
     card.append(&close_row);
 
@@ -2447,13 +2585,7 @@ fn apply_chosen_folder(rc: &Rc<BackupRecoveryInner>, role: &'static str, chosen:
                 let mut st = rc.state.borrow_mut();
                 st.source_path = Some(chosen.to_path_buf());
                 st.last_source_preview = None;
-                if st.preview_in_flight {
-                    st.preview_in_flight = false;
-                    st.progress_pulse = false;
-                    !st.job_in_flight
-                } else {
-                    false
-                }
+                cancel_in_flight_preview_ui(&mut st)
             };
             refresh_all_ui(rc);
             if cancel_prev {
@@ -2465,13 +2597,8 @@ fn apply_chosen_folder(rc: &Rc<BackupRecoveryInner>, role: &'static str, chosen:
                 let mut st = rc.state.borrow_mut();
                 st.dest_path = Some(chosen.to_path_buf());
                 st.dest_error = None;
-                let cp = if st.preview_in_flight {
-                    st.preview_in_flight = false;
-                    st.progress_pulse = false;
-                    !st.job_in_flight
-                } else {
-                    false
-                };
+                st.orphan_staging_count = 0;
+                let cp = cancel_in_flight_preview_ui(&mut st);
                 (cp, !st.job_in_flight)
             };
             refresh_all_ui(rc);
@@ -2487,13 +2614,7 @@ fn apply_chosen_folder(rc: &Rc<BackupRecoveryInner>, role: &'static str, chosen:
             let cancel_prev = {
                 let mut st = rc.state.borrow_mut();
                 st.restore_target_path = Some(chosen.to_path_buf());
-                if st.preview_in_flight {
-                    st.preview_in_flight = false;
-                    st.progress_pulse = false;
-                    !st.job_in_flight
-                } else {
-                    false
-                }
+                cancel_in_flight_preview_ui(&mut st)
             };
             refresh_all_ui(rc);
             if cancel_prev {
@@ -2608,7 +2729,7 @@ fn wire_controls(inner: &Rc<BackupRecoveryInner>) {
                 if idx >= 0 {
                     let mut st = rc.state.borrow_mut();
                     if let Some(snap) = st.snapshots.get(idx as usize) {
-                        st.selected_snapshot_id = Some(snap.snapshot_id.clone());
+                        st.selected_bundle_path = Some(snap.bundle_path.clone());
                     }
                 }
                 refresh_inspector_and_sensitivity(&rc);
