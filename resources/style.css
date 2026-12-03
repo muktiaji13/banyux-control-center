@@ -448,6 +448,7 @@ progressbar.metric-bar.bar-danger > trough > progress {
 }
 
 /* Stage 3: Task Manager Controls, Virtualized ListView, Inspector & Modal */
+entry.tm-search-entry,
 searchentry.tm-search-entry {
     background-image: none;
     background-color: #1F2937;
@@ -460,6 +461,23 @@ searchentry.tm-search-entry {
     font-size: 13px;
 }
 
+entry.tm-search-entry > text,
+searchentry.tm-search-entry > text {
+    background-color: transparent;
+    color: #F9FAFB;
+}
+
+entry.tm-search-entry > text > placeholder,
+searchentry.tm-search-entry > text > placeholder {
+    color: #9CA3AF;
+}
+
+entry.tm-search-entry > image,
+searchentry.tm-search-entry > image {
+    color: #9CA3AF;
+}
+
+entry.tm-search-entry:focus-within,
 searchentry.tm-search-entry:focus-within {
     border-color: #38BDF8;
 }
@@ -570,6 +588,10 @@ button.btn-danger {
     font-size: 13px;
     font-weight: 500;
     transition: background-color 100ms ease-out, color 100ms ease-out;
+}
+
+button.btn-danger label {
+    color: inherit;
 }
 
 button.btn-danger:hover {

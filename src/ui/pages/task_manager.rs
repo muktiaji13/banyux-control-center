@@ -41,6 +41,7 @@ struct MutableState {
     query: TaskManagerQuery,
     displayed_pids: Vec<u32>,
     selected_pid: Option<u32>,
+    action_feedback: Option<String>,
 }
 
 struct TaskManagerInner {
@@ -173,6 +174,17 @@ impl TaskManagerPage {
         hdr_state_lbl.set_xalign(0.0);
         hdr_state_lbl.set_width_request(COL_STATE_WIDTH);
 
+        let pid_sg = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        let user_sg = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        let cpu_sg = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        let mem_sg = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        let state_sg = gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal);
+        pid_sg.add_widget(&hdr_pid_btn);
+        user_sg.add_widget(&hdr_user_lbl);
+        cpu_sg.add_widget(&hdr_cpu_btn);
+        mem_sg.add_widget(&hdr_mem_btn);
+        state_sg.add_widget(&hdr_state_lbl);
+
         header_row.append(&hdr_name_btn);
         header_row.append(&hdr_pid_btn);
         header_row.append(&hdr_user_lbl);
@@ -196,7 +208,7 @@ impl TaskManagerPage {
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
             .propagate_natural_height(false)
-            .min_content_height(456)
+            .min_content_height(420)
             .hexpand(true)
             .vexpand(true)
             .child(&list_view)
@@ -297,7 +309,6 @@ impl TaskManagerPage {
         end_btn_content.set_halign(gtk4::Align::Center);
         end_btn_content.append(&icon_image(IconName::Warning, IconTone::Danger, 16));
         let end_btn_lbl = gtk4::Label::new(Some("End Process (SIGTERM)"));
-        end_btn_lbl.add_css_class("label-lg");
         end_btn_content.append(&end_btn_lbl);
 
         let end_proc_btn = gtk4::Button::new();
@@ -350,6 +361,7 @@ impl TaskManagerPage {
                 query: TaskManagerQuery::default(),
                 displayed_pids: Vec::new(),
                 selected_pid: None,
+                action_feedback: None,
             }),
             syncing_model: Cell::new(false),
             syncing_search: Cell::new(false),
@@ -358,7 +370,15 @@ impl TaskManagerPage {
             on_manual_refresh,
         });
 
-        wire_factory(&factory, Rc::downgrade(&inner));
+        wire_factory(
+            &factory,
+            Rc::downgrade(&inner),
+            pid_sg,
+            user_sg,
+            cpu_sg,
+            mem_sg,
+            state_sg,
+        );
         wire_controls(
             &inner,
             &search_entry,
@@ -398,7 +418,11 @@ impl TaskManagerPage {
             self.inner.search_entry.set_text(text);
             self.inner.syncing_search.set(false);
         }
-        self.inner.state.borrow_mut().query.search = text.to_string();
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.query.search = text.to_string();
+            st.action_feedback = None;
+        }
         self.inner.recompute_view(true);
     }
 
@@ -422,8 +446,30 @@ impl TaskManagerPage {
         self.inner.state.borrow().selected_pid
     }
 
+    pub fn visual_selected_pid(&self) -> Option<u32> {
+        self.inner
+            .selection
+            .selected_item()
+            .and_downcast::<gtk4::StringObject>()
+            .and_then(|s| s.string().parse::<u32>().ok())
+    }
+
+    pub fn unselect_all(&self) {
+        self.inner
+            .selection
+            .set_selected(gtk4::INVALID_LIST_POSITION);
+    }
+
+    pub fn terminate_selected_for_proc_root(&self, proc_root: &Path) -> Option<String> {
+        self.inner.execute_terminate_selected(proc_root)
+    }
+
     pub fn inspector_title(&self) -> String {
         self.inner.insp_name_lbl.text().to_string()
+    }
+
+    pub fn inspector_feedback_text(&self) -> String {
+        self.inner.insp_feedback_lbl.text().to_string()
     }
 }
 
@@ -443,7 +489,11 @@ impl TaskManagerInner {
     }
 
     fn apply_scope(&self, scope: ProcessScope) {
-        self.state.borrow_mut().query.scope = scope;
+        {
+            let mut st = self.state.borrow_mut();
+            st.query.scope = scope;
+            st.action_feedback = None;
+        }
         match scope {
             ProcessScope::AllSystem => {
                 self.tab_all_btn.add_css_class("active");
@@ -561,6 +611,15 @@ impl TaskManagerInner {
 
         if same_order && self.string_list.n_items() as usize == next_pids.len() {
             self.refresh_bound_rows_in_place();
+            let desired_pos = next_selected
+                .and_then(|sel_pid| next_pids.iter().position(|&p| p == sel_pid))
+                .map(|p| p as u32)
+                .unwrap_or(gtk4::INVALID_LIST_POSITION);
+            if self.selection.selected() != desired_pos {
+                self.syncing_model.set(true);
+                self.selection.set_selected(desired_pos);
+                self.syncing_model.set(false);
+            }
         } else {
             let vadj = self.table_scroll.vadjustment();
             let saved_scroll = vadj.value();
@@ -617,15 +676,16 @@ impl TaskManagerInner {
     }
 
     fn update_inspector(&self) {
-        let selected_entry = {
+        let (selected_entry, feedback_override) = {
             let st = self.state.borrow();
-            match (st.snapshot.as_ref(), st.selected_pid) {
+            let entry = match (st.snapshot.as_ref(), st.selected_pid) {
                 (Some(snap), Some(pid)) => st
                     .by_pid
                     .get(&pid)
                     .map(|&idx| (snap.cpu_calibrated, snap.processes[idx].clone())),
                 _ => None,
-            }
+            };
+            (entry, st.action_feedback.clone())
         };
 
         let Some((cpu_calibrated, proc_entry)) = selected_entry else {
@@ -645,8 +705,12 @@ impl TaskManagerInner {
                 lbl.set_text("—");
             }
             self.insp_cmd_val.set_tooltip_text(None);
-            self.insp_feedback_lbl
-                .set_text("Select a user-owned process to inspect or end.");
+            if let Some(msg) = feedback_override {
+                self.insp_feedback_lbl.set_text(&msg);
+            } else {
+                self.insp_feedback_lbl
+                    .set_text("Select a user-owned process to inspect or end.");
+            }
             self.end_proc_btn.set_sensitive(false);
             return;
         };
@@ -688,15 +752,53 @@ impl TaskManagerInner {
         match check_termination_eligibility(&proc_entry, self.current_uid, self.self_pid) {
             Ok(()) => {
                 self.end_proc_btn.set_sensitive(true);
-                self.insp_feedback_lbl.set_text(
-                    "Eligible for graceful SIGTERM (confirmation required before signaling).",
-                );
+                if let Some(msg) = feedback_override {
+                    self.insp_feedback_lbl.set_text(&msg);
+                } else {
+                    self.insp_feedback_lbl.set_text(
+                        "Eligible for graceful SIGTERM (confirmation required before signaling).",
+                    );
+                }
             }
             Err(reason) => {
                 self.end_proc_btn.set_sensitive(false);
-                self.insp_feedback_lbl.set_text(reason.message());
+                if let Some(msg) = feedback_override {
+                    self.insp_feedback_lbl.set_text(&msg);
+                } else {
+                    self.insp_feedback_lbl.set_text(reason.message());
+                }
             }
         }
+    }
+
+    fn execute_terminate_selected(self: &Rc<Self>, proc_root: &Path) -> Option<String> {
+        let target = {
+            let st = self.state.borrow();
+            match (st.snapshot.as_ref(), st.selected_pid) {
+                (Some(snap), Some(pid)) => st.by_pid.get(&pid).map(|&i| snap.processes[i].clone()),
+                _ => None,
+            }
+        }?;
+
+        let outcome =
+            terminate_process_sigterm(proc_root, &target, self.current_uid, self.self_pid);
+        let msg = outcome.message(target.pid, &target.name);
+        self.state.borrow_mut().action_feedback = Some(msg.clone());
+        self.insp_feedback_lbl.set_text(&msg);
+
+        if matches!(
+            outcome,
+            TerminateOutcome::Sent | TerminateOutcome::AlreadyExited
+        ) {
+            (self.on_manual_refresh)();
+            let inner_delayed = Rc::downgrade(self);
+            glib::timeout_add_local_once(Duration::from_millis(220), move || {
+                if let Some(rc) = inner_delayed.upgrade() {
+                    (rc.on_manual_refresh)();
+                }
+            });
+        }
+        Some(msg)
     }
 
     fn prompt_confirm_terminate(self: &Rc<Self>) {
@@ -811,29 +913,8 @@ impl TaskManagerInner {
             if let Some(d) = dlg_confirm.upgrade() {
                 d.close();
             }
-            let Some(inner) = inner_weak.upgrade() else {
-                return;
-            };
-            let outcome = terminate_process_sigterm(
-                Path::new("/proc"),
-                &proc_entry,
-                inner.current_uid,
-                inner.self_pid,
-            );
-            let msg = outcome.message(proc_entry.pid, &proc_entry.name);
-            inner.insp_feedback_lbl.set_text(&msg);
-
-            if matches!(
-                outcome,
-                TerminateOutcome::Sent | TerminateOutcome::AlreadyExited
-            ) {
-                (inner.on_manual_refresh)();
-                let inner_delayed = Rc::downgrade(&inner);
-                glib::timeout_add_local_once(Duration::from_millis(220), move || {
-                    if let Some(rc) = inner_delayed.upgrade() {
-                        (rc.on_manual_refresh)();
-                    }
-                });
+            if let Some(inner) = inner_weak.upgrade() {
+                let _ = inner.execute_terminate_selected(Path::new("/proc"));
             }
         });
 
@@ -841,7 +922,15 @@ impl TaskManagerInner {
     }
 }
 
-fn wire_factory(factory: &gtk4::SignalListItemFactory, inner_weak: Weak<TaskManagerInner>) {
+fn wire_factory(
+    factory: &gtk4::SignalListItemFactory,
+    inner_weak: Weak<TaskManagerInner>,
+    pid_sg: gtk4::SizeGroup,
+    user_sg: gtk4::SizeGroup,
+    cpu_sg: gtk4::SizeGroup,
+    mem_sg: gtk4::SizeGroup,
+    state_sg: gtk4::SizeGroup,
+) {
     let weak_setup = inner_weak.clone();
     factory.connect_setup(move |_, obj| {
         let Some(list_item) = obj.downcast_ref::<gtk4::ListItem>() else {
@@ -867,6 +956,7 @@ fn wire_factory(factory: &gtk4::SignalListItemFactory, inner_weak: Weak<TaskMana
         user_lbl.add_css_class("body-sm-muted");
         user_lbl.set_xalign(0.0);
         user_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        user_lbl.set_max_width_chars(10);
         user_lbl.set_width_request(COL_USER_WIDTH);
 
         let cpu_lbl = gtk4::Label::new(None);
@@ -886,6 +976,12 @@ fn wire_factory(factory: &gtk4::SignalListItemFactory, inner_weak: Weak<TaskMana
         state_wrap.set_halign(gtk4::Align::Start);
         let state_badge = StatusBadge::new(BadgeTone::Muted, false, "Sleeping");
         state_wrap.append(state_badge.widget());
+
+        pid_sg.add_widget(&pid_lbl);
+        user_sg.add_widget(&user_lbl);
+        cpu_sg.add_widget(&cpu_lbl);
+        mem_sg.add_widget(&mem_lbl);
+        state_sg.add_widget(&state_wrap);
 
         row.append(&name_lbl);
         row.append(&pid_lbl);
@@ -977,7 +1073,11 @@ fn wire_controls(
         if rc.syncing_search.get() {
             return;
         }
-        rc.state.borrow_mut().query.search = entry.text().to_string();
+        {
+            let mut st = rc.state.borrow_mut();
+            st.query.search = entry.text().to_string();
+            st.action_feedback = None;
+        }
         rc.recompute_view(true);
     });
 
@@ -1021,7 +1121,13 @@ fn wire_controls(
             .selected_item()
             .and_downcast::<gtk4::StringObject>()
             .and_then(|s| s.string().parse::<u32>().ok());
-        rc.state.borrow_mut().selected_pid = next_pid;
+        {
+            let mut st = rc.state.borrow_mut();
+            if st.selected_pid != next_pid {
+                st.action_feedback = None;
+            }
+            st.selected_pid = next_pid;
+        }
         rc.update_inspector();
     });
 

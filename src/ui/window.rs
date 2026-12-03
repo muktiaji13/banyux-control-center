@@ -381,6 +381,9 @@ static CSS_INSTALLED: Once = Once::new();
 
 fn ensure_display_stylesheet() {
     CSS_INSTALLED.call_once(|| {
+        if let Some(settings) = gtk4::Settings::default() {
+            settings.set_gtk_application_prefer_dark_theme(true);
+        }
         if let Some(display) = gdk::Display::default() {
             let provider = load_css_provider();
             gtk4::style_context_add_provider_for_display(

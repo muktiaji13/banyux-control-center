@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
+use crate::config::MIN_CPU_SAMPLE_GAP_MS;
 use crate::system::current_time_hms;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const PF_KTHREAD: u64 = 0x0020_0000;
 
@@ -104,6 +105,7 @@ pub struct ProcessCollector {
     prev_global_ticks: Option<u64>,
     prev_sample_at: Option<Instant>,
     prev_proc_ticks: HashMap<ProcKey, u64>,
+    prev_proc_pcts: HashMap<ProcKey, f32>,
     scratch_buf: String,
 }
 
@@ -136,18 +138,16 @@ impl ProcessCollector {
             prev_global_ticks: None,
             prev_sample_at: None,
             prev_proc_ticks: HashMap::new(),
+            prev_proc_pcts: HashMap::new(),
             scratch_buf: String::with_capacity(512),
         }
-    }
-
-    pub fn proc_root(&self) -> &Path {
-        &self.proc_root
     }
 
     pub fn reset_baseline(&mut self) {
         self.prev_global_ticks = None;
         self.prev_sample_at = None;
         self.prev_proc_ticks.clear();
+        self.prev_proc_pcts.clear();
     }
 
     pub fn collect(&mut self) -> TaskManagerSnapshot {
@@ -157,21 +157,30 @@ impl ProcessCollector {
         let cur_global_ticks = self.read_global_cpu_ticks();
         let had_baseline = self.prev_sample_at.is_some() && !self.prev_proc_ticks.is_empty();
 
-        let capacity_ticks = match (
+        let (capacity_ticks, advance_baseline) = match (
             self.prev_global_ticks,
             cur_global_ticks,
             self.prev_sample_at,
         ) {
-            (Some(prev_g), Some(cur_g), _) if cur_g > prev_g => Some((cur_g - prev_g) as f64),
-            (_, _, Some(prev_at)) => {
-                let secs = now.duration_since(prev_at).as_secs_f64();
-                let denom = secs * (self.clk_tck as f64) * (self.logical_cores as f64);
-                (denom > 0.0).then_some(denom)
+            (_, _, None) => (None, true),
+            (Some(prev_g), Some(cur_g), Some(_)) if cur_g > prev_g => {
+                (Some((cur_g - prev_g) as f64), true)
             }
-            _ => None,
+            (Some(_), Some(_), Some(_)) => (None, false),
+            (_, _, Some(prev_at)) => {
+                let elapsed = now.duration_since(prev_at);
+                if elapsed >= Duration::from_millis(MIN_CPU_SAMPLE_GAP_MS) {
+                    let denom =
+                        elapsed.as_secs_f64() * (self.clk_tck as f64) * (self.logical_cores as f64);
+                    ((denom > 0.0).then_some(denom), true)
+                } else {
+                    (None, false)
+                }
+            }
         };
 
         let mut next_proc_ticks = HashMap::with_capacity(self.prev_proc_ticks.len().max(128));
+        let mut next_proc_pcts = HashMap::with_capacity(self.prev_proc_pcts.len().max(128));
         let mut processes = Vec::with_capacity(self.prev_proc_ticks.len().max(128));
 
         if let Ok(entries) = fs::read_dir(&self.proc_root) {
@@ -188,7 +197,7 @@ impl ProcessCollector {
                 };
                 if pid == 0 {
                     continue;
-                }
+                };
 
                 let pid_dir = entry.path();
                 let Some(stat) = self.read_pid_stat(&pid_dir) else {
@@ -212,13 +221,18 @@ impl ProcessCollector {
                 };
                 next_proc_ticks.insert(key, stat.total_ticks);
 
-                let cpu_percent = match (capacity_ticks, self.prev_proc_ticks.get(&key)) {
-                    (Some(denom), Some(&prev_ticks)) if denom > 0.0 => {
-                        let delta = stat.total_ticks.saturating_sub(prev_ticks) as f64;
-                        ((delta / denom) * 100.0).clamp(0.0, 100.0) as f32
+                let cpu_percent = if !advance_baseline {
+                    self.prev_proc_pcts.get(&key).copied().unwrap_or(0.0)
+                } else {
+                    match (capacity_ticks, self.prev_proc_ticks.get(&key)) {
+                        (Some(denom), Some(&prev_ticks)) if denom > 0.0 => {
+                            let delta = stat.total_ticks.saturating_sub(prev_ticks) as f64;
+                            ((delta / denom) * 100.0).clamp(0.0, 100.0) as f32
+                        }
+                        _ => 0.0,
                     }
-                    _ => 0.0,
                 };
+                next_proc_pcts.insert(key, cpu_percent);
 
                 processes.push(ProcessEntry {
                     pid: stat.pid,
@@ -238,14 +252,20 @@ impl ProcessCollector {
             }
         }
 
-        self.prev_global_ticks = cur_global_ticks;
-        self.prev_sample_at = Some(now);
-        self.prev_proc_ticks = next_proc_ticks;
+        let cpu_calibrated = if advance_baseline {
+            self.prev_global_ticks = cur_global_ticks;
+            self.prev_sample_at = Some(now);
+            self.prev_proc_ticks = next_proc_ticks;
+            self.prev_proc_pcts = next_proc_pcts;
+            had_baseline && capacity_ticks.is_some()
+        } else {
+            !self.prev_proc_pcts.is_empty()
+        };
 
         let total_processes = processes.len();
         TaskManagerSnapshot {
             sampled_time_hms: current_time_hms(),
-            cpu_calibrated: had_baseline && capacity_ticks.is_some(),
+            cpu_calibrated,
             total_processes,
             processes,
         }
@@ -780,6 +800,12 @@ pub fn terminate_process_sigterm(
     if live_stat.is_kernel_thread {
         return TerminateOutcome::Denied(TerminateDenyReason::KernelThread);
     }
+    if PROTECTED_DAEMON_NAMES
+        .iter()
+        .any(|d| live_stat.name.eq_ignore_ascii_case(d))
+    {
+        return TerminateOutcome::Denied(TerminateDenyReason::ProtectedSystemDaemon);
+    }
 
     // SAFETY: pid_i32 > 2 is verified above as a live user-owned non-kernel process matching starttime.
     let rc = unsafe { libc::kill(pid_i32, libc::SIGTERM) };
@@ -1198,5 +1224,77 @@ mod tests {
             terminate_process_sigterm(Path::new("/proc"), &target, my_uid, self_pid),
             TerminateOutcome::AlreadyExited
         );
+
+        // TOCTOU execve into protected daemon name (same pid + starttime_ticks) must be denied
+        let fake_proc = std::env::temp_dir().join(format!("banyux_execve_toctou_{self_pid}"));
+        let _ = fs::remove_dir_all(&fake_proc);
+        fs::create_dir_all(fake_proc.join("555")).unwrap();
+        fs::write(
+            fake_proc.join("555/stat"),
+            "555 (dbus-daemon) S 1 555 555 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 1555 0 128\n",
+        )
+        .unwrap();
+        let pre_exec_entry = sample_entry(555, "harmless-app", Some(my_uid), 0.1, 4096, false);
+        assert_eq!(
+            terminate_process_sigterm(&fake_proc, &pre_exec_entry, my_uid, self_pid),
+            TerminateOutcome::Denied(TerminateDenyReason::ProtectedSystemDaemon)
+        );
+        let _ = fs::remove_dir_all(&fake_proc);
+    }
+
+    #[test]
+    fn sub_jiffy_collect_with_unchanged_proc_stat_preserves_cpu_percent_without_spike() {
+        let dir = std::env::temp_dir().join(format!("banyux_subjiffy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let proc_root = dir.join("proc");
+        fs::create_dir_all(proc_root.join("101")).unwrap();
+        let passwd_path = dir.join("passwd");
+        fs::write(&passwd_path, "").unwrap();
+
+        fs::write(proc_root.join("stat"), "cpu  1000 0 200 8800 0 0 0 0 0 0\n").unwrap();
+        fs::write(
+            proc_root.join("101/stat"),
+            "101 (app) R 1 101 101 0 -1 0 0 0 0 0 100 50 0 0 20 0 1 0 5000 0 256\n",
+        )
+        .unwrap();
+
+        let mut collector = ProcessCollector::with_paths(proc_root.clone(), passwd_path);
+        let _s1 = collector.collect();
+
+        // Normal 1000-tick interval: +90 proc ticks -> 9.0%
+        fs::write(proc_root.join("stat"), "cpu  1600 0 400 9000 0 0 0 0 0 0\n").unwrap();
+        fs::write(
+            proc_root.join("101/stat"),
+            "101 (app) R 1 101 101 0 -1 0 0 0 0 0 160 80 0 0 20 0 1 0 5000 0 256\n",
+        )
+        .unwrap();
+        let s2 = collector.collect();
+        assert!((s2.processes[0].cpu_percent - 9.0).abs() < 0.05);
+
+        // Immediate rapid refresh where /proc/stat ticks have NOT incremented yet (11000 == 11000)
+        // Even if pid stat gained 1 tick, it must preserve 9.0% rather than spiking to 100% via wall-clock fallback
+        fs::write(
+            proc_root.join("101/stat"),
+            "101 (app) R 1 101 101 0 -1 0 0 0 0 0 161 80 0 0 20 0 1 0 5000 0 256\n",
+        )
+        .unwrap();
+        let s3 = collector.collect();
+        assert!(
+            (s3.processes[0].cpu_percent - 9.0).abs() < 0.05,
+            "expected preserved 9.0% on sub-jiffy refresh, got {}",
+            s3.processes[0].cpu_percent
+        );
+
+        // Next full 1000-tick interval (12000 vs 11000, 290 vs 240 -> 5.0%) remains accurate!
+        fs::write(proc_root.join("stat"), "cpu  2100 0 400 9500 0 0 0 0 0 0\n").unwrap();
+        fs::write(
+            proc_root.join("101/stat"),
+            "101 (app) R 1 101 101 0 -1 0 0 0 0 0 210 80 0 0 20 0 1 0 5000 0 256\n",
+        )
+        .unwrap();
+        let s4 = collector.collect();
+        assert!((s4.processes[0].cpu_percent - 5.0).abs() < 0.05);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -232,10 +232,26 @@ fn verify_task_manager_page_sorting_filtering_and_inspector() {
             mk(4821, "firefox-bin", my_uid, 6.1, 1240 * 1024 * 1024, false),
         ],
     };
-    page.apply_snapshot(snap2);
+    page.apply_snapshot(snap2.clone());
     assert_eq!(page.displayed_pids(), vec![2148, 4821]);
     assert_eq!(page.selected_pid(), Some(4821));
     assert_eq!(page.inspector_title(), "firefox-bin");
+
+    // Manual unselection followed by a same-order refresh re-synchronizes ListView visual selection
+    page.unselect_all();
+    assert_eq!(page.visual_selected_pid(), None);
+    page.apply_snapshot(snap2.clone());
+    assert_eq!(page.selected_pid(), Some(2148));
+    assert_eq!(page.visual_selected_pid(), Some(2148));
+
+    // Termination outcome feedback persists across automatic snapshot refreshes until user changes selection
+    let outcome_msg =
+        page.terminate_selected_for_proc_root(std::path::Path::new("/nonexistent_proc"));
+    assert!(outcome_msg.is_some());
+    let expected_msg = outcome_msg.unwrap();
+    assert!(expected_msg.contains("already exited"));
+    page.apply_snapshot(snap2);
+    assert_eq!(page.inspector_feedback_text(), expected_msg);
 }
 
 fn verify_dashboard_and_page_scoped_timers() {
