@@ -987,5 +987,64 @@ button.sc-audit-btn:hover {
     background-color: #273449;
 }
 
+/* Stage 8: Backup & Recovery Controls, Path Pills & Conflict Policy Cards */
+.br-control-card {
+    padding: 8px 12px;
+}
+
+.br-path-pill {
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 5px;
+    padding: 4px 8px;
+}
+
+.br-danger-box {
+    background-color: #450A0A;
+    border: 1px solid #EF4444;
+    border-radius: 6px;
+    padding: 8px 10px;
+}
+
+.br-danger-text {
+    color: #FECACA;
+    font-size: 12px;
+}
+
+.br-info-box {
+    background-color: #0C2D48;
+    border: 1px solid #0284C7;
+    border-radius: 6px;
+    padding: 8px 10px;
+}
+
+.br-info-text {
+    color: #C4E7FF;
+    font-size: 12px;
+}
+
+button.br-policy-btn {
+    background-image: none;
+    background-color: #111827;
+    color: #E5E7EB;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 7px 10px;
+    box-shadow: none;
+    transition: background-color 100ms ease-out, border-color 100ms ease-out;
+}
+
+button.br-policy-btn:hover {
+    background-color: #1E293B;
+    border-color: #38BDF8;
+}
+
+button.br-policy-btn.active {
+    background-color: #00354A;
+    border-color: #38BDF8;
+    color: #F9FAFB;
+}
+
+
 
 

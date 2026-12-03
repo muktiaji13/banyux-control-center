@@ -37,8 +37,9 @@ fn main() {
     verify_network_monitor_interfaces_selection_fallback_chart_and_controls();
     verify_startup_manager_filtering_inspector_actions_and_virtualization();
     verify_system_care_categories_inspector_confirmation_and_audit();
+    verify_backup_recovery_page_modals_conflict_policies_and_lifecycle();
     verify_dashboard_and_page_scoped_timers();
-    println!("gtk_lifecycle: all Stage 0–7 GTK4 UI, virtualization, and lifecycle checks ok");
+    println!("gtk_lifecycle: all Stage 0–8 GTK4 UI, virtualization, and lifecycle checks ok");
 }
 
 fn verify_stylesheet_and_icons() {
@@ -77,8 +78,8 @@ fn verify_sidebar_and_placeholders() {
     sidebar.set_active(PageId::Settings);
     sidebar.set_active(PageId::Dashboard);
 
-    let placeholders = [backup_recovery::build_page(), settings::build_page()];
-    assert_eq!(placeholders.len(), 2);
+    let placeholders = [settings::build_page()];
+    assert_eq!(placeholders.len(), 1);
 }
 
 fn verify_device_health_page_in_place_updates() {
@@ -1793,6 +1794,12 @@ fn verify_dashboard_and_page_scoped_timers() {
     assert_eq!(shell.active_timer_count(), 0);
     assert!(!shell.is_system_care_worker_spawned());
 
+    // Switching to BackupRecovery keeps 0 periodic timers and 0 idle worker threads
+    shell.navigate_to(PageId::BackupRecovery);
+    assert_eq!(shell.active_page(), PageId::BackupRecovery);
+    assert_eq!(shell.active_timer_count(), 0);
+    assert!(!shell.is_backup_recovery_worker_spawned());
+
     // Re-entering DeviceHealth restarts warmup + periodic timers cleanly
     shell.navigate_to(PageId::DeviceHealth);
     assert_eq!(shell.active_timer_count(), 2);
@@ -1804,19 +1811,385 @@ fn verify_dashboard_and_page_scoped_timers() {
     assert_eq!(shell.active_timer_count(), 0);
     assert!(!shell.is_startup_worker_spawned());
     assert!(!shell.is_system_care_worker_spawned());
+    assert!(!shell.is_backup_recovery_worker_spawned());
 
-    // Dropping BanyuxShell after visiting TaskManager, StorageAnalyzer, NetworkMonitor, StartupManager, and SystemCare without explicit shutdown() must release GtkStack
+    // Dropping BanyuxShell after visiting all Stage 0–8 modules without explicit shutdown() must release GtkStack
     let leak_probe_shell = BanyuxShell::new(AppConfig::default());
     leak_probe_shell.navigate_to(PageId::TaskManager);
     leak_probe_shell.navigate_to(PageId::StorageAnalyzer);
     leak_probe_shell.navigate_to(PageId::NetworkMonitor);
     leak_probe_shell.navigate_to(PageId::StartupManager);
     leak_probe_shell.navigate_to(PageId::SystemCare);
+    leak_probe_shell.navigate_to(PageId::BackupRecovery);
     let weak_stack = leak_probe_shell.debug_weak_stack();
     drop(leak_probe_shell);
     while ctx.iteration(false) {}
     assert!(
         weak_stack.upgrade().is_none(),
         "GtkStack leaked due to strong reference cycle in BanyuxShell"
+    );
+}
+
+fn verify_backup_recovery_page_modals_conflict_policies_and_lifecycle() {
+    use banyux_control_center::system::backup_recovery::{
+        BackupExclusionBreakdown, BackupHistoryRecord, BackupJobCompletion, BackupOpStatus,
+        BackupPreviewItem, BackupProgressInfo, BackupProgressPhase, BackupSnapshotSummary,
+        IntegrityStatus, OperationKind, RestoreConflictItem, RestoreConflictPolicy, RestorePreview,
+        RestoreRunOutcome, SnapshotConsistency, SourceBackupPreview, VerificationReport,
+    };
+    use banyux_control_center::ui::pages::backup_recovery::{BackupPageCallbacks, BackupViewTab};
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    let refresh_calls = Rc::new(Cell::new(0usize));
+    let src_prev_calls = Rc::new(Cell::new(0usize));
+    let backup_confirmed: Rc<RefCell<Option<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(None));
+    let verify_confirmed: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+    let rst_prev_calls = Rc::new(Cell::new(0usize));
+    let restore_confirmed: Rc<RefCell<Option<(PathBuf, PathBuf, RestoreConflictPolicy)>>> =
+        Rc::new(RefCell::new(None));
+    let cancel_calls = Rc::new(Cell::new(0usize));
+
+    let ref_c = refresh_calls.clone();
+    let sp_c = src_prev_calls.clone();
+    let bk_c = backup_confirmed.clone();
+    let vf_c = verify_confirmed.clone();
+    let rp_c = rst_prev_calls.clone();
+    let rs_c = restore_confirmed.clone();
+    let cn_c = cancel_calls.clone();
+
+    let page = backup_recovery::BackupRecoveryPage::new(BackupPageCallbacks {
+        on_refresh_destination: Rc::new(move |_| ref_c.set(ref_c.get() + 1)),
+        on_request_source_preview: Rc::new(move |_, _| sp_c.set(sp_c.get() + 1)),
+        on_confirm_backup: Rc::new(move |s, d| *bk_c.borrow_mut() = Some((s, d))),
+        on_request_verify: Rc::new(move |b| *vf_c.borrow_mut() = Some(b)),
+        on_request_restore_preview: Rc::new(move |_, _| rp_c.set(rp_c.get() + 1)),
+        on_confirm_restore: Rc::new(move |b, t, pol| *rs_c.borrow_mut() = Some((b, t, pol))),
+        on_cancel_active: Rc::new(move || cn_c.set(cn_c.get() + 1)),
+    });
+
+    // Empty initial state: no one-click actions enabled before selecting folders/snapshots
+    assert_eq!(page.snapshot_row_count(), 0);
+    assert_eq!(page.history_row_count(), 0);
+    assert!(!page.is_preview_backup_enabled());
+    assert!(!page.is_verify_enabled());
+    assert!(!page.is_restore_enabled());
+    assert!(!page.is_cancel_enabled());
+
+    let src = PathBuf::from("/tmp/banyux_ui_src");
+    let dst = PathBuf::from("/tmp/banyux_ui_dst");
+    let rst = PathBuf::from("/tmp/banyux_ui_rst");
+
+    page.set_source_path(src.clone());
+    assert!(!page.is_preview_backup_enabled());
+    page.set_destination_path(dst.clone());
+    assert_eq!(refresh_calls.get(), 1);
+    assert!(page.is_preview_backup_enabled());
+
+    // Clicking Preview & Back Up requests read-only preview — NEVER starts backup directly!
+    page.trigger_backup_preview_for_test();
+    assert_eq!(src_prev_calls.get(), 1);
+    assert!(backup_confirmed.borrow().is_none());
+    assert!(page.is_cancel_enabled());
+    // Changing source folder mid-preview immediately cancels the stale preview!
+    page.set_source_path(src.clone());
+    assert_eq!(cancel_calls.get(), 1);
+    assert!(!page.is_cancel_enabled());
+
+    let mk_snapshots = |count: usize| -> Vec<BackupSnapshotSummary> {
+        (0..count)
+            .map(|i| {
+                let integrity = match i % 4 {
+                    0 => IntegrityStatus::Unchecked,
+                    1 => IntegrityStatus::Verified,
+                    2 => IntegrityStatus::Failed,
+                    _ => IntegrityStatus::Incomplete,
+                };
+                BackupSnapshotSummary {
+                    snapshot_id: format!("banyux-backup-20261204-0500{i:02}-0001"),
+                    bundle_path: dst.join(format!("banyux-backup-20261204-0500{i:02}-0001")),
+                    created_unix_secs: 1_796_335_000 + i as i64,
+                    created_display: format!("2026-12-04 05:00:{i:02}"),
+                    source_name: "Documents".to_string(),
+                    source_display: "~/Documents".to_string(),
+                    dir_count: 4,
+                    file_count: 42 + i as u64,
+                    total_bytes: 2 * 1024 * 1024 + (i as u64 * 4096),
+                    excluded_count: 1,
+                    consistency: SnapshotConsistency::Exact,
+                    integrity,
+                    status_note: "Manifest SHA-256 seal valid.".to_string(),
+                    issues: if integrity == IntegrityStatus::Failed {
+                        vec!["SHA-256 checksum mismatch on report.pdf".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            })
+            .collect()
+    };
+
+    page.apply_destination_listing(
+        dst.clone(),
+        40 * 1024 * 1024 * 1024,
+        Ok(mk_snapshots(4)),
+        "05:30:00",
+    );
+    assert_eq!(page.snapshot_row_count(), 4);
+    assert!(page.is_verify_enabled());
+    // Restore remains disabled until restore target folder is chosen AND selected snapshot is valid!
+    assert!(!page.is_restore_enabled());
+
+    page.set_restore_target_path(rst.clone());
+    assert!(page.select_snapshot_by_id("banyux-backup-20261204-050000-0001"));
+    assert_eq!(page.inspector_integrity_text(), "Unchecked");
+    assert!(page.is_restore_enabled());
+
+    // Corrupt/Failed or Incomplete snapshots block Restore button while still allowing Verify Integrity!
+    assert!(page.select_snapshot_by_id("banyux-backup-20261204-050002-0001"));
+    assert_eq!(page.inspector_integrity_text(), "Failed");
+    assert!(page.is_verify_enabled());
+    assert!(!page.is_restore_enabled());
+
+    assert!(page.select_snapshot_by_id("banyux-backup-20261204-050003-0001"));
+    assert_eq!(page.inspector_integrity_text(), "Incomplete");
+    assert!(!page.is_restore_enabled());
+
+    // Select Verified snapshot: Verify dispatches, Restore Preview requests preview without immediate restore
+    assert!(page.select_snapshot_by_id("banyux-backup-20261204-050001-0001"));
+    assert_eq!(page.inspector_integrity_text(), "Verified");
+    assert!(page.is_restore_enabled());
+    page.trigger_verify_selected_for_test();
+    assert_eq!(
+        verify_confirmed.borrow().as_ref(),
+        Some(&dst.join("banyux-backup-20261204-050001-0001"))
+    );
+    page.trigger_restore_preview_for_test();
+    assert_eq!(rst_prev_calls.get(), 1);
+    assert!(restore_confirmed.borrow().is_none());
+    page.mark_previews_cancelled();
+
+    // Realize window at 1280x800 and verify Backup Preview, Restore Conflict Dialog, & Diagnostics modals
+    let ctx = glib::MainContext::default();
+    let host_win = gtk4::Window::builder()
+        .default_width(1280)
+        .default_height(800)
+        .child(page.widget())
+        .build();
+    host_win.present();
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+
+    let sample_src_preview = SourceBackupPreview {
+        source_canonical: src.clone(),
+        source_display: "~/Documents".to_string(),
+        dest_canonical: dst.clone(),
+        dest_display: "/media/user/USB/Backups".to_string(),
+        dir_count: 5,
+        file_count: 120,
+        total_bytes: 18 * 1024 * 1024,
+        dest_avail_bytes: 16 * 1024 * 1024 * 1024,
+        required_bytes_with_headroom: 82 * 1024 * 1024,
+        has_sufficient_space: true,
+        has_fs_incompatibility: false,
+        compatibility_warnings: Vec::new(),
+        exclusions: BackupExclusionBreakdown {
+            symlinks_skipped: 2,
+            ..BackupExclusionBreakdown::default()
+        },
+        included_preview: vec![BackupPreviewItem {
+            rel_display: "thesis.pdf".to_string(),
+            bytes: 2 * 1024 * 1024,
+            note: "0o0644".to_string(),
+        }],
+        excluded_preview: vec![BackupPreviewItem {
+            rel_display: "latest_link".to_string(),
+            bytes: 0,
+            note: "Symbolic link skipped (never followed)".to_string(),
+        }],
+    };
+    let bk_modal = page.open_backup_preview_modal_for_test(&sample_src_preview);
+    let sample_rst_preview = RestorePreview {
+        snapshot_id: "banyux-backup-20261204-050001-0001".to_string(),
+        bundle_canonical: dst.join("banyux-backup-20261204-050001-0001"),
+        target_canonical: rst.clone(),
+        target_display: "~/Restored".to_string(),
+        new_subfolder_name: "restored-banyux-backup-20261204-050001-0001".to_string(),
+        consistency: SnapshotConsistency::UncertainModified,
+        total_dirs: 5,
+        total_files: 120,
+        missing_dirs: 3,
+        existing_dirs: 2,
+        missing_files: 115,
+        existing_file_conflicts: 5,
+        type_collisions: 0,
+        bytes_needed_for_missing: 16 * 1024 * 1024,
+        bytes_needed_full: 18 * 1024 * 1024,
+        target_avail_bytes: 16 * 1024 * 1024 * 1024,
+        has_space_for_missing: true,
+        has_space_for_new_dir: true,
+        allow_in_place_policies: true,
+        in_place_policy_reason: None,
+        conflict_preview: vec![RestoreConflictItem {
+            rel_display: "notes.md".to_string(),
+            bytes: 4096,
+            reason: "Existing file in target (never overwritten)".to_string(),
+        }],
+    };
+    let rst_modal = page.open_restore_preview_modal_for_test(&sample_rst_preview);
+    let diag_modal = page.open_diagnostics_modal_for_test();
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    for m in [&bk_modal, &rst_modal, &diag_modal] {
+        assert!(m.is_visible());
+        assert_eq!(m.transient_for().as_ref(), Some(&host_win));
+        m.close();
+    }
+
+    // Explicit confirmation helpers dispatch exact requests
+    page.confirm_backup_for_test();
+    assert_eq!(*backup_confirmed.borrow(), Some((src.clone(), dst.clone())));
+    page.confirm_restore_for_test(RestoreConflictPolicy::RestoreIntoNewDirectory);
+    assert_eq!(
+        *restore_confirmed.borrow(),
+        Some((
+            dst.join("banyux-backup-20261204-050001-0001"),
+            rst.clone(),
+            RestoreConflictPolicy::RestoreIntoNewDirectory
+        ))
+    );
+
+    // Job progress, Cancel sensitivity, PartialFailure completion, and History tab
+    page.mark_job_started(BackupProgressPhase::Restoring, "Restoring snapshot…");
+    assert!(page.is_cancel_enabled());
+    page.apply_job_progress(BackupProgressInfo {
+        phase: BackupProgressPhase::Restoring,
+        files_done: 60,
+        files_total: Some(120),
+        bytes_done: 9 * 1024 * 1024,
+        bytes_total: Some(18 * 1024 * 1024),
+        current_item: "docs/chapter1.md".to_string(),
+    });
+    page.mark_cancelling();
+    assert!(!page.is_cancel_enabled());
+
+    let partial_completion = BackupJobCompletion {
+        epoch: 9,
+        history: BackupHistoryRecord {
+            timestamp_hms: "05:31:00".to_string(),
+            kind: OperationKind::Restore,
+            status: BackupOpStatus::PartialFailure,
+            snapshot_id: "banyux-backup-20261204-050001-0001".to_string(),
+            target_display: "~/Restored".to_string(),
+            items_succeeded: 118,
+            items_skipped: 1,
+            items_failed: 1,
+            bytes_processed: 17 * 1024 * 1024,
+            duration_ms: 145,
+            summary_message: "Partial failure restoring: 1 corrupt file discarded.".to_string(),
+            diagnostics: vec!["SHA-256 mismatch on corrupt.bin".to_string()],
+        },
+        backup: None,
+        verify: Some(VerificationReport {
+            snapshot_id: "banyux-backup-20261204-050001-0001".to_string(),
+            bundle_path: dst.join("banyux-backup-20261204-050001-0001"),
+            status: IntegrityStatus::Failed,
+            consistency: Some(SnapshotConsistency::Exact),
+            dirs_verified: 5,
+            files_verified: 119,
+            bytes_verified: 17 * 1024 * 1024,
+            duration_ms: 40,
+            summary_message: "1 file failed SHA-256 check".to_string(),
+            issues: vec!["SHA-256 mismatch on corrupt.bin".to_string()],
+        }),
+        restore: Some(RestoreRunOutcome {
+            status: BackupOpStatus::PartialFailure,
+            snapshot_id: "banyux-backup-20261204-050001-0001".to_string(),
+            effective_target_path: Some(rst.clone()),
+            policy: RestoreConflictPolicy::SkipExisting,
+            dirs_restored: 5,
+            files_restored: 118,
+            bytes_restored: 17 * 1024 * 1024,
+            files_skipped_conflict: 1,
+            failed_items: 1,
+            duration_ms: 145,
+            summary_message: "Partial failure restoring: 1 corrupt file discarded.".to_string(),
+            skipped_paths: vec!["notes.md".to_string()],
+            warnings_and_errors: vec!["SHA-256 mismatch on corrupt.bin".to_string()],
+        }),
+    };
+    page.apply_job_completed(partial_completion, "05:31:00");
+    assert_eq!(page.history_row_count(), 1);
+    assert_eq!(page.status_badge_text(), "Partial Failure");
+    page.set_active_view_tab(BackupViewTab::History);
+    page.set_active_view_tab(BackupViewTab::Snapshots);
+
+    // 1280x800 realized UI refresh latency (< 25 ms)
+    let snaps_24 = mk_snapshots(24);
+    page.apply_destination_listing(
+        dst.clone(),
+        40 * 1024 * 1024 * 1024,
+        Ok(snaps_24.clone()),
+        "05:32:00",
+    );
+    for _ in 0..6 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    let t_800 = Instant::now();
+    page.apply_destination_listing(
+        dst.clone(),
+        39 * 1024 * 1024 * 1024,
+        Ok(snaps_24.clone()),
+        "05:32:05",
+    );
+    let ms_800 = t_800.elapsed().as_secs_f64() * 1000.0;
+    host_win.close();
+    assert!(
+        ms_800 < 25.0,
+        "1280x800 BackupRecoveryPage refresh took {ms_800:.2} ms (must be < 25 ms)"
+    );
+
+    // 1280x720 realized UI refresh latency (< 25 ms)
+    let page_720 = backup_recovery::BackupRecoveryPage::new(BackupPageCallbacks {
+        on_refresh_destination: Rc::new(|_| {}),
+        on_request_source_preview: Rc::new(|_, _| {}),
+        on_confirm_backup: Rc::new(|_, _| {}),
+        on_request_verify: Rc::new(|_| {}),
+        on_request_restore_preview: Rc::new(|_, _| {}),
+        on_confirm_restore: Rc::new(|_, _, _| {}),
+        on_cancel_active: Rc::new(|| {}),
+    });
+    let win_720 = gtk4::Window::builder()
+        .default_width(1280)
+        .default_height(720)
+        .child(page_720.widget())
+        .build();
+    win_720.present();
+    page_720.apply_destination_listing(
+        dst.clone(),
+        40 * 1024 * 1024 * 1024,
+        Ok(snaps_24.clone()),
+        "05:32:00",
+    );
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    let t_720 = Instant::now();
+    page_720.apply_destination_listing(dst, 38 * 1024 * 1024 * 1024, Ok(snaps_24), "05:32:10");
+    let ms_720 = t_720.elapsed().as_secs_f64() * 1000.0;
+    win_720.close();
+    assert!(
+        ms_720 < 25.0,
+        "1280x720 BackupRecoveryPage refresh took {ms_720:.2} ms (must be < 25 ms)"
     );
 }

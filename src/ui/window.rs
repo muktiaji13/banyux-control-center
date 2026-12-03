@@ -2,6 +2,10 @@
 // Copyright (C) 2026 Mukutist
 
 use crate::config::{AppConfig, HealthThresholds, APP_NAME, CPU_WARMUP_MS};
+use crate::system::backup_recovery::{
+    BackupJobCompletion, BackupProgressPhase, BackupRecoveryWorker, BackupWorkerEvent,
+    RestoreConflictPolicy,
+};
 use crate::system::current_time_hms;
 use crate::system::host::{collect_host_summary, HostSummary};
 use crate::system::network_monitor::{NetworkMonitorSnapshot, NetworkMonitorWorker};
@@ -12,9 +16,14 @@ use crate::system::storage_scan::{ScanOptions, ScanWorkerEvent, StorageScanWorke
 use crate::system::system_care::{CareCategoryId, SystemCareWorker, SystemCareWorkerEvent};
 use crate::system::DashboardCollector;
 use crate::ui::pages::{
-    backup_recovery, dashboard::DashboardPage, device_health::DeviceHealthPage,
-    network_monitor::NetworkMonitorPage, settings, startup_manager::StartupManagerPage,
-    storage_analyzer::StorageAnalyzerPage, system_care::SystemCarePage,
+    backup_recovery::{BackupPageCallbacks, BackupRecoveryPage},
+    dashboard::DashboardPage,
+    device_health::DeviceHealthPage,
+    network_monitor::NetworkMonitorPage,
+    settings,
+    startup_manager::StartupManagerPage,
+    storage_analyzer::StorageAnalyzerPage,
+    system_care::SystemCarePage,
     task_manager::TaskManagerPage,
 };
 use crate::ui::sidebar::SidebarView;
@@ -69,6 +78,7 @@ struct LazyPageRegistry {
     net_worker: Rc<NetworkMonitorWorker>,
     startup_worker: Rc<StartupWorker>,
     system_care_worker: Rc<SystemCareWorker>,
+    backup_recovery_worker: Rc<BackupRecoveryWorker>,
     net_ctrl: Rc<RefCell<NetControlState>>,
     timers_weak: Weak<RefCell<ActiveTimers>>,
     stack_weak: glib::WeakRef<gtk4::Stack>,
@@ -78,6 +88,7 @@ struct LazyPageRegistry {
     network_monitor: Rc<RefCell<Option<NetworkMonitorPage>>>,
     startup_manager: Rc<RefCell<Option<StartupManagerPage>>>,
     system_care: Rc<RefCell<Option<SystemCarePage>>>,
+    backup_recovery: Rc<RefCell<Option<BackupRecoveryPage>>>,
     containers: HashMap<PageId, gtk4::Box>,
     built: HashMap<PageId, bool>,
 }
@@ -395,7 +406,137 @@ impl LazyPageRegistry {
                 slot_box.append(sc_page.widget());
                 *self.system_care.borrow_mut() = Some(sc_page);
             }
-            PageId::BackupRecovery => slot_box.append(&backup_recovery::build_page()),
+            PageId::BackupRecovery => {
+                let wk_list = Rc::downgrade(&self.backup_recovery_worker);
+                let on_refresh_destination: Rc<dyn Fn(std::path::PathBuf)> = Rc::new(move |dest| {
+                    if let Some(w) = wk_list.upgrade() {
+                        let _ = w.request_destination_refresh(dest);
+                    }
+                });
+
+                let wk_sp = Rc::downgrade(&self.backup_recovery_worker);
+                let br_sp = Rc::downgrade(&self.backup_recovery);
+                let on_request_source_preview: Rc<dyn Fn(std::path::PathBuf, std::path::PathBuf)> =
+                    Rc::new(move |src, dst| {
+                        let Some(w) = wk_sp.upgrade() else {
+                            return;
+                        };
+                        if w.request_source_preview(src, dst) == 0 {
+                            if let Some(br_rc) = br_sp.upgrade() {
+                                if let Some(p) = br_rc.borrow().as_ref() {
+                                    p.apply_source_preview_result(Err(
+                                        "Failed starting background source preview worker."
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    });
+
+                let wk_bk = Rc::downgrade(&self.backup_recovery_worker);
+                let br_bk = Rc::downgrade(&self.backup_recovery);
+                let on_confirm_backup: Rc<dyn Fn(std::path::PathBuf, std::path::PathBuf)> =
+                    Rc::new(move |src, dst| {
+                        let Some(w) = wk_bk.upgrade() else {
+                            return;
+                        };
+                        if w.has_job_in_flight() {
+                            return;
+                        }
+                        if let Some(br_rc) = br_bk.upgrade() {
+                            if let Some(p) = br_rc.borrow().as_ref() {
+                                p.mark_job_started(
+                                    BackupProgressPhase::BackingUp,
+                                    "Streaming files to staging and sealing SHA-256 manifest…",
+                                );
+                            }
+                        }
+                        let _ = w.request_backup(src, dst);
+                    });
+
+                let wk_vf = Rc::downgrade(&self.backup_recovery_worker);
+                let br_vf = Rc::downgrade(&self.backup_recovery);
+                let on_request_verify: Rc<dyn Fn(std::path::PathBuf)> = Rc::new(move |bundle| {
+                    let Some(w) = wk_vf.upgrade() else {
+                        return;
+                    };
+                    if w.has_job_in_flight() {
+                        return;
+                    }
+                    if let Some(br_rc) = br_vf.upgrade() {
+                        if let Some(p) = br_rc.borrow().as_ref() {
+                            p.mark_job_started(
+                                BackupProgressPhase::Verifying,
+                                "Verifying manifest seal and payload SHA-256 digests…",
+                            );
+                        }
+                    }
+                    let _ = w.request_verify(bundle);
+                });
+
+                let wk_rp = Rc::downgrade(&self.backup_recovery_worker);
+                let br_rp = Rc::downgrade(&self.backup_recovery);
+                let on_request_restore_preview: Rc<dyn Fn(std::path::PathBuf, std::path::PathBuf)> =
+                    Rc::new(move |bundle, target| {
+                        let Some(w) = wk_rp.upgrade() else {
+                            return;
+                        };
+                        if w.request_restore_preview(bundle, target) == 0 {
+                            if let Some(br_rc) = br_rp.upgrade() {
+                                if let Some(p) = br_rc.borrow().as_ref() {
+                                    p.apply_restore_preview_result(Err(
+                                        "Failed starting background restore preview worker."
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    });
+
+                let wk_rs = Rc::downgrade(&self.backup_recovery_worker);
+                let br_rs = Rc::downgrade(&self.backup_recovery);
+                let on_confirm_restore: Rc<
+                    dyn Fn(std::path::PathBuf, std::path::PathBuf, RestoreConflictPolicy),
+                > = Rc::new(move |bundle, target, policy| {
+                    let Some(w) = wk_rs.upgrade() else {
+                        return;
+                    };
+                    if w.has_job_in_flight() {
+                        return;
+                    }
+                    if let Some(br_rc) = br_rs.upgrade() {
+                        if let Some(p) = br_rc.borrow().as_ref() {
+                            p.mark_job_started(
+                                BackupProgressPhase::Restoring,
+                                "Verifying payload SHA-256 digests and restoring non-destructively…",
+                            );
+                        }
+                    }
+                    let _ = w.request_restore(bundle, target, policy);
+                });
+
+                let wk_cn = Rc::downgrade(&self.backup_recovery_worker);
+                let on_cancel_active: Rc<dyn Fn()> = Rc::new(move || {
+                    if let Some(w) = wk_cn.upgrade() {
+                        if !w.has_job_in_flight() {
+                            w.cancel_previews();
+                        }
+                        w.cancel_active();
+                    }
+                });
+
+                let br_page = BackupRecoveryPage::new(BackupPageCallbacks {
+                    on_refresh_destination,
+                    on_request_source_preview,
+                    on_confirm_backup,
+                    on_request_verify,
+                    on_request_restore_preview,
+                    on_confirm_restore,
+                    on_cancel_active,
+                });
+                slot_box.append(br_page.widget());
+                *self.backup_recovery.borrow_mut() = Some(br_page);
+            }
             PageId::Settings => slot_box.append(&settings::build_page()),
         }
 
@@ -414,11 +555,13 @@ pub struct BanyuxShell {
     net_worker: Rc<NetworkMonitorWorker>,
     startup_worker: Rc<StartupWorker>,
     system_care_worker: Rc<SystemCareWorker>,
+    backup_recovery_worker: Rc<BackupRecoveryWorker>,
     net_ctrl: Rc<RefCell<NetControlState>>,
     storage_analyzer_slot: Rc<RefCell<Option<StorageAnalyzerPage>>>,
     network_monitor_slot: Rc<RefCell<Option<NetworkMonitorPage>>>,
     startup_manager_slot: Rc<RefCell<Option<StartupManagerPage>>>,
     system_care_slot: Rc<RefCell<Option<SystemCarePage>>>,
+    backup_recovery_slot: Rc<RefCell<Option<BackupRecoveryPage>>>,
 }
 
 impl BanyuxShell {
@@ -460,6 +603,8 @@ impl BanyuxShell {
         let startup_manager_slot: Rc<RefCell<Option<StartupManagerPage>>> =
             Rc::new(RefCell::new(None));
         let system_care_slot: Rc<RefCell<Option<SystemCarePage>>> = Rc::new(RefCell::new(None));
+        let backup_recovery_slot: Rc<RefCell<Option<BackupRecoveryPage>>> =
+            Rc::new(RefCell::new(None));
         let net_ctrl = Rc::new(RefCell::new(NetControlState {
             live_enabled: true,
             interval_secs: config.refresh.network_monitor_secs.max(1),
@@ -531,6 +676,22 @@ impl BanyuxShell {
         let sc_drain_id =
             register_system_care_receiver(Rc::downgrade(&system_care_worker), sc_for_worker, sc_rx);
 
+        // Non-blocking Backup & Recovery worker marshaling previews, progress, and terminal job records onto GTK main thread
+        let br_for_worker = Rc::downgrade(&backup_recovery_slot);
+        let (br_tx, br_rx) = std::sync::mpsc::channel::<BackupWorkerEvent>();
+        let br_rx = Rc::new(RefCell::new(br_rx));
+
+        let backup_recovery_worker = Rc::new(BackupRecoveryWorker::new(move |event| {
+            let _ = br_tx.send(event);
+            glib::MainContext::default().invoke(dispatch_pending_worker_snapshots);
+        }));
+
+        let br_drain_id = register_backup_recovery_receiver(
+            Rc::downgrade(&backup_recovery_worker),
+            br_for_worker,
+            br_rx,
+        );
+
         let collector_dash_manual = collector.clone();
         let dash_manual = Rc::downgrade(&dashboard_slot);
         let on_dash_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
@@ -571,6 +732,7 @@ impl BanyuxShell {
             net_worker: net_worker.clone(),
             startup_worker: startup_worker.clone(),
             system_care_worker: system_care_worker.clone(),
+            backup_recovery_worker: backup_recovery_worker.clone(),
             net_ctrl: net_ctrl.clone(),
             timers_weak: Rc::downgrade(&timers),
             stack_weak: stack.downgrade(),
@@ -580,6 +742,7 @@ impl BanyuxShell {
             network_monitor: network_monitor_slot.clone(),
             startup_manager: startup_manager_slot.clone(),
             system_care: system_care_slot.clone(),
+            backup_recovery: backup_recovery_slot.clone(),
             containers,
             built,
         }));
@@ -607,6 +770,7 @@ impl BanyuxShell {
         let net_worker_for_notify = net_worker.clone();
         let startup_worker_for_notify = startup_worker.clone();
         let system_care_worker_for_notify = system_care_worker.clone();
+        let backup_recovery_worker_for_notify = backup_recovery_worker.clone();
         let net_ctrl_for_notify = net_ctrl.clone();
         let dash_for_notify = dashboard_slot.clone();
         let dh_for_notify = device_health_slot;
@@ -615,6 +779,7 @@ impl BanyuxShell {
         let nm_for_notify = network_monitor_slot.clone();
         let sm_for_notify = startup_manager_slot.clone();
         let sc_for_notify = system_care_slot.clone();
+        let br_for_notify = backup_recovery_slot.clone();
         let dashboard_interval = config.refresh.dashboard_secs.max(1);
         let device_health_interval = config.refresh.device_health_secs.max(1);
         let task_manager_interval = config.refresh.task_manager_secs.max(1);
@@ -626,6 +791,7 @@ impl BanyuxShell {
                 &nm_drain_id,
                 &sm_drain_id,
                 &sc_drain_id,
+                &br_drain_id,
             );
             let Some(timers_rc) = timers_weak.upgrade() else {
                 return;
@@ -670,6 +836,15 @@ impl BanyuxShell {
                     if let Some(sc) = sc_for_notify.borrow().as_ref() {
                         sc.mark_scan_cancelled();
                     }
+                }
+            }
+            if active != PageId::BackupRecovery
+                && (backup_recovery_worker_for_notify.active_source_preview_epoch() != 0
+                    || backup_recovery_worker_for_notify.active_restore_preview_epoch() != 0)
+            {
+                backup_recovery_worker_for_notify.cancel_previews();
+                if let Some(br) = br_for_notify.borrow().as_ref() {
+                    br.mark_previews_cancelled();
                 }
             }
 
@@ -764,11 +939,13 @@ impl BanyuxShell {
             net_worker,
             startup_worker,
             system_care_worker,
+            backup_recovery_worker,
             net_ctrl,
             storage_analyzer_slot,
             network_monitor_slot,
             startup_manager_slot,
             system_care_slot,
+            backup_recovery_slot,
         }
     }
 
@@ -806,6 +983,14 @@ impl BanyuxShell {
 
     pub fn is_system_care_worker_spawned(&self) -> bool {
         self.system_care_worker.is_worker_spawned()
+    }
+
+    pub fn is_backup_recovery_worker_spawned(&self) -> bool {
+        self.backup_recovery_worker.is_worker_spawned()
+    }
+
+    pub fn backup_recovery_page(&self) -> Option<BackupRecoveryPage> {
+        self.backup_recovery_slot.borrow().clone()
     }
 
     pub fn request_system_care_scan_once(&self) {
@@ -927,6 +1112,7 @@ impl BanyuxShell {
         self.net_worker.deactivate_and_reset();
         self.startup_worker.shutdown();
         self.system_care_worker.shutdown();
+        self.backup_recovery_worker.shutdown();
     }
 
     pub fn debug_weak_stack(&self) -> glib::WeakRef<gtk4::Stack> {
@@ -1219,6 +1405,116 @@ fn register_system_care_receiver(
     DrainGuard(id)
 }
 
+fn register_backup_recovery_receiver(
+    worker_weak: Weak<BackupRecoveryWorker>,
+    br_weak: Weak<RefCell<Option<BackupRecoveryPage>>>,
+    rx: Rc<RefCell<std::sync::mpsc::Receiver<BackupWorkerEvent>>>,
+) -> DrainGuard {
+    let id = next_drain_handler_id();
+
+    DRAIN_HANDLERS.with(|map| {
+        map.borrow_mut().insert(
+            id,
+            Rc::new(move || {
+                let Some(worker) = worker_weak.upgrade() else {
+                    while rx.borrow().try_recv().is_ok() {}
+                    return;
+                };
+                let cur_dest_ep = worker.active_dest_list_epoch();
+                let cur_sp_ep = worker.active_source_preview_epoch();
+                let cur_rp_ep = worker.active_restore_preview_epoch();
+                let cur_job_ep = worker.active_job_epoch();
+
+                let mut latest_dest = None;
+                let mut latest_src_prev = None;
+                let mut latest_rst_prev = None;
+                let mut latest_progress = None;
+                // Never coalesce JobCompleted into Option so zero history records are dropped!
+                let mut completed_jobs: Vec<BackupJobCompletion> = Vec::new();
+
+                {
+                    let rx_guard = rx.borrow();
+                    while let Ok(ev) = rx_guard.try_recv() {
+                        match ev {
+                            BackupWorkerEvent::DestinationListed {
+                                epoch,
+                                dest_path,
+                                avail_bytes,
+                                result,
+                            } => {
+                                if cur_dest_ep != 0 && epoch == cur_dest_ep {
+                                    latest_dest = Some((dest_path, avail_bytes, result));
+                                }
+                            }
+                            BackupWorkerEvent::SourcePreviewReady { epoch, result } => {
+                                if cur_sp_ep != 0 && epoch == cur_sp_ep {
+                                    latest_src_prev = Some(result);
+                                }
+                            }
+                            BackupWorkerEvent::RestorePreviewReady { epoch, result, .. } => {
+                                if cur_rp_ep != 0 && epoch == cur_rp_ep {
+                                    latest_rst_prev = Some(result);
+                                }
+                            }
+                            BackupWorkerEvent::JobProgress { epoch, progress } => {
+                                if cur_job_ep != 0 && epoch == cur_job_ep {
+                                    latest_progress = Some((epoch, progress));
+                                }
+                            }
+                            BackupWorkerEvent::JobCompleted(done) => {
+                                completed_jobs.push(*done);
+                            }
+                        }
+                    }
+                }
+
+                if latest_dest.is_none()
+                    && latest_src_prev.is_none()
+                    && latest_rst_prev.is_none()
+                    && latest_progress.is_none()
+                    && completed_jobs.is_empty()
+                {
+                    return;
+                }
+
+                let Some(br_rc) = br_weak.upgrade() else {
+                    return;
+                };
+                let Some(page) = br_rc.borrow().as_ref().cloned() else {
+                    return;
+                };
+
+                let hms = current_time_hms();
+                let mut last_completed_epoch = 0u64;
+                for done in completed_jobs {
+                    last_completed_epoch = last_completed_epoch.max(done.epoch);
+                    page.apply_job_completed(done, &hms);
+                }
+
+                if let Some((prog_ep, progress)) = latest_progress {
+                    if prog_ep > last_completed_epoch {
+                        page.apply_job_progress(progress);
+                    }
+                }
+
+                if let Some((dest_path, avail_bytes, result)) = latest_dest {
+                    page.apply_destination_listing(dest_path, avail_bytes, result, &hms);
+                }
+
+                if let Some(res) = latest_src_prev {
+                    page.apply_source_preview_result(res.map(|opt| opt.map(|b| *b)));
+                }
+
+                if let Some(res) = latest_rst_prev {
+                    page.apply_restore_preview_result(res.map(|opt| opt.map(|b| *b)));
+                }
+            }),
+        );
+    });
+
+    DrainGuard(id)
+}
+
 fn refresh_storage_volumes_once(storage_page: &Rc<RefCell<Option<StorageAnalyzerPage>>>) {
     let vols = collect_mounted_volumes();
     let hms = current_time_hms();
@@ -1473,6 +1769,24 @@ pub fn build_application_window(
         let trimmed = scan_path.trim();
         if !trimmed.is_empty() {
             shell.start_storage_scan_for_path(std::path::PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(br_src) = std::env::var("BANYUX_BR_SOURCE") {
+        let trimmed = br_src.trim();
+        if !trimmed.is_empty() {
+            shell.navigate_to(PageId::BackupRecovery);
+            if let Some(p) = shell.backup_recovery_page() {
+                p.set_source_path(std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Ok(br_dst) = std::env::var("BANYUX_BR_DEST") {
+        let trimmed = br_dst.trim();
+        if !trimmed.is_empty() {
+            shell.navigate_to(PageId::BackupRecovery);
+            if let Some(p) = shell.backup_recovery_page() {
+                p.set_destination_path(std::path::PathBuf::from(trimmed));
+            }
         }
     }
 

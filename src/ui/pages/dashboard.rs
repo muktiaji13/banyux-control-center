@@ -200,7 +200,7 @@ impl DashboardPage {
         let (backup_card, _) = build_quick_access_card(
             IconName::Backup,
             "Backup & Recovery",
-            "Configure system snapshots & restore points",
+            "Back up, verify, and restore user folders safely",
             PageId::BackupRecovery,
             &on_navigate,
         );

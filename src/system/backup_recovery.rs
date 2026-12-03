@@ -7759,5 +7759,10 @@ mod tests {
             !prod_sys.contains(".unwrap(") && !prod_sys.contains(".expect("),
             "production src/system/backup_recovery.rs must contain zero .unwrap() or .expect()"
         );
+        let ui_src = include_str!("../ui/pages/backup_recovery.rs");
+        assert!(
+            !ui_src.contains(".unwrap(") && !ui_src.contains(".expect("),
+            "production src/ui/pages/backup_recovery.rs must contain zero .unwrap() or .expect()"
+        );
     }
 }
