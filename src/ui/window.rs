@@ -6,12 +6,13 @@ use crate::system::current_time_hms;
 use crate::system::host::{collect_host_summary, HostSummary};
 use crate::system::network_monitor::{NetworkMonitorSnapshot, NetworkMonitorWorker};
 use crate::system::process::ProcessRefreshWorker;
+use crate::system::startup::{StartupActionRequest, StartupWorker, StartupWorkerEvent};
 use crate::system::storage::collect_mounted_volumes;
 use crate::system::storage_scan::{ScanOptions, ScanWorkerEvent, StorageScanWorker};
 use crate::system::DashboardCollector;
 use crate::ui::pages::{
     backup_recovery, dashboard::DashboardPage, device_health::DeviceHealthPage,
-    network_monitor::NetworkMonitorPage, settings, startup_manager,
+    network_monitor::NetworkMonitorPage, settings, startup_manager::StartupManagerPage,
     storage_analyzer::StorageAnalyzerPage, system_care, task_manager::TaskManagerPage,
 };
 use crate::ui::sidebar::SidebarView;
@@ -64,6 +65,7 @@ struct LazyPageRegistry {
     proc_worker: Rc<ProcessRefreshWorker>,
     storage_worker: Rc<StorageScanWorker>,
     net_worker: Rc<NetworkMonitorWorker>,
+    startup_worker: Rc<StartupWorker>,
     net_ctrl: Rc<RefCell<NetControlState>>,
     timers_weak: Weak<RefCell<ActiveTimers>>,
     stack_weak: glib::WeakRef<gtk4::Stack>,
@@ -71,6 +73,7 @@ struct LazyPageRegistry {
     task_manager: Rc<RefCell<Option<TaskManagerPage>>>,
     storage_analyzer: Rc<RefCell<Option<StorageAnalyzerPage>>>,
     network_monitor: Rc<RefCell<Option<NetworkMonitorPage>>>,
+    startup_manager: Rc<RefCell<Option<StartupManagerPage>>>,
     containers: HashMap<PageId, gtk4::Box>,
     built: HashMap<PageId, bool>,
 }
@@ -283,7 +286,32 @@ impl LazyPageRegistry {
                 slot_box.append(nm_page.widget());
                 *self.network_monitor.borrow_mut() = Some(nm_page);
             }
-            PageId::StartupManager => slot_box.append(&startup_manager::build_page()),
+            PageId::StartupManager => {
+                let wk_ref = Rc::downgrade(&self.startup_worker);
+                let sm_ref = Rc::downgrade(&self.startup_manager);
+                let on_refresh: Rc<dyn Fn()> = Rc::new(move || {
+                    let Some(worker) = wk_ref.upgrade() else {
+                        return;
+                    };
+                    if let Some(sm_rc) = sm_ref.upgrade() {
+                        if let Some(p) = sm_rc.borrow().as_ref() {
+                            p.set_refreshing(true);
+                        }
+                    }
+                    let _ = worker.request_refresh();
+                });
+
+                let wk_act = Rc::downgrade(&self.startup_worker);
+                let on_action: Rc<dyn Fn(StartupActionRequest)> = Rc::new(move |req| {
+                    if let Some(worker) = wk_act.upgrade() {
+                        let _ = worker.request_action(req);
+                    }
+                });
+
+                let sm_page = StartupManagerPage::new(on_refresh, on_action);
+                slot_box.append(sm_page.widget());
+                *self.startup_manager.borrow_mut() = Some(sm_page);
+            }
             PageId::SystemCare => slot_box.append(&system_care::build_page()),
             PageId::BackupRecovery => slot_box.append(&backup_recovery::build_page()),
             PageId::Settings => slot_box.append(&settings::build_page()),
@@ -302,9 +330,11 @@ pub struct BanyuxShell {
     proc_worker: Rc<ProcessRefreshWorker>,
     storage_worker: Rc<StorageScanWorker>,
     net_worker: Rc<NetworkMonitorWorker>,
+    startup_worker: Rc<StartupWorker>,
     net_ctrl: Rc<RefCell<NetControlState>>,
     storage_analyzer_slot: Rc<RefCell<Option<StorageAnalyzerPage>>>,
     network_monitor_slot: Rc<RefCell<Option<NetworkMonitorPage>>>,
+    startup_manager_slot: Rc<RefCell<Option<StartupManagerPage>>>,
 }
 
 impl BanyuxShell {
@@ -340,6 +370,8 @@ impl BanyuxShell {
         let storage_analyzer_slot: Rc<RefCell<Option<StorageAnalyzerPage>>> =
             Rc::new(RefCell::new(None));
         let network_monitor_slot: Rc<RefCell<Option<NetworkMonitorPage>>> =
+            Rc::new(RefCell::new(None));
+        let startup_manager_slot: Rc<RefCell<Option<StartupManagerPage>>> =
             Rc::new(RefCell::new(None));
         let net_ctrl = Rc::new(RefCell::new(NetControlState {
             live_enabled: true,
@@ -386,6 +418,19 @@ impl BanyuxShell {
         let nm_drain_id =
             register_network_receiver(Rc::downgrade(&net_worker), nm_for_worker, nm_rx);
 
+        // Non-blocking Startup Manager worker marshaling snapshots & action outcomes onto GTK main thread
+        let sm_for_worker = Rc::downgrade(&startup_manager_slot);
+        let (sm_tx, sm_rx) = std::sync::mpsc::channel::<StartupWorkerEvent>();
+        let sm_rx = Rc::new(RefCell::new(sm_rx));
+
+        let startup_worker = Rc::new(StartupWorker::new(move |event| {
+            let _ = sm_tx.send(event);
+            glib::MainContext::default().invoke(dispatch_pending_worker_snapshots);
+        }));
+
+        let sm_drain_id =
+            register_startup_receiver(Rc::downgrade(&startup_worker), sm_for_worker, sm_rx);
+
         let collector_dash_manual = collector.clone();
         let dash_manual = Rc::downgrade(&dashboard_slot);
         let on_dash_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
@@ -424,6 +469,7 @@ impl BanyuxShell {
             proc_worker: proc_worker.clone(),
             storage_worker: storage_worker.clone(),
             net_worker: net_worker.clone(),
+            startup_worker: startup_worker.clone(),
             net_ctrl: net_ctrl.clone(),
             timers_weak: Rc::downgrade(&timers),
             stack_weak: stack.downgrade(),
@@ -431,6 +477,7 @@ impl BanyuxShell {
             task_manager: task_manager_slot.clone(),
             storage_analyzer: storage_analyzer_slot.clone(),
             network_monitor: network_monitor_slot.clone(),
+            startup_manager: startup_manager_slot.clone(),
             containers,
             built,
         }));
@@ -456,18 +503,20 @@ impl BanyuxShell {
         let worker_for_notify = proc_worker.clone();
         let storage_worker_for_notify = storage_worker.clone();
         let net_worker_for_notify = net_worker.clone();
+        let startup_worker_for_notify = startup_worker.clone();
         let net_ctrl_for_notify = net_ctrl.clone();
         let dash_for_notify = dashboard_slot.clone();
         let dh_for_notify = device_health_slot;
         let tm_for_notify = task_manager_slot;
         let sa_for_notify = storage_analyzer_slot.clone();
         let nm_for_notify = network_monitor_slot.clone();
+        let sm_for_notify = startup_manager_slot.clone();
         let dashboard_interval = config.refresh.dashboard_secs.max(1);
         let device_health_interval = config.refresh.device_health_secs.max(1);
         let task_manager_interval = config.refresh.task_manager_secs.max(1);
 
         stack.connect_visible_child_name_notify(move |stk| {
-            let _keep_drain_registration = (&drain_id, &sa_drain_id, &nm_drain_id);
+            let _keep_drain_registration = (&drain_id, &sa_drain_id, &nm_drain_id, &sm_drain_id);
             let Some(timers_rc) = timers_weak.upgrade() else {
                 return;
             };
@@ -494,6 +543,12 @@ impl BanyuxShell {
             }
             if active != PageId::NetworkMonitor {
                 net_worker_for_notify.deactivate_and_reset();
+            }
+            if active != PageId::StartupManager && startup_worker_for_notify.active_epoch() != 0 {
+                startup_worker_for_notify.cancel_pending();
+                if let Some(sm) = sm_for_notify.borrow().as_ref() {
+                    sm.set_refreshing(false);
+                }
             }
 
             match active {
@@ -546,6 +601,13 @@ impl BanyuxShell {
                         }
                     }
                 }
+                PageId::StartupManager => {
+                    // On-demand asynchronous collection with 0 periodic timers
+                    if let Some(p) = sm_for_notify.borrow().as_ref() {
+                        p.set_refreshing(true);
+                    }
+                    let _ = startup_worker_for_notify.request_refresh();
+                }
                 _ => {}
             }
         });
@@ -563,9 +625,11 @@ impl BanyuxShell {
             proc_worker,
             storage_worker,
             net_worker,
+            startup_worker,
             net_ctrl,
             storage_analyzer_slot,
             network_monitor_slot,
+            startup_manager_slot,
         }
     }
 
@@ -595,6 +659,20 @@ impl BanyuxShell {
 
     pub fn is_network_worker_spawned(&self) -> bool {
         self.net_worker.is_worker_spawned()
+    }
+
+    pub fn is_startup_worker_spawned(&self) -> bool {
+        self.startup_worker.is_worker_spawned()
+    }
+
+    pub fn request_startup_refresh_once(&self) {
+        if self.active_page() != PageId::StartupManager {
+            return;
+        }
+        if let Some(page) = self.startup_manager_slot.borrow().as_ref() {
+            page.set_refreshing(true);
+        }
+        let _ = self.startup_worker.request_refresh();
     }
 
     pub fn set_network_live_monitoring(&self, enabled: bool) {
@@ -682,6 +760,7 @@ impl BanyuxShell {
         self.proc_worker.deactivate_and_reset();
         self.storage_worker.clear_active_scan();
         self.net_worker.deactivate_and_reset();
+        self.startup_worker.cancel_pending();
     }
 
     pub fn debug_weak_stack(&self) -> glib::WeakRef<gtk4::Stack> {
@@ -835,6 +914,57 @@ fn register_network_receiver(
                         if let Some(page) = nm_rc.borrow().as_ref() {
                             page.apply_snapshot(snap);
                         }
+                    }
+                }
+            }),
+        );
+    });
+
+    DrainGuard(id)
+}
+
+fn register_startup_receiver(
+    worker_weak: Weak<StartupWorker>,
+    sm_weak: Weak<RefCell<Option<StartupManagerPage>>>,
+    rx: Rc<RefCell<std::sync::mpsc::Receiver<StartupWorkerEvent>>>,
+) -> DrainGuard {
+    let id = next_drain_handler_id();
+
+    DRAIN_HANDLERS.with(|map| {
+        map.borrow_mut().insert(
+            id,
+            Rc::new(move || {
+                let Some(worker) = worker_weak.upgrade() else {
+                    while rx.borrow().try_recv().is_ok() {}
+                    return;
+                };
+                let cur_epoch = worker.active_epoch();
+                let mut latest: Option<StartupWorkerEvent> = None;
+                {
+                    let rx_guard = rx.borrow();
+                    while let Ok(ev) = rx_guard.try_recv() {
+                        let ev_epoch = match &ev {
+                            StartupWorkerEvent::Snapshot { epoch, .. }
+                            | StartupWorkerEvent::ActionCompleted { epoch, .. } => *epoch,
+                        };
+                        if cur_epoch != 0 && ev_epoch == cur_epoch {
+                            latest = Some(ev);
+                        }
+                    }
+                }
+                let Some(ev) = latest else {
+                    return;
+                };
+                let Some(sm_rc) = sm_weak.upgrade() else {
+                    return;
+                };
+                let Some(page) = sm_rc.borrow().as_ref().cloned() else {
+                    return;
+                };
+                match ev {
+                    StartupWorkerEvent::Snapshot { snapshot, .. } => page.apply_snapshot(snapshot),
+                    StartupWorkerEvent::ActionCompleted { outcome, .. } => {
+                        page.apply_action_outcome(outcome);
                     }
                 }
             }),

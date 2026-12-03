@@ -849,3 +849,43 @@ button.nm-live-btn.active {
     padding-top: 5px;
     padding-bottom: 5px;
 }
+
+/* Stage 6: Startup Manager Filter Pills & Source Viewer */
+button.sm-filter-pill {
+    background-image: none;
+    background-color: #111827;
+    color: #9CA3AF;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 4px 9px;
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 600;
+    transition: background-color 100ms ease-out, border-color 100ms ease-out, color 100ms ease-out;
+}
+
+button.sm-filter-pill label {
+    color: inherit;
+}
+
+button.sm-filter-pill:hover {
+    background-color: #233044;
+    color: #F9FAFB;
+}
+
+button.sm-filter-pill.active {
+    background-color: #00354A;
+    border-color: #0284C7;
+    color: #38BDF8;
+}
+
+.sm-source-view {
+    background-color: #111827;
+    color: #E5E7EB;
+    border: 1px solid #1E293B;
+    border-radius: 6px;
+    padding: 10px 12px;
+    font-family: "Source Code Pro", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
+}
+

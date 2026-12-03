@@ -35,8 +35,9 @@ fn main() {
     verify_task_manager_page_sorting_filtering_and_inspector();
     verify_storage_analyzer_volumes_explorer_large_files_and_scan_lifecycle();
     verify_network_monitor_interfaces_selection_fallback_chart_and_controls();
+    verify_startup_manager_filtering_inspector_actions_and_virtualization();
     verify_dashboard_and_page_scoped_timers();
-    println!("gtk_lifecycle: all Stage 0–5 GTK4 UI, virtualization, and lifecycle checks ok");
+    println!("gtk_lifecycle: all Stage 0–6 GTK4 UI, virtualization, and lifecycle checks ok");
 }
 
 fn verify_stylesheet_and_icons() {
@@ -76,12 +77,11 @@ fn verify_sidebar_and_placeholders() {
     sidebar.set_active(PageId::Dashboard);
 
     let placeholders = [
-        startup_manager::build_page(),
         system_care::build_page(),
         backup_recovery::build_page(),
         settings::build_page(),
     ];
-    assert_eq!(placeholders.len(), 4);
+    assert_eq!(placeholders.len(), 3);
 }
 
 fn verify_device_health_page_in_place_updates() {
@@ -1048,6 +1048,256 @@ fn verify_network_monitor_interfaces_selection_fallback_chart_and_controls() {
     );
 }
 
+fn verify_startup_manager_filtering_inspector_actions_and_virtualization() {
+    use banyux_control_center::system::startup::{
+        ActionEligibility, MechanismFilter, ScopeFilter, StartupActionRequest, StartupConfigState,
+        StartupEntry, StartupMechanism, StartupRuntimeState, StartupSnapshot, StartupSortKey,
+        StartupSummaryCounts, StateFilter,
+    };
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    let last_action: Rc<RefCell<Option<StartupActionRequest>>> = Rc::new(RefCell::new(None));
+    let act_cb = last_action.clone();
+
+    let page = startup_manager::StartupManagerPage::new(
+        Rc::new(|| {}),
+        Rc::new(move |req| {
+            *act_cb.borrow_mut() = Some(req);
+        }),
+    );
+
+    let entries = vec![
+        StartupEntry {
+            id: "xdg:nextcloud.desktop".to_string(),
+            desktop_or_unit_id: "nextcloud.desktop".to_string(),
+            name: "Nextcloud Desktop".to_string(),
+            description: Some("Sync files".to_string()),
+            mechanism: StartupMechanism::XdgAutostart,
+            scope: banyux_control_center::system::startup::StartupScope::User,
+            config_state: StartupConfigState::Enabled,
+            runtime_state: StartupRuntimeState::Running { pid: Some(2450) },
+            command_display: Some("/usr/bin/nextcloud --background".to_string()),
+            raw_exec: Some("/usr/bin/nextcloud --background".to_string()),
+            source_path: PathBuf::from("/home/user/.config/autostart/nextcloud.desktop"),
+            overridden_system_path: None,
+            state_reason: "Enabled in XDG autostart configuration.".to_string(),
+            eligibility: ActionEligibility::XdgToggle {
+                desktop_id: "nextcloud.desktop".to_string(),
+                target_enable: false,
+                user_override_path: PathBuf::from("/home/user/.config/autostart/nextcloud.desktop"),
+            },
+        },
+        StartupEntry {
+            id: "xdg:steam.desktop".to_string(),
+            desktop_or_unit_id: "steam.desktop".to_string(),
+            name: "Steam Client".to_string(),
+            description: Some("Gaming platform".to_string()),
+            mechanism: StartupMechanism::XdgAutostart,
+            scope: banyux_control_center::system::startup::StartupScope::User,
+            config_state: StartupConfigState::Disabled,
+            runtime_state: StartupRuntimeState::Inactive,
+            command_display: Some("/usr/games/steam -silent".to_string()),
+            raw_exec: Some("/usr/games/steam -silent".to_string()),
+            source_path: PathBuf::from("/home/user/.config/autostart/steam.desktop"),
+            overridden_system_path: Some(PathBuf::from("/etc/xdg/autostart/steam.desktop")),
+            state_reason: "Disabled via Hidden=true in user override (~/.config/autostart)."
+                .to_string(),
+            eligibility: ActionEligibility::XdgToggle {
+                desktop_id: "steam.desktop".to_string(),
+                target_enable: true,
+                user_override_path: PathBuf::from("/home/user/.config/autostart/steam.desktop"),
+            },
+        },
+        StartupEntry {
+            id: "systemd-sys:docker.service".to_string(),
+            desktop_or_unit_id: "docker.service".to_string(),
+            name: "docker.service".to_string(),
+            description: Some("Docker Application Container Engine".to_string()),
+            mechanism: StartupMechanism::SystemdService,
+            scope: banyux_control_center::system::startup::StartupScope::System,
+            config_state: StartupConfigState::Disabled,
+            runtime_state: StartupRuntimeState::Running { pid: None },
+            command_display: Some("/usr/bin/dockerd".to_string()),
+            raw_exec: Some("/usr/bin/dockerd".to_string()),
+            source_path: PathBuf::from("/usr/lib/systemd/system/docker.service"),
+            overridden_system_path: None,
+            state_reason: "Disabled at startup (installable for multi-user.target).".to_string(),
+            eligibility: ActionEligibility::ReadOnly {
+                reason: "Read-only: modifying system-wide systemd boot services requires administrator (root) privileges.".to_string(),
+            },
+        },
+    ];
+
+    page.apply_snapshot(StartupSnapshot {
+        sampled_time_hms: "20:00:00".to_string(),
+        systemd_booted: true,
+        counts: StartupSummaryCounts {
+            total: 3,
+            enabled: 1,
+            disabled: 2,
+            static_or_masked: 0,
+            user_count: 2,
+            system_count: 1,
+            running_now: 2,
+        },
+        entries,
+    });
+
+    assert_eq!(page.visible_entry_count(), 3);
+    assert_eq!(
+        page.selected_entry_id().as_deref(),
+        Some("xdg:nextcloud.desktop")
+    );
+    assert!(page.is_toggle_action_enabled());
+    assert!(!page.is_restore_default_enabled());
+
+    // Select overridden steam.desktop -> both Enable and Restore Default are available!
+    assert!(page.select_entry_by_id("xdg:steam.desktop"));
+    assert_eq!(page.inspector_config_state_text(), "Disabled");
+    assert_eq!(page.inspector_runtime_state_text(), "Inactive");
+    assert!(page.inspector_reason_text().contains("Hidden=true"));
+    assert!(page.is_toggle_action_enabled());
+    assert!(page.is_restore_default_enabled());
+
+    page.confirm_toggle_selected_for_test();
+    assert_eq!(
+        *last_action.borrow(),
+        Some(StartupActionRequest::SetXdgEnabled {
+            desktop_id: "steam.desktop".to_string(),
+            enable: true,
+        })
+    );
+
+    page.confirm_restore_default_for_test();
+    assert_eq!(
+        *last_action.borrow(),
+        Some(StartupActionRequest::RestoreXdgDefault {
+            desktop_id: "steam.desktop".to_string(),
+        })
+    );
+
+    // Select system docker.service (Disabled at boot, Running now) -> Read-only!
+    assert!(page.select_entry_by_id("systemd-sys:docker.service"));
+    assert_eq!(page.inspector_config_state_text(), "Disabled");
+    assert_eq!(page.inspector_runtime_state_text(), "Running");
+    assert!(!page.is_toggle_action_enabled());
+    assert!(!page.is_restore_default_enabled());
+
+    // In-memory filtering & sorting without touching disk
+    page.set_scope_filter(ScopeFilter::System);
+    assert_eq!(page.visible_entry_count(), 1);
+    page.set_scope_filter(ScopeFilter::All);
+    page.set_mechanism_filter(MechanismFilter::XdgAutostart);
+    assert_eq!(page.visible_entry_count(), 2);
+    page.set_state_filter(StateFilter::Enabled);
+    assert_eq!(page.visible_entry_count(), 1);
+    page.set_mechanism_filter(MechanismFilter::All);
+    page.set_state_filter(StateFilter::All);
+    page.set_search_query("dockerd");
+    assert_eq!(page.visible_entry_count(), 1);
+    page.set_search_query("");
+    page.set_sort_key(StartupSortKey::Name);
+    assert_eq!(page.visible_entry_count(), 3);
+
+    // Realized 1280x800 GTK4 window performance + 120-entry ListView scroll virtualization
+    let perf_page = startup_manager::StartupManagerPage::new(Rc::new(|| {}), Rc::new(|_| {}));
+    perf_page.set_sort_key(StartupSortKey::Name);
+    let win = gtk4::Window::builder()
+        .default_width(1280)
+        .default_height(800)
+        .child(perf_page.widget())
+        .build();
+    win.present();
+    let ctx = glib::MainContext::default();
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+
+    let mk_many = |flip: bool| -> Vec<StartupEntry> {
+        (0..120u32)
+            .map(|i| StartupEntry {
+                id: format!("systemd-sys:svc_{i:03}.service"),
+                desktop_or_unit_id: format!("svc_{i:03}.service"),
+                name: format!("svc_{i:03}.service"),
+                description: Some(format!("Service {i}")),
+                mechanism: StartupMechanism::SystemdService,
+                scope: banyux_control_center::system::startup::StartupScope::System,
+                config_state: if (i % 2 == 0) ^ flip {
+                    StartupConfigState::Enabled
+                } else {
+                    StartupConfigState::Static
+                },
+                runtime_state: StartupRuntimeState::Inactive,
+                command_display: Some(format!("/usr/lib/svc_{i:03}")),
+                raw_exec: Some(format!("/usr/lib/svc_{i:03}")),
+                source_path: PathBuf::from(format!("/usr/lib/systemd/system/svc_{i:03}.service")),
+                overridden_system_path: None,
+                state_reason: "Static unit".to_string(),
+                eligibility: ActionEligibility::ReadOnly {
+                    reason: "Read-only".to_string(),
+                },
+            })
+            .collect()
+    };
+
+    perf_page.apply_snapshot(StartupSnapshot {
+        sampled_time_hms: "20:01:00".to_string(),
+        systemd_booted: false,
+        counts: StartupSummaryCounts {
+            total: 120,
+            enabled: 60,
+            disabled: 0,
+            static_or_masked: 60,
+            user_count: 0,
+            system_count: 120,
+            running_now: 0,
+        },
+        entries: mk_many(false),
+    });
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+
+    let t_refresh = Instant::now();
+    perf_page.apply_snapshot(StartupSnapshot {
+        sampled_time_hms: "20:01:02".to_string(),
+        systemd_booted: false,
+        counts: StartupSummaryCounts {
+            total: 120,
+            enabled: 60,
+            disabled: 0,
+            static_or_masked: 60,
+            user_count: 0,
+            system_count: 120,
+            running_now: 0,
+        },
+        entries: mk_many(true),
+    });
+    let elapsed_ms = t_refresh.elapsed().as_secs_f64() * 1000.0;
+
+    perf_page.scroll_entries_to_bottom_for_test();
+    for _ in 0..10 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    let tail_names = perf_page.bound_entry_row_names_for_test();
+    assert!(
+        tail_names.iter().any(|n| n == "svc_119.service"),
+        "expected scrolled StartupManager ListView to hydrate tail svc_119.service, got {tail_names:?}"
+    );
+    win.close();
+    assert!(
+        elapsed_ms < 25.0,
+        "120-entry StartupManager UI refresh stalled main thread for {elapsed_ms:.2} ms (must be < 25 ms)"
+    );
+}
+
 fn verify_dashboard_and_page_scoped_timers() {
     let shell = BanyuxShell::new(AppConfig::default());
     assert_eq!(shell.active_page(), PageId::Dashboard);
@@ -1125,6 +1375,19 @@ fn verify_dashboard_and_page_scoped_timers() {
     assert_eq!(shell.active_timer_count(), 0);
     assert!(!shell.is_network_worker_spawned());
 
+    // Switching to StartupManager uses on-demand off-thread collection with 0 periodic timers and exits worker when idle
+    shell.navigate_to(PageId::StartupManager);
+    assert_eq!(shell.active_page(), PageId::StartupManager);
+    assert_eq!(shell.active_timer_count(), 0);
+    let sm_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < sm_deadline && shell.is_startup_worker_spawned() {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    while ctx.iteration(false) {}
+    assert_eq!(shell.active_timer_count(), 0);
+    assert!(!shell.is_startup_worker_spawned());
+
     // Re-entering DeviceHealth restarts warmup + periodic timers cleanly
     shell.navigate_to(PageId::DeviceHealth);
     assert_eq!(shell.active_timer_count(), 2);
@@ -1134,12 +1397,14 @@ fn verify_dashboard_and_page_scoped_timers() {
     assert_eq!(shell.active_timer_count(), 2);
     shell.shutdown();
     assert_eq!(shell.active_timer_count(), 0);
+    assert!(!shell.is_startup_worker_spawned());
 
-    // Dropping BanyuxShell after visiting TaskManager, StorageAnalyzer, and NetworkMonitor without explicit shutdown() must release GtkStack
+    // Dropping BanyuxShell after visiting TaskManager, StorageAnalyzer, NetworkMonitor, and StartupManager without explicit shutdown() must release GtkStack
     let leak_probe_shell = BanyuxShell::new(AppConfig::default());
     leak_probe_shell.navigate_to(PageId::TaskManager);
     leak_probe_shell.navigate_to(PageId::StorageAnalyzer);
     leak_probe_shell.navigate_to(PageId::NetworkMonitor);
+    leak_probe_shell.navigate_to(PageId::StartupManager);
     let weak_stack = leak_probe_shell.debug_weak_stack();
     drop(leak_probe_shell);
     while ctx.iteration(false) {}

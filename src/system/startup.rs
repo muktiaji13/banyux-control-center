@@ -232,7 +232,7 @@ impl Default for StartupQuery {
             scope: ScopeFilter::All,
             mechanism: MechanismFilter::All,
             state: StateFilter::All,
-            sort_by: StartupSortKey::Name,
+            sort_by: StartupSortKey::State,
             ascending: true,
         }
     }
