@@ -429,6 +429,8 @@ impl BanyuxShell {
         let thresholds = config.thresholds;
 
         let stack = gtk4::Stack::new();
+        stack.set_vhomogeneous(false);
+        stack.set_hhomogeneous(false);
         stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
         stack.set_transition_duration(120);
         stack.set_hexpand(true);

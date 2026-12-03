@@ -225,19 +225,19 @@ impl SystemCarePage {
 
         let hdr_meas = gtk4::Label::new(Some("Measured"));
         hdr_meas.add_css_class("label-md-muted");
-        hdr_meas.set_size_request(86, -1);
+        hdr_meas.set_size_request(78, -1);
         hdr_meas.set_halign(gtk4::Align::Fill);
         hdr_meas.set_xalign(1.0);
 
         let hdr_rec = gtk4::Label::new(Some("Reclaimable"));
         hdr_rec.add_css_class("label-md-muted");
-        hdr_rec.set_size_request(92, -1);
+        hdr_rec.set_size_request(82, -1);
         hdr_rec.set_halign(gtk4::Align::Fill);
         hdr_rec.set_xalign(1.0);
 
         let hdr_stat = gtk4::Label::new(Some("Status"));
         hdr_stat.add_css_class("label-md-muted");
-        hdr_stat.set_size_request(112, -1);
+        hdr_stat.set_size_request(98, -1);
         hdr_stat.set_halign(gtk4::Align::Fill);
         hdr_stat.set_xalign(0.5);
 
@@ -292,7 +292,7 @@ impl SystemCarePage {
         let insp_card = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
         insp_card.add_css_class("surface-card");
         insp_card.add_css_class("sm-inspector-card");
-        insp_card.set_size_request(382, -1);
+        insp_card.set_size_request(356, -1);
         insp_card.set_vexpand(true);
 
         let insp_top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -757,7 +757,7 @@ fn build_category_row_slot(id: CareCategoryId) -> CategoryRowSlot {
     let measured_lbl = gtk4::Label::new(Some("—"));
     measured_lbl.add_css_class("mono-xs-muted");
     measured_lbl.add_css_class("tabular-nums");
-    measured_lbl.set_size_request(86, -1);
+    measured_lbl.set_size_request(78, -1);
     measured_lbl.set_halign(gtk4::Align::Fill);
     measured_lbl.set_xalign(1.0);
     measured_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -765,13 +765,13 @@ fn build_category_row_slot(id: CareCategoryId) -> CategoryRowSlot {
     let reclaim_lbl = gtk4::Label::new(Some("—"));
     reclaim_lbl.add_css_class("mono-xs-muted");
     reclaim_lbl.add_css_class("tabular-nums");
-    reclaim_lbl.set_size_request(92, -1);
+    reclaim_lbl.set_size_request(82, -1);
     reclaim_lbl.set_halign(gtk4::Align::Fill);
     reclaim_lbl.set_xalign(1.0);
     reclaim_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
     let badge = StatusBadge::new(BadgeTone::Muted, false, "Pending");
-    badge.widget().set_size_request(112, -1);
+    badge.widget().set_size_request(98, -1);
 
     hbox.append(&left);
     hbox.append(&measured_lbl);
@@ -1050,7 +1050,7 @@ fn refresh_all_ui(inner: &SystemCareInner) {
     };
     inner.status_badge.set_state(conf_tone, conf_lbl);
     let bar_msg = format!(
-        "Last scan {} ({} ms) • Est. reclaimable {} of {} measured ({} items eligible, {} excluded/read-only)",
+        "Last scan {} ({} ms) • Reclaimable {} of {} ({} eligible, {} excluded)",
         snap.sampled_time_hms,
         snap.scan_duration_ms,
         format_bytes_short(s.total_reclaimable_bytes),
