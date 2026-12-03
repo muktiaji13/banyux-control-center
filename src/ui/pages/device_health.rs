@@ -443,8 +443,16 @@ impl DeviceHealthPage {
                 set_bar_state(&self.cpu_bar, 0.0, HealthStatus::Healthy);
             }
             CpuUsage::Ready(pct) => {
-                set_label_with_status_tone(&self.cpu_usage_val, &format_percent(pct), None);
-                set_bar_state(&self.cpu_bar, (pct / 100.0) as f64, snap.report.cpu_status);
+                set_label_with_status_tone(
+                    &self.cpu_usage_val,
+                    &format_percent(pct),
+                    elevated_only_tone(snap.report.cpu_load_status),
+                );
+                set_bar_state(
+                    &self.cpu_bar,
+                    (pct / 100.0) as f64,
+                    snap.report.cpu_load_status,
+                );
             }
         }
 
@@ -506,7 +514,7 @@ impl DeviceHealthPage {
         set_label_with_status_tone(
             &self.mem_pct_val,
             &format_percent(snap.memory.usage_percent),
-            Some(snap.report.memory_status),
+            Some(snap.report.ram_status),
         );
 
         match snap.memory.swap_usage_percent {
@@ -518,7 +526,7 @@ impl DeviceHealthPage {
                     format_bytes_short(snap.memory.swap_total_bytes),
                     format_percent(swap_pct)
                 ),
-                None,
+                elevated_only_tone(snap.report.swap_status),
             ),
             None => set_label_with_status_tone(
                 &self.mem_swap_val,
@@ -530,7 +538,7 @@ impl DeviceHealthPage {
         set_bar_state(
             &self.mem_bar,
             (snap.memory.usage_percent / 100.0) as f64,
-            snap.report.memory_status,
+            snap.report.ram_status,
         );
     }
 
@@ -598,6 +606,15 @@ fn status_to_badge_tone(status: HealthStatus) -> BadgeTone {
         HealthStatus::AttentionNeeded => BadgeTone::Warning,
         HealthStatus::Critical => BadgeTone::Danger,
         HealthStatus::Unavailable => BadgeTone::Muted,
+    }
+}
+
+fn elevated_only_tone(status: HealthStatus) -> Option<HealthStatus> {
+    match status {
+        HealthStatus::AttentionNeeded | HealthStatus::Critical | HealthStatus::Unavailable => {
+            Some(status)
+        }
+        HealthStatus::Healthy => None,
     }
 }
 

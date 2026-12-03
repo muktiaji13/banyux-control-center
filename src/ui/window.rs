@@ -14,7 +14,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Once;
 use std::time::Duration;
 
@@ -39,6 +39,12 @@ impl ActiveTimers {
     }
 }
 
+impl Drop for ActiveTimers {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
 #[derive(Clone)]
 pub struct BanyuxShell {
     root: gtk4::Box,
@@ -60,14 +66,18 @@ impl BanyuxShell {
         stack.set_hexpand(true);
         stack.set_vexpand(true);
 
-        let stack_for_sidebar = stack.clone();
+        let stack_for_sidebar = stack.downgrade();
         let sidebar = SidebarView::new(&host, move |page| {
-            stack_for_sidebar.set_visible_child_name(page.stack_name());
+            if let Some(stk) = stack_for_sidebar.upgrade() {
+                stk.set_visible_child_name(page.stack_name());
+            }
         });
 
-        let stack_for_dash_nav = stack.clone();
+        let stack_for_dash_nav = stack.downgrade();
         let on_navigate: Rc<dyn Fn(PageId)> = Rc::new(move |page| {
-            stack_for_dash_nav.set_visible_child_name(page.stack_name());
+            if let Some(stk) = stack_for_dash_nav.upgrade() {
+                stk.set_visible_child_name(page.stack_name());
+            }
         });
 
         let dashboard_slot: Rc<RefCell<Option<DashboardPage>>> = Rc::new(RefCell::new(None));
@@ -143,7 +153,7 @@ impl BanyuxShell {
         root.append(&scroll);
 
         let sidebar_for_notify = sidebar.clone();
-        let timers_for_notify = timers.clone();
+        let timers_weak = Rc::downgrade(&timers);
         let collector_for_notify = collector.clone();
         let dash_for_notify = dashboard_slot.clone();
         let dh_for_notify = device_health_slot;
@@ -151,7 +161,10 @@ impl BanyuxShell {
         let device_health_interval = config.refresh.device_health_secs.max(1);
 
         stack.connect_visible_child_name_notify(move |stk| {
-            timers_for_notify.borrow_mut().stop_all();
+            let Some(timers_rc) = timers_weak.upgrade() else {
+                return;
+            };
+            timers_rc.borrow_mut().stop_all();
             let active = stk
                 .visible_child_name()
                 .and_then(|n| PageId::from_stack_name(&n))
@@ -160,13 +173,13 @@ impl BanyuxShell {
 
             match active {
                 PageId::Dashboard => activate_dashboard_monitoring(
-                    &timers_for_notify,
+                    &timers_rc,
                     &collector_for_notify,
                     &dash_for_notify,
                     dashboard_interval,
                 ),
                 PageId::DeviceHealth => activate_device_health_monitoring(
-                    &timers_for_notify,
+                    &timers_rc,
                     &collector_for_notify,
                     &dh_for_notify,
                     device_health_interval,
@@ -212,6 +225,10 @@ impl BanyuxShell {
     pub fn shutdown(&self) {
         self.timers.borrow_mut().stop_all();
     }
+
+    pub fn debug_weak_stack(&self) -> glib::WeakRef<gtk4::Stack> {
+        self.stack.downgrade()
+    }
 }
 
 fn refresh_dashboard_once(
@@ -243,10 +260,12 @@ fn schedule_page_timers(
     timers.borrow_mut().stop_all();
     tick();
 
-    let timers_warmup = timers.clone();
+    let timers_warmup: Weak<RefCell<ActiveTimers>> = Rc::downgrade(timers);
     let tick_warmup = tick.clone();
     let warmup_id = glib::timeout_add_local_once(Duration::from_millis(CPU_WARMUP_MS), move || {
-        timers_warmup.borrow_mut().warmup = None;
+        if let Some(t) = timers_warmup.upgrade() {
+            t.borrow_mut().warmup = None;
+        }
         tick_warmup();
     });
 
@@ -268,11 +287,15 @@ fn activate_dashboard_monitoring(
 ) {
     collector.borrow_mut().reset_baselines();
     let col = collector.clone();
-    let dash = dashboard.clone();
+    let dash = Rc::downgrade(dashboard);
     schedule_page_timers(
         timers,
         interval_secs,
-        Rc::new(move || refresh_dashboard_once(&col, &dash)),
+        Rc::new(move || {
+            if let Some(dash_rc) = dash.upgrade() {
+                refresh_dashboard_once(&col, &dash_rc);
+            }
+        }),
     );
 }
 
@@ -285,11 +308,15 @@ fn activate_device_health_monitoring(
 ) {
     collector.borrow_mut().reset_baselines();
     let col = collector.clone();
-    let dh = device_health.clone();
+    let dh = Rc::downgrade(device_health);
     schedule_page_timers(
         timers,
         interval_secs,
-        Rc::new(move || refresh_device_health_once(&col, &dh, &thresholds)),
+        Rc::new(move || {
+            if let Some(dh_rc) = dh.upgrade() {
+                refresh_device_health_once(&col, &dh_rc, &thresholds);
+            }
+        }),
     );
 }
 

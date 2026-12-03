@@ -180,4 +180,14 @@ fn verify_dashboard_and_page_scoped_timers() {
     assert_eq!(shell.active_timer_count(), 2);
     shell.shutdown();
     assert_eq!(shell.active_timer_count(), 0);
+
+    // Dropping BanyuxShell without explicit shutdown() must stop timers and release GtkStack (0 Rc/GObject cycles)
+    let leak_probe_shell = BanyuxShell::new(AppConfig::default());
+    let weak_stack = leak_probe_shell.debug_weak_stack();
+    drop(leak_probe_shell);
+    while ctx.iteration(false) {}
+    assert!(
+        weak_stack.upgrade().is_none(),
+        "GtkStack leaked due to strong reference cycle in BanyuxShell"
+    );
 }

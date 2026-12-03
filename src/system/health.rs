@@ -54,8 +54,11 @@ pub struct DeviceHealthReport {
     pub badge_text: &'static str,
     pub summary: String,
     pub cpu_status: HealthStatus,
+    pub cpu_load_status: HealthStatus,
     pub thermal_sensor_status: HealthStatus,
     pub memory_status: HealthStatus,
+    pub ram_status: HealthStatus,
+    pub swap_status: HealthStatus,
     pub storage_status: HealthStatus,
     pub smart_state: SmartHealthState,
 }
@@ -86,15 +89,19 @@ pub fn evaluate_device_health(
 
     let cpu_status = combine_available(&[cpu_load_status, thermal_sensor_status]);
 
-    let memory_status = if memory.total_bytes == 0 {
-        HealthStatus::Unavailable
+    let (ram_status, swap_status, memory_status) = if memory.total_bytes == 0 {
+        (
+            HealthStatus::Unavailable,
+            HealthStatus::Unavailable,
+            HealthStatus::Unavailable,
+        )
     } else {
-        let ram_status = classify_metric(
+        let ram_st = classify_metric(
             memory.usage_percent,
             thresholds.ram_warning_pct,
             thresholds.ram_critical_pct,
         );
-        let swap_status = match memory.swap_usage_percent {
+        let swap_st = match memory.swap_usage_percent {
             None => HealthStatus::Unavailable,
             Some(pct) => classify_metric(
                 pct,
@@ -102,7 +109,7 @@ pub fn evaluate_device_health(
                 thresholds.swap_critical_pct,
             ),
         };
-        combine_available(&[ram_status, swap_status])
+        (ram_st, swap_st, combine_available(&[ram_st, swap_st]))
     };
 
     let storage_status = match root_storage {
@@ -135,8 +142,11 @@ pub fn evaluate_device_health(
         badge_text,
         summary,
         cpu_status,
+        cpu_load_status,
         thermal_sensor_status,
         memory_status,
+        ram_status,
+        swap_status,
         storage_status,
         smart_state: SmartHealthState::Unavailable,
     }
