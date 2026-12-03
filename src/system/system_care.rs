@@ -2794,6 +2794,11 @@ fn scan_unclassified_cache_category(
     }
 
     let (_, excluded_preview) = previews.finish();
+    let confidence = if acc.exclusions.permission_denied > 0 {
+        ScanConfidence::PartialPermissions
+    } else {
+        ScanConfidence::UncertainReadOnly
+    };
     Some(CareCategoryReport {
         id: CareCategoryId::UnclassifiedUserCache,
         title: CareCategoryId::UnclassifiedUserCache.title(),
@@ -2801,7 +2806,7 @@ fn scan_unclassified_cache_category(
         display_path,
         target_root: cache_home.clone(),
         status: CategoryStatus::ReadOnlyPolicy,
-        confidence: ScanConfidence::UncertainReadOnly,
+        confidence,
         measured_bytes: Some(acc.measured_bytes),
         measured_items: acc.measured_items,
         reclaimable_bytes: 0,
@@ -3085,6 +3090,7 @@ pub fn collect_system_care_snapshot(
 
         if cat.confidence == ScanConfidence::PartialPermissions
             || cat.status == CategoryStatus::PermissionLimited
+            || cat.exclusions.permission_denied > 0
         {
             any_perm_limited = true;
         }
@@ -5236,6 +5242,16 @@ mod tests {
                 .find(|c| c.id == CareCategoryId::ThumbnailCache)
                 .unwrap();
             assert_eq!(th_rep.status, CategoryStatus::PermissionLimited);
+
+            let locked_unclass = cache.join("locked_unclassified_app");
+            fs::create_dir_all(&locked_unclass).unwrap();
+            fs::set_permissions(&locked_unclass, fs::Permissions::from_mode(0o000)).unwrap();
+            let unclass_perm_snap = collect_system_care_snapshot(&fx.paths, None, None).unwrap();
+            fs::set_permissions(&locked_unclass, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                unclass_perm_snap.summary.overall_confidence,
+                ScanConfidence::PartialPermissions
+            );
         }
     }
 }
