@@ -2,4 +2,7 @@
 // Copyright (C) 2026 Mukutist
 
 pub mod cpu;
+pub mod host;
 pub mod memory;
+pub mod process;
+pub mod storage;
