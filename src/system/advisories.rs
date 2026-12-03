@@ -318,7 +318,7 @@ fn sum_apt_deb_cache(dir: &Path) -> Option<u64> {
     Some(total)
 }
 
-fn read_ubuntu_updates_stamp(path: &Path) -> Option<(u32, u32)> {
+pub(crate) fn read_ubuntu_updates_stamp(path: &Path) -> Option<(u32, u32)> {
     let file = File::open(path).ok()?;
     let mut buf = String::new();
     file.take(4096).read_to_string(&mut buf).ok()?;

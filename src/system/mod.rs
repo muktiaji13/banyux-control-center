@@ -12,6 +12,7 @@ pub mod process;
 pub mod startup;
 pub mod storage;
 pub mod storage_scan;
+pub mod system_care;
 
 use crate::config::HealthThresholds;
 use advisories::{evaluate_advisories, AdvisoryPaths, OverallStatus, SystemAdvisory};
