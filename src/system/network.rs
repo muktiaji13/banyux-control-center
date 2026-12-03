@@ -39,6 +39,11 @@ impl NetworkCollector {
         Self::default()
     }
 
+    pub fn reset_baseline(&mut self) {
+        self.baseline = None;
+        self.last_state = None;
+    }
+
     pub fn sample(&mut self) -> NetworkState {
         let active_iface = detect_active_interface();
         let counters = fs::read_to_string("/proc/net/dev")

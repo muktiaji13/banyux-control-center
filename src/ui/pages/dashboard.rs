@@ -386,6 +386,7 @@ impl DashboardPage {
                     .set_tag("Unavailable", MetricTagTone::Muted);
                 self.storage_card.set_primary_value("Unavailable");
                 self.storage_card.set_secondary_label("/");
+                self.storage_card.widget().set_tooltip_text(None);
                 self.storage_card.set_progress(0.0, BarTone::Normal);
             }
         }
@@ -458,10 +459,9 @@ impl DashboardPage {
             return;
         }
 
-        let visible: Vec<&SystemAdvisory> = advisories.iter().take(5).collect();
-        let last_idx = visible.len().saturating_sub(1);
+        let last_idx = advisories.len().saturating_sub(1);
 
-        for (idx, adv) in visible.into_iter().enumerate() {
+        for (idx, adv) in advisories.iter().enumerate() {
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
             row.add_css_class(if idx == last_idx {
                 "alert-row-last"

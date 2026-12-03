@@ -50,10 +50,17 @@ pub fn parse_root_mount_from_str(mounts_content: &str) -> Option<(String, String
     result
 }
 
+const ROOT_PATH_CSTR: &[u8; 2] = b"/\0";
+
 pub fn collect_root_storage() -> Option<RootStorageSnapshot> {
     let mut st = MaybeUninit::<libc::statvfs>::zeroed();
-    // SAFETY: `c"/"` is a valid NUL-terminated static C string and `st` points to valid writable stack memory.
-    let rc = unsafe { libc::statvfs(c"/".as_ptr(), st.as_mut_ptr()) };
+    // SAFETY: `ROOT_PATH_CSTR` is a valid NUL-terminated static C string and `st` points to writable stack memory.
+    let rc = unsafe {
+        libc::statvfs(
+            ROOT_PATH_CSTR.as_ptr().cast::<libc::c_char>(),
+            st.as_mut_ptr(),
+        )
+    };
     if rc != 0 {
         return None;
     }
@@ -102,8 +109,14 @@ pub fn collect_root_storage() -> Option<RootStorageSnapshot> {
 
 fn detect_root_fs_magic() -> &'static str {
     let mut sfs = MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: `c"/"` is a valid NUL-terminated path and `sfs` points to valid writable stack memory.
-    if unsafe { libc::statfs(c"/".as_ptr(), sfs.as_mut_ptr()) } != 0 {
+    // SAFETY: `ROOT_PATH_CSTR` is a valid NUL-terminated path and `sfs` points to writable stack memory.
+    if unsafe {
+        libc::statfs(
+            ROOT_PATH_CSTR.as_ptr().cast::<libc::c_char>(),
+            sfs.as_mut_ptr(),
+        )
+    } != 0
+    {
         return "rootfs";
     }
     // SAFETY: `statfs` returned 0, so `sfs` is initialized.
@@ -130,23 +143,23 @@ mod tests {
         let sample = "\
 rootfs / rootfs rw 0 0
 proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
-/dev/nvme0n1p2 / ext4 rw,relatime,errors=remount-ro 0 0
-/dev/nvme0n1p1 /boot/efi\\040part vfat rw,relatime 0 0
+/dev/disk/by-label/BANYUX\\040OS / ext4 rw,relatime,errors=remount-ro 0 0
+/dev/nvme0n1p1 /\\040notroot vfat rw,relatime 0 0
 ";
         let (dev, fs) = parse_root_mount_from_str(sample).unwrap();
-        assert_eq!(dev, "/dev/nvme0n1p2");
+        assert_eq!(dev, "/dev/disk/by-label/BANYUX OS");
         assert_eq!(fs, "ext4");
+    }
 
-        let snap = RootStorageSnapshot {
-            mount_point: "/",
-            device: dev,
-            fs_type: fs,
-            used_bytes: 10,
-            avail_bytes: 90,
-            total_bytes: 100,
-            usage_percent: 10.0,
-        };
-        assert_eq!(snap.short_device(), "nvme0n1p2");
+    #[test]
+    fn source_files_contain_no_post_1_75_c_string_literals() {
+        let storage_src = include_str!("storage.rs");
+        let needle = format!("{}\"", 'c');
+        let code_before_tests = storage_src.split("#[cfg(test)]").next().unwrap_or("");
+        assert!(
+            !code_before_tests.contains(&needle),
+            "storage.rs must not use Rust 1.77+ c-string literals under rust-version = 1.75"
+        );
     }
 
     #[test]

@@ -86,4 +86,9 @@ impl DashboardCollector {
     pub fn debug_tracked_process_count(&self) -> usize {
         self.sys.processes().len()
     }
+
+    pub fn reset_baselines(&mut self) {
+        self.cpu.reset_baseline();
+        self.network.reset_baseline();
+    }
 }

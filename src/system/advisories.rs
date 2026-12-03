@@ -188,17 +188,27 @@ pub fn evaluate_advisories(
     if let Some((total_updates, security_updates)) =
         read_ubuntu_updates_stamp(&paths.updates_available_file)
     {
-        if total_updates > 0 || security_updates > 0 {
+        if total_updates > 0 {
             let (title, description) = if security_updates > 0 {
+                let sec_noun = if security_updates == 1 {
+                    "security update"
+                } else {
+                    "security updates"
+                };
                 (
-                    format!("{security_updates} security updates available"),
+                    format!("{security_updates} {sec_noun} available"),
                     format!(
-                        "{total_updates} total package updates are pending review in System Care."
+                        "{total_updates} total package update(s) are pending review in System Care."
                     ),
                 )
             } else {
+                let pkg_noun = if total_updates == 1 {
+                    "package update"
+                } else {
+                    "package updates"
+                };
                 (
-                    format!("{total_updates} package updates available"),
+                    format!("{total_updates} {pkg_noun} available"),
                     "Pending Ubuntu/BANYUX package updates are ready for review.".to_string(),
                 )
             };
@@ -323,9 +333,12 @@ pub fn parse_ubuntu_updates_stamp(content: &str) -> Option<(u32, u32)> {
             continue;
         };
         let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("security update") {
+        if lower.contains("esm") {
+            continue;
+        }
+        if lower.contains("standard security update") {
             security_updates = count;
-        } else if lower.contains("updates can be applied") || lower.contains("can be updated") {
+        } else if lower.contains("can be applied immediately") || lower.contains("can be updated") {
             total_updates = Some(count);
         }
     }

@@ -31,6 +31,11 @@ impl CpuCollector {
         Self::default()
     }
 
+    pub fn reset_baseline(&mut self) {
+        self.last_sample_at = None;
+        self.last_ready_pct = None;
+    }
+
     pub fn sample(&mut self, sys: &mut System) -> CpuSnapshot {
         let now = Instant::now();
         let kind = CpuRefreshKind::new().with_cpu_usage();
@@ -56,11 +61,12 @@ impl CpuCollector {
             }
         };
 
-        let logical_cores = sys.cpus().len().max(
-            std::thread::available_parallelism()
+        let logical_cores = match sys.cpus().len() {
+            0 => std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1),
-        );
+            n => n,
+        };
 
         let temperature_celsius = read_cpu_temperature_from_roots(
             Path::new("/sys/class/hwmon"),

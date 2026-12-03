@@ -63,6 +63,7 @@ To measure real memory (`VmRSS`, `RssAnon`, `Pss`), thread count (`Threads`), an
 
 ```bash
 # 1. Launch release binary in background on a desktop session
+#    (Optional: set BANYUX_INITIAL_PAGE=device-health to measure idle placeholder overhead)
 ./target/release/banyux-control-center &
 APP_PID=$!
 

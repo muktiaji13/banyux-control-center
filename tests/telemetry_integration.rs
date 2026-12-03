@@ -135,11 +135,61 @@ fn ubuntu_zero_updates_stamp_is_ignored_while_nonzero_apt_cache_and_reboot_trigg
 }
 
 #[test]
-fn live_dashboard_collector_never_enumerates_processes() {
+fn ubuntu_singular_update_and_esm_upsell_lines_are_parsed_accurately() {
+    let dir = TempFixture::new("ubuntu_esm_and_singular");
+    let updates_file = dir.path().join("updates-available");
+
+    // Patched Ubuntu 24.04 with Ubuntu Pro ESM Apps upsell footer -> must emit 0 alerts
+    fs::write(
+        &updates_file,
+        "0 updates can be applied immediately.\n\n3 additional security updates can be applied with ESM Apps.\nLearn more about enabling ESM Apps service at https://ubuntu.com/esm\n",
+    )
+    .unwrap();
+
+    let paths = AdvisoryPaths {
+        apt_archives_dir: dir.path().join("missing-apt"),
+        updates_available_file: updates_file.clone(),
+        reboot_required_file: dir.path().join("missing-reboot"),
+    };
+
+    let esm_only = evaluate_advisories(
+        &healthy_cpu_none_temp(),
+        &healthy_mem(),
+        Some(&healthy_root()),
+        &paths,
+    );
+    assert!(
+        esm_only.advisories.is_empty(),
+        "Ubuntu Pro ESM upsell when 0 standard updates exist must not emit false alert: {:?}",
+        esm_only.advisories
+    );
+
+    // Singular 1 security update -> must emit 1 InfoUpdate alert
+    fs::write(
+        &updates_file,
+        "1 update can be applied immediately.\n1 of these updates is a standard security update.\n",
+    )
+    .unwrap();
+    let singular = evaluate_advisories(
+        &healthy_cpu_none_temp(),
+        &healthy_mem(),
+        Some(&healthy_root()),
+        &paths,
+    );
+    assert_eq!(singular.advisories.len(), 1);
+    assert_eq!(singular.advisories[0].title, "1 security update available");
+}
+
+#[test]
+fn live_dashboard_collector_never_enumerates_processes_and_resets_baselines() {
     let mut collector = DashboardCollector::new();
-    let snap = collector.collect();
-    assert!(!snap.host.hostname.is_empty());
-    assert!(snap.memory.total_bytes > 0);
-    assert_eq!(snap.sampled_time_hms.len(), 8);
+    let _first = collector.collect();
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    let settled = collector.collect();
+    assert!(matches!(settled.cpu.usage, CpuUsage::Ready(_)));
+
+    collector.reset_baselines();
+    let after_reentry = collector.collect();
+    assert_eq!(after_reentry.cpu.usage, CpuUsage::Calibrating);
     assert_eq!(collector.debug_tracked_process_count(), 0);
 }

@@ -72,9 +72,11 @@ impl BanyuxShell {
         let dashboard_slot: Rc<RefCell<Option<DashboardPage>>> = Rc::new(RefCell::new(None));
 
         let collector_manual = collector.clone();
-        let dash_manual = dashboard_slot.clone();
+        let dash_manual = Rc::downgrade(&dashboard_slot);
         let on_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
-            refresh_dashboard_once(&collector_manual, &dash_manual);
+            if let Some(dash_rc) = dash_manual.upgrade() {
+                refresh_dashboard_once(&collector_manual, &dash_rc);
+            }
         });
 
         let dashboard_page = DashboardPage::new(&host, on_navigate, on_manual_refresh);
@@ -207,6 +209,7 @@ fn activate_dashboard_monitoring(
     interval_secs: u32,
 ) {
     timers.borrow_mut().stop_all();
+    collector.borrow_mut().reset_baselines();
     refresh_dashboard_once(collector, dashboard);
 
     let timers_warmup = timers.clone();
@@ -261,18 +264,6 @@ pub fn build_application_window(
         .child(shell.widget())
         .build();
     window.add_css_class("banyux-window");
-
-    // Optional startup route hook via GAction so automated checks can switch pages cleanly
-    let shell_action = shell.clone();
-    let nav_action = gtk4::gio::SimpleAction::new("navigate", Some(glib::VariantTy::STRING));
-    nav_action.connect_activate(move |_, param| {
-        if let Some(name) = param.and_then(|v| v.get::<String>()) {
-            if let Some(page) = PageId::from_stack_name(&name) {
-                shell_action.navigate_to(page);
-            }
-        }
-    });
-    window.add_action(&nav_action);
 
     if let Ok(initial) = std::env::var("BANYUX_INITIAL_PAGE") {
         if let Some(page) = PageId::from_stack_name(initial.trim()) {

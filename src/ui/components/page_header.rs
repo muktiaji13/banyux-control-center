@@ -7,24 +7,22 @@ use gtk4::prelude::*;
 #[derive(Clone)]
 pub struct PageHeader {
     root: gtk4::Box,
-    title_label: gtk4::Label,
     subtitle_label: gtk4::Label,
     sampled_label: Option<gtk4::Label>,
 }
 
 impl PageHeader {
     pub fn new_simple(title: &str, subtitle: &str) -> Self {
-        let (root, title_label, subtitle_label) = build_base_header(title, subtitle);
+        let (root, subtitle_label) = build_base_header(title, subtitle);
         Self {
             root,
-            title_label,
             subtitle_label,
             sampled_label: None,
         }
     }
 
     pub fn new_with_refresh(title: &str, subtitle: &str, on_refresh: impl Fn() + 'static) -> Self {
-        let (root, title_label, subtitle_label) = build_base_header(title, subtitle);
+        let (root, subtitle_label) = build_base_header(title, subtitle);
 
         let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         actions.set_valign(gtk4::Align::Center);
@@ -50,7 +48,6 @@ impl PageHeader {
 
         Self {
             root,
-            title_label,
             subtitle_label,
             sampled_label: Some(sampled_label),
         }
@@ -58,10 +55,6 @@ impl PageHeader {
 
     pub fn widget(&self) -> &gtk4::Box {
         &self.root
-    }
-
-    pub fn set_title(&self, title: &str) {
-        self.title_label.set_text(title);
     }
 
     pub fn set_subtitle(&self, subtitle: &str) {
@@ -75,7 +68,7 @@ impl PageHeader {
     }
 }
 
-fn build_base_header(title: &str, subtitle: &str) -> (gtk4::Box, gtk4::Label, gtk4::Label) {
+fn build_base_header(title: &str, subtitle: &str) -> (gtk4::Box, gtk4::Label) {
     let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
     root.add_css_class("page-header-bar");
     root.set_hexpand(true);
@@ -97,5 +90,5 @@ fn build_base_header(title: &str, subtitle: &str) -> (gtk4::Box, gtk4::Label, gt
     text_col.append(&subtitle_label);
     root.append(&text_col);
 
-    (root, title_label, subtitle_label)
+    (root, subtitle_label)
 }
