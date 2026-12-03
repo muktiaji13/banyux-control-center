@@ -4,8 +4,11 @@
 use crate::config::MIN_CPU_SAMPLE_GAP_MS;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use sysinfo::{CpuRefreshKind, System};
+
+static CPU_MODEL_NAME: OnceLock<Option<String>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CpuUsage {
@@ -15,6 +18,7 @@ pub enum CpuUsage {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CpuSnapshot {
+    pub model_name: Option<String>,
     pub usage: CpuUsage,
     pub logical_cores: usize,
     pub temperature_celsius: Option<f32>,
@@ -73,12 +77,49 @@ impl CpuCollector {
             Path::new("/sys/class/thermal"),
         );
 
+        let model_name = CPU_MODEL_NAME
+            .get_or_init(|| {
+                fs::read_to_string("/proc/cpuinfo")
+                    .ok()
+                    .and_then(|raw| parse_cpu_model_from_str(&raw))
+            })
+            .clone();
+
         CpuSnapshot {
+            model_name,
             usage,
             logical_cores,
             temperature_celsius,
         }
     }
+}
+
+pub fn parse_cpu_model_from_str(content: &str) -> Option<String> {
+    let mut primary = None;
+    let mut fallback = None;
+
+    for line in content.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("model name") || key.eq_ignore_ascii_case("model") {
+            primary = Some(val.to_string());
+            break;
+        }
+        if fallback.is_none()
+            && (key.eq_ignore_ascii_case("hardware")
+                || (key == "Processor" && val.chars().any(|c| !c.is_ascii_digit())))
+        {
+            fallback = Some(val.to_string());
+        }
+    }
+
+    primary.or(fallback)
 }
 
 pub fn read_cpu_temperature_from_roots(hwmon_root: &Path, thermal_root: &Path) -> Option<f32> {
@@ -276,5 +317,26 @@ mod tests {
         let temp =
             read_cpu_temperature_from_roots(&tmp.path().join("hwmon"), &tmp.path().join("thermal"));
         assert_eq!(temp, Some(46.5));
+    }
+
+    #[test]
+    fn cpu_model_parser_handles_x86_arm_and_missing_fields() {
+        let x86 = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Celeron(R) N4020 CPU @ 1.10GHz\n";
+        assert_eq!(
+            parse_cpu_model_from_str(x86),
+            Some("Intel(R) Celeron(R) N4020 CPU @ 1.10GHz".to_string())
+        );
+
+        let arm = "Processor\t: AArch64 Processor rev 4 (aarch64)\nModel\t\t: Raspberry Pi 4 Model B\n";
+        assert_eq!(
+            parse_cpu_model_from_str(arm),
+            Some("Raspberry Pi 4 Model B".to_string())
+        );
+
+        assert_eq!(parse_cpu_model_from_str(""), None);
+        assert_eq!(
+            parse_cpu_model_from_str("processor\t: 0\nvendor_id\t: KVM\n"),
+            None
+        );
     }
 }

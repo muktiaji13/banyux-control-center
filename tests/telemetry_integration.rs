@@ -42,18 +42,21 @@ impl Drop for TempFixture {
 
 fn healthy_cpu_none_temp() -> CpuSnapshot {
     CpuSnapshot {
+        model_name: Some("Intel(R) Celeron(R) N4020 CPU @ 1.10GHz".to_string()),
         usage: CpuUsage::Ready(14.2),
-        logical_cores: 8,
+        logical_cores: 2,
         temperature_celsius: None,
     }
 }
 
 fn healthy_mem() -> MemorySnapshot {
-    MemorySnapshot {
-        used_bytes: 4 * 1024 * 1024 * 1024,
-        total_bytes: 16 * 1024 * 1024 * 1024,
-        usage_percent: 25.0,
-    }
+    MemorySnapshot::from_raw(
+        8 * 1024 * 1024 * 1024,
+        2 * 1024 * 1024 * 1024,
+        6 * 1024 * 1024 * 1024,
+        0,
+        0,
+    )
 }
 
 fn healthy_root() -> RootStorageSnapshot {

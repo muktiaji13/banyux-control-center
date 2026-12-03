@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
+use crate::config::HealthThresholds;
 use crate::system::cpu::CpuSnapshot;
 use crate::system::memory::MemorySnapshot;
 use crate::system::storage::RootStorageSnapshot;

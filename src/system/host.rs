@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Mukutist
 
 use std::env;
+use std::ffi::CStr;
 use std::fs;
+use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 use sysinfo::System;
 
@@ -12,6 +14,7 @@ pub struct HostSummary {
     pub hostname: String,
     pub os_pretty_name: String,
     pub kernel_release: String,
+    pub cpu_arch: String,
     pub uptime_secs: u64,
 }
 
@@ -21,6 +24,7 @@ struct StaticHostIdentity {
     hostname: String,
     os_pretty_name: String,
     kernel_release: String,
+    cpu_arch: String,
 }
 
 static HOST_IDENTITY: OnceLock<StaticHostIdentity> = OnceLock::new();
@@ -76,6 +80,24 @@ fn detect_username() -> String {
     "user".to_string()
 }
 
+fn detect_cpu_arch() -> String {
+    let mut uts = MaybeUninit::<libc::utsname>::zeroed();
+    // SAFETY: `uts` points to valid writable stack memory for `libc::uname`.
+    if unsafe { libc::uname(uts.as_mut_ptr()) } == 0 {
+        // SAFETY: `uname` succeeded and `machine` is a NUL-terminated fixed-size buffer.
+        let uts = unsafe { uts.assume_init() };
+        // SAFETY: `uts.machine` is NUL-terminated by POSIX `uname`.
+        let machine = unsafe { CStr::from_ptr(uts.machine.as_ptr()) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        if !machine.is_empty() {
+            return machine;
+        }
+    }
+    env::consts::ARCH.to_string()
+}
+
 pub fn collect_host_summary() -> HostSummary {
     let identity = HOST_IDENTITY.get_or_init(|| {
         let os_pretty_name = fs::read_to_string("/etc/os-release")
@@ -91,6 +113,7 @@ pub fn collect_host_summary() -> HostSummary {
             hostname,
             os_pretty_name,
             kernel_release,
+            cpu_arch: detect_cpu_arch(),
         }
     });
 
@@ -99,6 +122,7 @@ pub fn collect_host_summary() -> HostSummary {
         hostname: identity.hostname.clone(),
         os_pretty_name: identity.os_pretty_name.clone(),
         kernel_release: identity.kernel_release.clone(),
+        cpu_arch: identity.cpu_arch.clone(),
         uptime_secs: System::uptime(),
     }
 }
@@ -117,5 +141,6 @@ mod tests {
         let host = collect_host_summary();
         assert!(!host.hostname.is_empty());
         assert!(!host.kernel_release.is_empty());
+        assert!(!host.cpu_arch.is_empty());
     }
 }
