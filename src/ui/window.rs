@@ -1175,12 +1175,12 @@ fn register_system_care_receiver(
                             }
                             SystemCareWorkerEvent::ScanCompleted { epoch, snapshot } => {
                                 if cur_scan_ep != 0 && epoch == cur_scan_ep {
-                                    latest_snapshot = Some(snapshot);
+                                    latest_snapshot = Some((epoch, snapshot));
                                 }
                             }
                             SystemCareWorkerEvent::CleanupCompleted { epoch, outcome } => {
                                 if cur_clean_ep != 0 && epoch == cur_clean_ep {
-                                    latest_cleanup = Some(outcome);
+                                    latest_cleanup = Some((epoch, outcome));
                                 }
                             }
                         }
@@ -1198,9 +1198,14 @@ fn register_system_care_receiver(
                 let Some(page) = sc_rc.borrow().as_ref().cloned() else {
                     return;
                 };
-                if let Some(outcome) = latest_cleanup {
+                if let Some((clean_ep, outcome)) = latest_cleanup {
                     page.apply_cleanup_outcome(outcome);
-                } else if let Some(snapshot) = latest_snapshot {
+                    if let Some((snap_ep, snapshot)) = latest_snapshot {
+                        if snap_ep > clean_ep {
+                            page.apply_snapshot(snapshot);
+                        }
+                    }
+                } else if let Some((_, snapshot)) = latest_snapshot {
                     page.apply_snapshot(snapshot);
                 } else if let Some(progress) = latest_progress {
                     page.apply_scan_progress(progress);

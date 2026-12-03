@@ -7,7 +7,7 @@ use crate::system::storage::has_path_prefix;
 use crate::utils::format::format_bytes_short;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::mem::MaybeUninit;
@@ -25,7 +25,7 @@ pub const MAX_AUDIT_RECORDS: usize = 20;
 pub const MIN_TEMP_IDLE_AGE_SECS: u64 = 86_400;
 
 const MAX_SCAN_DEPTH: usize = 20;
-const MAX_CLEANUP_DEPTH: usize = 16;
+const MAX_CLEANUP_DEPTH: usize = MAX_SCAN_DEPTH;
 const CANCEL_CHECK_STRIDE: u64 = 64;
 const PROGRESS_THROTTLE_MS: u64 = 100;
 
@@ -453,15 +453,193 @@ fn parse_mount_points(mounts_file: &Path) -> HashSet<PathBuf> {
     set
 }
 
-fn is_forbidden_system_prefix(path_str: &str) -> bool {
+fn is_forbidden_system_prefix_for_paths(candidate: &Path, paths: &SystemCarePaths) -> bool {
+    let path_str = candidate.to_string_lossy();
+    if path_str == "/" || path_str == "/home" || path_str == "/media" {
+        return true;
+    }
+    // Support ostree/immutable Linux layouts where `$HOME` is legitimately `/var/home/<user>`
+    if let Some(home) = paths.home_dir.as_deref() {
+        let home_str = home.to_string_lossy();
+        if has_path_prefix(&home_str, "/var/home")
+            && home != Path::new("/var/home")
+            && candidate.starts_with(home)
+        {
+            return false;
+        }
+    }
     const SYSTEM_ROOTS: [&str; 17] = [
         "/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64", "/var", "/opt", "/boot", "/proc",
         "/sys", "/dev", "/run", "/snap", "/root", "/srv", "/mnt",
     ];
-    if path_str == "/" || path_str == "/home" || path_str == "/media" {
-        return true;
+    SYSTEM_ROOTS.iter().any(|p| has_path_prefix(&path_str, p))
+}
+
+fn is_protected_user_top_dir(comp_lower: &str) -> bool {
+    matches!(
+        comp_lower,
+        "documents"
+            | "downloads"
+            | "desktop"
+            | "pictures"
+            | "music"
+            | "videos"
+            | "projects"
+            | "public"
+            | "templates"
+            | ".config"
+            | ".ssh"
+            | ".gnupg"
+            | ".pki"
+            | ".mozilla"
+            | "snap"
+    )
+}
+
+fn validate_safe_cache_home(cache_home: &Path, paths: &SystemCarePaths) -> Result<(), String> {
+    if !cache_home.is_absolute()
+        || has_unsafe_components(cache_home)
+        || cache_home == Path::new("/")
+    {
+        return Err(format!(
+            "Unsafe cache root configuration '{}'.",
+            cache_home.display()
+        ));
     }
-    SYSTEM_ROOTS.iter().any(|p| has_path_prefix(path_str, p))
+    if is_forbidden_system_prefix_for_paths(cache_home, paths) {
+        return Err(format!(
+            "Refusing cache root '{}' inside protected system hierarchy.",
+            cache_home.display()
+        ));
+    }
+    if cache_home == paths.tmp_dir || cache_home.starts_with(&paths.tmp_dir) {
+        return Err(format!(
+            "Refusing cache root '{}' overlapping temporary directory '{}'.",
+            cache_home.display(),
+            paths.tmp_dir.display()
+        ));
+    }
+    if let Some(home) = paths.home_dir.as_deref() {
+        if cache_home == home {
+            return Err(format!(
+                "Refusing XDG_CACHE_HOME equal to user home '{}'.",
+                home.display()
+            ));
+        }
+        if let Ok(rel) = cache_home.strip_prefix(home) {
+            let mut comps = rel.components();
+            let Some(Component::Normal(first)) = comps.next() else {
+                return Err(format!(
+                    "Invalid relative cache root '{}'.",
+                    cache_home.display()
+                ));
+            };
+            let first_lower = first.to_string_lossy().to_ascii_lowercase();
+            if is_protected_user_top_dir(&first_lower) {
+                return Err(format!(
+                    "Refusing XDG_CACHE_HOME '{}' inside user data/config directory.",
+                    cache_home.display()
+                ));
+            }
+            let has_cache_marker = rel.components().any(|c| match c {
+                Component::Normal(os) => {
+                    os.to_string_lossy().to_ascii_lowercase().contains("cache")
+                }
+                _ => false,
+            });
+            if !has_cache_marker {
+                return Err(format!(
+                    "Refusing XDG_CACHE_HOME '{}' without an explicit cache directory component.",
+                    cache_home.display()
+                ));
+            }
+            return Ok(());
+        }
+    }
+
+    // External cache directory outside `$HOME` (e.g. secondary SSD): require explicit `cache` name
+    let leaf_ok = cache_home
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase().contains("cache"))
+        .unwrap_or(false);
+    if !leaf_ok {
+        return Err(format!(
+            "Refusing external XDG_CACHE_HOME '{}' whose directory name does not identify a cache.",
+            cache_home.display()
+        ));
+    }
+    if let Some(parent) = cache_home.parent() {
+        if let Ok(psym) = fs::symlink_metadata(parent) {
+            if psym.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing external XDG_CACHE_HOME under symlinked parent '{}'.",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_safe_trash_dir(trash_dir: &Path, paths: &SystemCarePaths) -> Result<(), String> {
+    if !trash_dir.is_absolute() || has_unsafe_components(trash_dir) || trash_dir == Path::new("/") {
+        return Err(format!(
+            "Unsafe Trash root configuration '{}'.",
+            trash_dir.display()
+        ));
+    }
+    if is_forbidden_system_prefix_for_paths(trash_dir, paths) {
+        return Err(format!(
+            "Refusing Trash root '{}' inside protected system hierarchy.",
+            trash_dir.display()
+        ));
+    }
+    if trash_dir == paths.tmp_dir || trash_dir.starts_with(&paths.tmp_dir) {
+        return Err(format!(
+            "Refusing Trash root '{}' overlapping temporary directory '{}'.",
+            trash_dir.display(),
+            paths.tmp_dir.display()
+        ));
+    }
+    let leaf_ok = trash_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n == "Trash" || n.starts_with(".Trash"))
+        .unwrap_or(false);
+    if !leaf_ok {
+        return Err(format!(
+            "Refusing Trash root '{}' without explicit Trash directory leaf.",
+            trash_dir.display()
+        ));
+    }
+    if let Some(home) = paths.home_dir.as_deref() {
+        if trash_dir == home {
+            return Err(format!(
+                "Refusing Trash root equal to user home '{}'.",
+                home.display()
+            ));
+        }
+        if let Ok(rel) = trash_dir.strip_prefix(home) {
+            if let Some(Component::Normal(first)) = rel.components().next() {
+                if is_protected_user_top_dir(&first.to_string_lossy().to_ascii_lowercase()) {
+                    return Err(format!(
+                        "Refusing Trash root '{}' inside user data/config directory.",
+                        trash_dir.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_cleanup_anchor<'a>(base_dir: &'a Path, paths: &'a SystemCarePaths) -> &'a Path {
+    if let Some(home) = paths.home_dir.as_deref() {
+        if base_dir.starts_with(home) {
+            return home;
+        }
+    }
+    base_dir
 }
 
 pub fn validate_cleanup_root_path(candidate: &Path, paths: &SystemCarePaths) -> Result<(), String> {
@@ -482,6 +660,13 @@ pub fn validate_cleanup_root_path(candidate: &Path, paths: &SystemCarePaths) -> 
         return Err("Refusing to clean filesystem root '/'.".to_string());
     }
 
+    if is_forbidden_system_prefix_for_paths(candidate, paths) {
+        return Err(format!(
+            "Refusing to clean protected system path '{}'.",
+            candidate.display()
+        ));
+    }
+
     if let Some(home) = &paths.home_dir {
         if candidate == home {
             return Err(format!(
@@ -495,6 +680,14 @@ pub fn validate_cleanup_root_path(candidate: &Path, paths: &SystemCarePaths) -> 
             return Err(format!(
                 "Refusing to clean broad cache root '{}' without category scoping.",
                 cache.display()
+            ));
+        }
+    }
+    if let Some(trash) = &paths.trash_dir {
+        if candidate == trash {
+            return Err(format!(
+                "Refusing to delete Trash root '{}' itself.",
+                trash.display()
             ));
         }
     }
@@ -516,17 +709,22 @@ pub fn validate_cleanup_root_path(candidate: &Path, paths: &SystemCarePaths) -> 
 
     // Verify `candidate` falls strictly under one of the approved user cleanup roots
     let under_tmp = candidate.starts_with(&paths.tmp_dir) && candidate != paths.tmp_dir;
-    let under_thumbnails = paths
+    let valid_cache_home = paths
         .cache_home
-        .as_ref()
+        .as_deref()
+        .filter(|c| validate_safe_cache_home(c, paths).is_ok());
+    let valid_trash_dir = paths
+        .trash_dir
+        .as_deref()
+        .filter(|t| validate_safe_trash_dir(t, paths).is_ok());
+
+    let under_thumbnails = valid_cache_home
         .map(|c| {
             let th = c.join("thumbnails");
             candidate == th || candidate.starts_with(&th)
         })
         .unwrap_or(false);
-    let under_tooling = paths
-        .cache_home
-        .as_ref()
+    let under_tooling = valid_cache_home
         .map(|c| {
             ALLOWED_TOOLING_CACHES.iter().any(|(sub, _)| {
                 let dir = c.join(sub);
@@ -534,9 +732,7 @@ pub fn validate_cleanup_root_path(candidate: &Path, paths: &SystemCarePaths) -> 
             })
         })
         .unwrap_or(false);
-    let under_trash = paths
-        .trash_dir
-        .as_ref()
+    let under_trash = valid_trash_dir
         .map(|t| {
             ["files", "info", "expunged"].iter().any(|sub| {
                 let dir = t.join(sub);
@@ -546,12 +742,6 @@ pub fn validate_cleanup_root_path(candidate: &Path, paths: &SystemCarePaths) -> 
         .unwrap_or(false);
 
     if !(under_tmp || under_thumbnails || under_tooling || under_trash) {
-        if is_forbidden_system_prefix(&cand_str) {
-            return Err(format!(
-                "Refusing to clean protected system path '{}'.",
-                candidate.display()
-            ));
-        }
         return Err(format!(
             "Rejected path '{}' outside approved user cleanup roots.",
             candidate.display()
@@ -561,8 +751,10 @@ pub fn validate_cleanup_root_path(candidate: &Path, paths: &SystemCarePaths) -> 
     // Reject if candidate or any intermediate component from its base anchor is a symlink
     let anchor = if under_tmp {
         Some(paths.tmp_dir.as_path())
+    } else if under_thumbnails || under_tooling {
+        valid_cache_home.map(|c| resolve_cleanup_anchor(c, paths))
     } else {
-        paths.home_dir.as_deref()
+        valid_trash_dir.map(|t| resolve_cleanup_anchor(t, paths))
     };
     if let Some(base) = anchor {
         if let Ok(base_sym) = fs::symlink_metadata(base) {
@@ -594,7 +786,8 @@ pub fn validate_cleanup_root_path(candidate: &Path, paths: &SystemCarePaths) -> 
 
 struct ActiveProcessContext {
     running_bins: HashSet<String>,
-    open_paths: Vec<PathBuf>,
+    open_paths: HashSet<PathBuf>,
+    scoped_cwds: HashSet<PathBuf>,
     open_inodes: HashSet<(u64, u64)>,
 }
 
@@ -611,7 +804,6 @@ fn normalize_bin_basename(raw_arg: &str) -> Option<String> {
     if base.is_empty() {
         return None;
     }
-    // Also map versioned python/pip binaries (`python3.12` -> `python3`, `pip3.12` -> `pip3`)
     Some(base)
 }
 
@@ -627,19 +819,61 @@ fn insert_bin_and_family(set: &mut HashSet<String>, raw_arg: &str) {
     set.insert(base);
 }
 
+fn build_scoped_root_mappings(paths: &SystemCarePaths) -> Vec<(PathBuf, PathBuf)> {
+    let mut mappings = Vec::with_capacity(6);
+    for root_opt in [
+        Some(paths.tmp_dir.as_path()),
+        paths.cache_home.as_deref(),
+        paths.trash_dir.as_deref(),
+    ] {
+        let Some(logical) = root_opt else {
+            continue;
+        };
+        mappings.push((logical.to_path_buf(), logical.to_path_buf()));
+        if let Ok(canon) = fs::canonicalize(logical) {
+            if canon != logical {
+                mappings.push((canon, logical.to_path_buf()));
+            }
+        }
+    }
+    mappings
+}
+
+fn map_to_scoped_logical(
+    raw_target: &Path,
+    mappings: &[(PathBuf, PathBuf)],
+) -> Option<(PathBuf, bool)> {
+    for (match_prefix, logical_root) in mappings {
+        if let Ok(rel) = raw_target.strip_prefix(match_prefix) {
+            let is_strict_descendant = !rel.as_os_str().is_empty();
+            let mapped = if is_strict_descendant {
+                logical_root.join(rel)
+            } else {
+                logical_root.clone()
+            };
+            return Some((mapped, is_strict_descendant));
+        }
+    }
+    None
+}
+
 impl ActiveProcessContext {
     fn collect(paths: &SystemCarePaths) -> Self {
         let mut running_bins = HashSet::new();
-        let mut open_paths = Vec::new();
+        let mut open_paths = HashSet::new();
+        let mut scoped_cwds = HashSet::new();
         let mut open_inodes = HashSet::new();
 
         let Ok(rd) = fs::read_dir(&paths.proc_root) else {
             return Self {
                 running_bins,
                 open_paths,
+                scoped_cwds,
                 open_inodes,
             };
         };
+
+        let scoped_mappings = build_scoped_root_mappings(paths);
 
         for entry in rd.flatten() {
             let fname = entry.file_name();
@@ -686,7 +920,7 @@ impl ActiveProcessContext {
                 let mut cmd_bytes = Vec::new();
                 if cmd_file.take(4096).read_to_end(&mut cmd_bytes).is_ok() && !cmd_bytes.is_empty()
                 {
-                    for arg in cmd_bytes.split(|&b| b == 0).take(3) {
+                    for arg in cmd_bytes.split(|&b| b == 0).take(16) {
                         if !arg.is_empty() {
                             let s = String::from_utf8_lossy(arg);
                             if !s.starts_with('-') {
@@ -698,22 +932,38 @@ impl ActiveProcessContext {
             }
 
             if let Ok(cwd) = fs::read_link(pdir.join("cwd")) {
-                if let Ok(meta) = fs::symlink_metadata(&cwd) {
-                    let dev = effective_dev(&cwd, meta.dev(), &paths.dev_overrides);
-                    open_inodes.insert((dev, meta.ino()));
+                if let Some((logical_cwd, is_strict_descendant)) =
+                    map_to_scoped_logical(&cwd, &scoped_mappings)
+                {
+                    if is_strict_descendant {
+                        if let Ok(meta) = fs::symlink_metadata(&cwd) {
+                            let dev = effective_dev(&logical_cwd, meta.dev(), &paths.dev_overrides);
+                            open_inodes.insert((dev, meta.ino()));
+                        }
+                        scoped_cwds.insert(logical_cwd.clone());
+                        open_paths.insert(logical_cwd);
+                    }
                 }
-                open_paths.push(cwd);
             }
 
             if let Ok(fds) = fs::read_dir(pdir.join("fd")) {
                 for fd_ent in fds.flatten() {
                     if let Ok(target) = fs::read_link(fd_ent.path()) {
-                        if target.is_absolute() {
+                        if !target.is_absolute() {
+                            continue;
+                        }
+                        if let Some((logical_target, _)) =
+                            map_to_scoped_logical(&target, &scoped_mappings)
+                        {
                             if let Ok(meta) = fs::symlink_metadata(&target) {
-                                let dev = effective_dev(&target, meta.dev(), &paths.dev_overrides);
+                                let dev = effective_dev(
+                                    &logical_target,
+                                    meta.dev(),
+                                    &paths.dev_overrides,
+                                );
                                 open_inodes.insert((dev, meta.ino()));
                             }
-                            open_paths.push(target);
+                            open_paths.insert(logical_target);
                         }
                     }
                 }
@@ -723,17 +973,23 @@ impl ActiveProcessContext {
         Self {
             running_bins,
             open_paths,
+            scoped_cwds,
             open_inodes,
         }
     }
 
     fn is_in_use(&self, path: &Path, inode: (u64, u64)) -> bool {
-        if self.open_inodes.contains(&inode) {
+        if self.open_inodes.contains(&inode) || self.open_paths.contains(path) {
             return true;
         }
-        self.open_paths
+        if self
+            .scoped_cwds
             .iter()
-            .any(|op| op == path || op.starts_with(path))
+            .any(|cwd| path == cwd || path.starts_with(cwd) || cwd.starts_with(path))
+        {
+            return true;
+        }
+        self.open_paths.iter().any(|op| op.starts_with(path))
     }
 
     fn is_tooling_active(&self, cache_dir: &Path, bins: &[&str]) -> bool {
@@ -741,6 +997,10 @@ impl ActiveProcessContext {
             return true;
         }
         self.open_paths.iter().any(|op| op.starts_with(cache_dir))
+            || self
+                .scoped_cwds
+                .iter()
+                .any(|cwd| cwd.starts_with(cache_dir))
     }
 }
 
@@ -903,6 +1163,16 @@ impl<'a> ProgressTracker<'a> {
     }
 }
 
+fn allocated_meta_bytes(meta: &fs::Metadata) -> u64 {
+    meta.len().min(meta.blocks().saturating_mul(512))
+}
+
+fn allocated_stat_bytes(st: &libc::stat) -> u64 {
+    let logical = st.st_size.max(0) as u64;
+    let blocks = st.st_blocks.max(0) as u64;
+    logical.min(blocks.saturating_mul(512))
+}
+
 #[derive(Default)]
 struct SubtreeAccumulator {
     measured_bytes: u64,
@@ -911,14 +1181,59 @@ struct SubtreeAccumulator {
     eligible_items: u64,
     exclusions: ExclusionBreakdown,
     seen_measured_inodes: HashSet<(u64, u64)>,
-    seen_reclaim_inodes: HashSet<(u64, u64)>,
+    eligible_hardlinks: HashMap<(u64, u64), (u64, u64, u64)>,
 }
 
-enum SubtreeMode {
+impl SubtreeAccumulator {
+    fn record_measured_file(&mut self, inode: (u64, u64), nlink: u64, fsize: u64) {
+        self.measured_items += 1;
+        if nlink <= 1 || self.seen_measured_inodes.insert(inode) {
+            self.measured_bytes = self.measured_bytes.saturating_add(fsize);
+        }
+    }
+
+    fn record_eligible_file(&mut self, inode: (u64, u64), nlink: u64, fsize: u64) {
+        self.eligible_items += 1;
+        if nlink <= 1 {
+            self.reclaimable_bytes = self.reclaimable_bytes.saturating_add(fsize);
+        } else {
+            self.eligible_hardlinks
+                .entry(inode)
+                .and_modify(|e| e.1 += 1)
+                .or_insert((nlink, 1, fsize));
+        }
+    }
+
+    fn finalize_reclaimable(&mut self) {
+        for (_inode, (nlink, seen_eligible, fsize)) in self.eligible_hardlinks.drain() {
+            if seen_eligible >= nlink {
+                self.reclaimable_bytes = self.reclaimable_bytes.saturating_add(fsize);
+            }
+        }
+    }
+}
+
+enum SubtreeMode<'a> {
     EligibleAllOwnedRegular,
     ThumbnailFilesOnly,
     ReadOnlyMeasureOnly,
-    TempChildren { now_secs: u64 },
+    TempChildren {
+        now_secs: u64,
+    },
+    TrashInfo {
+        files_unreadable: bool,
+        preserved_stems: &'a HashMap<OsString, ExclusionReason>,
+    },
+}
+
+fn trashinfo_stem_os(fname: &OsStr) -> Option<&OsStr> {
+    let bytes = fname.as_bytes();
+    let suffix = b".trashinfo";
+    if bytes.len() > suffix.len() && bytes.ends_with(suffix) {
+        Some(OsStr::from_bytes(&bytes[..bytes.len() - suffix.len()]))
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -926,7 +1241,7 @@ fn walk_subtree_for_scan(
     dir: &Path,
     root_dev: u64,
     depth: usize,
-    mode: &SubtreeMode,
+    mode: &SubtreeMode<'_>,
     forced_exclusion: Option<ExclusionReason>,
     ctx: &ActiveProcessContext,
     paths: &SystemCarePaths,
@@ -996,7 +1311,11 @@ fn walk_subtree_for_scan(
 
         if ft.is_dir() {
             let child_forced = forced_exclusion.or_else(|| {
-                if matches!(mode, SubtreeMode::TempChildren { .. })
+                if !matches!(mode, SubtreeMode::ReadOnlyMeasureOnly)
+                    && meta.uid() != paths.current_uid
+                {
+                    Some(ExclusionReason::PermissionDenied)
+                } else if matches!(mode, SubtreeMode::TempChildren { .. })
                     && is_protected_temp_name(&fname_str)
                 {
                     Some(ExclusionReason::ProtectedPattern)
@@ -1039,11 +1358,8 @@ fn walk_subtree_for_scan(
             continue;
         }
 
-        let fsize = meta.len();
-        acc.measured_items += 1;
-        if acc.seen_measured_inodes.insert((dev, meta.ino())) {
-            acc.measured_bytes = acc.measured_bytes.saturating_add(fsize);
-        }
+        let fsize = allocated_meta_bytes(&meta);
+        acc.record_measured_file((dev, meta.ino()), meta.nlink(), fsize);
 
         if matches!(mode, SubtreeMode::ReadOnlyMeasureOnly) {
             previews.push_excluded(
@@ -1086,6 +1402,22 @@ fn walk_subtree_for_scan(
                         }
                     }
                 }
+                SubtreeMode::TrashInfo {
+                    files_unreadable,
+                    preserved_stems,
+                } => {
+                    if *files_unreadable {
+                        Some(ExclusionReason::PermissionDenied)
+                    } else if depth == 1 {
+                        if let Some(stem) = trashinfo_stem_os(&fname) {
+                            preserved_stems.get(stem).copied()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
                 SubtreeMode::ReadOnlyMeasureOnly => Some(ExclusionReason::UnclassifiedEntry),
             }
         };
@@ -1094,10 +1426,7 @@ fn walk_subtree_for_scan(
             acc.exclusions.record(reason);
             previews.push_excluded(paths.abbreviate_path(&child_path), fsize, reason);
         } else {
-            acc.eligible_items += 1;
-            if acc.seen_reclaim_inodes.insert((dev, meta.ino())) {
-                acc.reclaimable_bytes = acc.reclaimable_bytes.saturating_add(fsize);
-            }
+            acc.record_eligible_file((dev, meta.ino()), meta.nlink(), fsize);
             previews.push_eligible(paths.abbreviate_path(&child_path), fsize);
         }
     }
@@ -1285,11 +1614,8 @@ fn scan_user_temp_category(
             if !tracker.step_entry(false) {
                 return None;
             }
-            let fsize = meta.len();
-            acc.measured_items += 1;
-            if acc.seen_measured_inodes.insert((dev, meta.ino())) {
-                acc.measured_bytes = acc.measured_bytes.saturating_add(fsize);
-            }
+            let fsize = allocated_meta_bytes(&meta);
+            acc.record_measured_file((dev, meta.ino()), meta.nlink(), fsize);
             let reason = forced.or_else(|| {
                 let mtime = u64::try_from(meta.mtime()).ok();
                 match mtime {
@@ -1301,10 +1627,7 @@ fn scan_user_temp_category(
                 acc.exclusions.record(r);
                 previews.push_excluded(paths.abbreviate_path(&child_path), fsize, r);
             } else {
-                acc.eligible_items += 1;
-                if acc.seen_reclaim_inodes.insert((dev, meta.ino())) {
-                    acc.reclaimable_bytes = acc.reclaimable_bytes.saturating_add(fsize);
-                }
+                acc.record_eligible_file((dev, meta.ino()), meta.nlink(), fsize);
                 previews.push_eligible(paths.abbreviate_path(&child_path), fsize);
             }
         } else {
@@ -1317,6 +1640,7 @@ fn scan_user_temp_category(
         }
     }
 
+    acc.finalize_reclaimable();
     let (eligible_preview, excluded_preview) = previews.finish();
     let confidence = if acc.exclusions.permission_denied > 0 {
         ScanConfidence::PartialPermissions
@@ -1325,6 +1649,8 @@ fn scan_user_temp_category(
     };
     let status = if acc.eligible_items > 0 {
         CategoryStatus::Cleanable
+    } else if acc.exclusions.permission_denied > 0 {
+        CategoryStatus::PermissionLimited
     } else {
         CategoryStatus::CleanZero
     };
@@ -1384,6 +1710,87 @@ fn scan_thumbnail_cache_category(
     };
     let thumb_root = cache_home.join("thumbnails");
     let display_path = paths.abbreviate_path(&thumb_root);
+
+    if let Err(reason) = validate_safe_cache_home(cache_home, paths) {
+        return Some(CareCategoryReport {
+            id: CareCategoryId::ThumbnailCache,
+            title: CareCategoryId::ThumbnailCache.title(),
+            description: desc,
+            display_path,
+            target_root: thumb_root,
+            status: CategoryStatus::ReadOnlyPolicy,
+            confidence: ScanConfidence::UncertainReadOnly,
+            measured_bytes: None,
+            measured_items: 0,
+            reclaimable_bytes: 0,
+            eligible_items: 0,
+            exclusions: ExclusionBreakdown::default(),
+            eligibility_reason: format!("Blocked by safety policy: {reason}"),
+            safety_note: safety.to_string(),
+            eligible_preview: Vec::new(),
+            excluded_preview: Vec::new(),
+        });
+    }
+
+    let cache_sym = match fs::symlink_metadata(cache_home) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Some(CareCategoryReport {
+                id: CareCategoryId::ThumbnailCache,
+                title: CareCategoryId::ThumbnailCache.title(),
+                description: desc,
+                display_path,
+                target_root: thumb_root,
+                status: CategoryStatus::CleanZero,
+                confidence: ScanConfidence::ExactVerified,
+                measured_bytes: Some(0),
+                measured_items: 0,
+                reclaimable_bytes: 0,
+                eligible_items: 0,
+                exclusions: ExclusionBreakdown::default(),
+                eligibility_reason: "Thumbnail cache directory has not been created yet (0 B)."
+                    .to_string(),
+                safety_note: safety.to_string(),
+                eligible_preview: Vec::new(),
+                excluded_preview: Vec::new(),
+            });
+        }
+        Err(_) => {
+            return Some(permission_limited_report(
+                CareCategoryId::ThumbnailCache,
+                desc,
+                safety,
+                thumb_root,
+                display_path,
+            ));
+        }
+    };
+    if cache_sym.file_type().is_symlink() || !cache_sym.file_type().is_dir() {
+        return Some(CareCategoryReport {
+            id: CareCategoryId::ThumbnailCache,
+            title: CareCategoryId::ThumbnailCache.title(),
+            description: desc,
+            display_path,
+            target_root: thumb_root,
+            status: CategoryStatus::ReadOnlyPolicy,
+            confidence: ScanConfidence::UncertainReadOnly,
+            measured_bytes: None,
+            measured_items: 0,
+            reclaimable_bytes: 0,
+            eligible_items: 0,
+            exclusions: ExclusionBreakdown {
+                symlinks_skipped: 1,
+                ..ExclusionBreakdown::default()
+            },
+            eligibility_reason:
+                "Blocked by safety policy: cache root is a symlink rather than a regular directory."
+                    .to_string(),
+            safety_note: safety.to_string(),
+            eligible_preview: Vec::new(),
+            excluded_preview: Vec::new(),
+        });
+    }
+    let cache_dev = effective_dev(cache_home, cache_sym.dev(), &paths.dev_overrides);
 
     let sym = match fs::symlink_metadata(&thumb_root) {
         Ok(m) => m,
@@ -1446,6 +1853,31 @@ fn scan_thumbnail_cache_category(
     }
 
     let root_dev = effective_dev(&thumb_root, sym.dev(), &paths.dev_overrides);
+    if root_dev != cache_dev {
+        return Some(CareCategoryReport {
+            id: CareCategoryId::ThumbnailCache,
+            title: CareCategoryId::ThumbnailCache.title(),
+            description: desc,
+            display_path,
+            target_root: thumb_root,
+            status: CategoryStatus::ReadOnlyPolicy,
+            confidence: ScanConfidence::UncertainReadOnly,
+            measured_bytes: None,
+            measured_items: 0,
+            reclaimable_bytes: 0,
+            eligible_items: 0,
+            exclusions: ExclusionBreakdown {
+                mounts_skipped: 1,
+                ..ExclusionBreakdown::default()
+            },
+            eligibility_reason:
+                "Blocked by safety policy: thumbnails directory crosses a filesystem mount boundary."
+                    .to_string(),
+            safety_note: safety.to_string(),
+            eligible_preview: Vec::new(),
+            excluded_preview: Vec::new(),
+        });
+    }
     let mut acc = SubtreeAccumulator::default();
     let mut previews = BoundedPreviewCollector::new();
 
@@ -1494,10 +1926,14 @@ fn scan_thumbnail_cache_category(
         let fname = ent.file_name();
         let fname_str = fname.to_string_lossy();
         if ft.is_dir() {
-            let forced = if ALLOWED_THUMBNAIL_SUBDIRS.contains(&fname_str.as_ref()) {
-                None
-            } else {
+            let forced = if !ALLOWED_THUMBNAIL_SUBDIRS.contains(&fname_str.as_ref()) {
                 Some(ExclusionReason::UnclassifiedEntry)
+            } else if meta.uid() != paths.current_uid {
+                Some(ExclusionReason::PermissionDenied)
+            } else if ctx.is_in_use(&child_path, (dev, meta.ino())) {
+                Some(ExclusionReason::InUseByRunningProcess)
+            } else {
+                None
             };
             if !walk_subtree_for_scan(
                 &child_path,
@@ -1514,11 +1950,8 @@ fn scan_thumbnail_cache_category(
                 return None;
             }
         } else if ft.is_file() {
-            let fsize = meta.len();
-            acc.measured_items += 1;
-            if acc.seen_measured_inodes.insert((dev, meta.ino())) {
-                acc.measured_bytes = acc.measured_bytes.saturating_add(fsize);
-            }
+            let fsize = allocated_meta_bytes(&meta);
+            acc.record_measured_file((dev, meta.ino()), meta.nlink(), fsize);
             acc.exclusions.record(ExclusionReason::UnclassifiedEntry);
             previews.push_excluded(
                 paths.abbreviate_path(&child_path),
@@ -1530,6 +1963,7 @@ fn scan_thumbnail_cache_category(
         }
     }
 
+    acc.finalize_reclaimable();
     let (eligible_preview, excluded_preview) = previews.finish();
     let confidence = if acc.exclusions.permission_denied > 0 {
         ScanConfidence::PartialPermissions
@@ -1538,6 +1972,8 @@ fn scan_thumbnail_cache_category(
     };
     let status = if acc.eligible_items > 0 {
         CategoryStatus::Cleanable
+    } else if acc.exclusions.permission_denied > 0 {
+        CategoryStatus::PermissionLimited
     } else {
         CategoryStatus::CleanZero
     };
@@ -1545,6 +1981,11 @@ fn scan_thumbnail_cache_category(
         format!(
             "{} cached thumbnail file(s) verified safe to remove.",
             acc.eligible_items
+        )
+    } else if acc.exclusions.permission_denied > 0 {
+        format!(
+            "Permission denied reading thumbnail subdirectories ({}).",
+            acc.exclusions.summary_line()
         )
     } else {
         "No cached thumbnail files to clean.".to_string()
@@ -1595,25 +2036,58 @@ fn scan_tooling_caches_category(
         paths.abbreviate_path(cache_home)
     );
 
-    let Ok(cache_sym) = fs::symlink_metadata(cache_home) else {
+    if let Err(reason) = validate_safe_cache_home(cache_home, paths) {
         return Some(CareCategoryReport {
             id: CareCategoryId::ToolingCaches,
             title: CareCategoryId::ToolingCaches.title(),
             description: desc,
             display_path,
             target_root: cache_home.clone(),
-            status: CategoryStatus::CleanZero,
-            confidence: ScanConfidence::ExactVerified,
-            measured_bytes: Some(0),
+            status: CategoryStatus::ReadOnlyPolicy,
+            confidence: ScanConfidence::UncertainReadOnly,
+            measured_bytes: None,
             measured_items: 0,
             reclaimable_bytes: 0,
             eligible_items: 0,
             exclusions: ExclusionBreakdown::default(),
-            eligibility_reason: "No allowlisted tooling caches present.".to_string(),
+            eligibility_reason: format!("Blocked by safety policy: {reason}"),
             safety_note: safety.to_string(),
             eligible_preview: Vec::new(),
             excluded_preview: Vec::new(),
         });
+    }
+
+    let cache_sym = match fs::symlink_metadata(cache_home) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Some(CareCategoryReport {
+                id: CareCategoryId::ToolingCaches,
+                title: CareCategoryId::ToolingCaches.title(),
+                description: desc,
+                display_path,
+                target_root: cache_home.clone(),
+                status: CategoryStatus::CleanZero,
+                confidence: ScanConfidence::ExactVerified,
+                measured_bytes: Some(0),
+                measured_items: 0,
+                reclaimable_bytes: 0,
+                eligible_items: 0,
+                exclusions: ExclusionBreakdown::default(),
+                eligibility_reason: "No allowlisted tooling caches present.".to_string(),
+                safety_note: safety.to_string(),
+                eligible_preview: Vec::new(),
+                excluded_preview: Vec::new(),
+            });
+        }
+        Err(_) => {
+            return Some(permission_limited_report(
+                CareCategoryId::ToolingCaches,
+                desc,
+                safety,
+                cache_home.clone(),
+                display_path,
+            ));
+        }
     };
     if cache_sym.file_type().is_symlink() || !cache_sym.file_type().is_dir() {
         return Some(CareCategoryReport {
@@ -1651,8 +2125,13 @@ fn scan_tooling_caches_category(
             return None;
         }
         let dir_path = cache_home.join(subdir);
-        let Ok(meta) = fs::symlink_metadata(&dir_path) else {
-            continue;
+        let meta = match fs::symlink_metadata(&dir_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                acc.exclusions.record(ExclusionReason::PermissionDenied);
+                continue;
+            }
+            Err(_) => continue,
         };
         let dev = effective_dev(&dir_path, meta.dev(), &paths.dev_overrides);
         if dev != cache_dev {
@@ -1678,7 +2157,9 @@ fn scan_tooling_caches_category(
         }
 
         present_tools.push(subdir);
-        let forced = if ctx.is_tooling_active(&dir_path, bins) {
+        let forced = if meta.uid() != paths.current_uid {
+            Some(ExclusionReason::PermissionDenied)
+        } else if ctx.is_tooling_active(&dir_path, bins) {
             active_tools.push(subdir);
             Some(ExclusionReason::InUseByRunningProcess)
         } else {
@@ -1701,6 +2182,7 @@ fn scan_tooling_caches_category(
         }
     }
 
+    acc.finalize_reclaimable();
     let (eligible_preview, excluded_preview) = previews.finish();
     let confidence = if acc.exclusions.permission_denied > 0 {
         ScanConfidence::PartialPermissions
@@ -1709,6 +2191,8 @@ fn scan_tooling_caches_category(
     };
     let status = if acc.eligible_items > 0 {
         CategoryStatus::Cleanable
+    } else if acc.exclusions.permission_denied > 0 {
+        CategoryStatus::PermissionLimited
     } else {
         CategoryStatus::CleanZero
     };
@@ -1728,6 +2212,11 @@ fn scan_tooling_caches_category(
         format!(
             "Skipped: {} currently in use by running process(es).",
             active_tools.join(", ")
+        )
+    } else if acc.exclusions.permission_denied > 0 {
+        format!(
+            "Permission denied reading tooling cache directory ({}).",
+            acc.exclusions.summary_line()
         )
     } else {
         "No allowlisted developer/package caches currently populated.".to_string()
@@ -1753,6 +2242,31 @@ fn scan_tooling_caches_category(
     })
 }
 
+fn first_added_exclusion_reason(
+    before: &ExclusionBreakdown,
+    after: &ExclusionBreakdown,
+) -> Option<ExclusionReason> {
+    if after.in_use_skipped > before.in_use_skipped {
+        Some(ExclusionReason::InUseByRunningProcess)
+    } else if after.permission_denied > before.permission_denied {
+        Some(ExclusionReason::PermissionDenied)
+    } else if after.symlinks_skipped > before.symlinks_skipped {
+        Some(ExclusionReason::SymlinkSkipped)
+    } else if after.mounts_skipped > before.mounts_skipped {
+        Some(ExclusionReason::CrossMountSkipped)
+    } else if after.special_files_skipped > before.special_files_skipped {
+        Some(ExclusionReason::SpecialFileSkipped)
+    } else if after.protected_skipped > before.protected_skipped {
+        Some(ExclusionReason::ProtectedPattern)
+    } else if after.recent_skipped > before.recent_skipped {
+        Some(ExclusionReason::RecentActivity)
+    } else if after.unclassified_skipped > before.unclassified_skipped {
+        Some(ExclusionReason::UnclassifiedEntry)
+    } else {
+        None
+    }
+}
+
 fn scan_user_trash_category(
     paths: &SystemCarePaths,
     ctx: &ActiveProcessContext,
@@ -1775,6 +2289,27 @@ fn scan_user_trash_category(
         ));
     };
     let display_path = paths.abbreviate_path(trash_root);
+
+    if let Err(reason) = validate_safe_trash_dir(trash_root, paths) {
+        return Some(CareCategoryReport {
+            id: CareCategoryId::UserTrash,
+            title: CareCategoryId::UserTrash.title(),
+            description: desc,
+            display_path,
+            target_root: trash_root.clone(),
+            status: CategoryStatus::ReadOnlyPolicy,
+            confidence: ScanConfidence::UncertainReadOnly,
+            measured_bytes: None,
+            measured_items: 0,
+            reclaimable_bytes: 0,
+            eligible_items: 0,
+            exclusions: ExclusionBreakdown::default(),
+            eligibility_reason: format!("Blocked by safety policy: {reason}"),
+            safety_note: safety.to_string(),
+            eligible_preview: Vec::new(),
+            excluded_preview: Vec::new(),
+        });
+    }
 
     let sym = match fs::symlink_metadata(trash_root) {
         Ok(m) => m,
@@ -1839,11 +2374,159 @@ fn scan_user_trash_category(
     let trash_dev = effective_dev(trash_root, sym.dev(), &paths.dev_overrides);
     let mut acc = SubtreeAccumulator::default();
     let mut previews = BoundedPreviewCollector::new();
+    let mut preserved_stems: HashMap<OsString, ExclusionReason> = HashMap::new();
+    let mut files_unreadable = false;
 
-    for sub in ["files", "info", "expunged"] {
+    // 1. Scan `Trash/files` first so preserved stems protect their paired `.trashinfo` files
+    let files_path = trash_root.join("files");
+    match fs::symlink_metadata(&files_path) {
+        Ok(sub_meta) => {
+            let dev = effective_dev(&files_path, sub_meta.dev(), &paths.dev_overrides);
+            if dev != trash_dev {
+                acc.exclusions.record(ExclusionReason::CrossMountSkipped);
+                files_unreadable = true;
+            } else if sub_meta.file_type().is_symlink() {
+                acc.exclusions.record(ExclusionReason::SymlinkSkipped);
+                files_unreadable = true;
+            } else if sub_meta.file_type().is_dir() {
+                if !tracker.step_entry(true) {
+                    return None;
+                }
+                match fs::read_dir(&files_path) {
+                    Ok(rd) => {
+                        for ent_res in rd {
+                            if tracker.is_cancelled() {
+                                return None;
+                            }
+                            let Ok(ent) = ent_res else {
+                                acc.exclusions.record(ExclusionReason::PermissionDenied);
+                                files_unreadable = true;
+                                continue;
+                            };
+                            let stem = ent.file_name();
+                            let child_path = ent.path();
+                            let Ok(meta) = fs::symlink_metadata(&child_path) else {
+                                continue;
+                            };
+                            let cdev = effective_dev(&child_path, meta.dev(), &paths.dev_overrides);
+                            if cdev != trash_dev {
+                                acc.exclusions.record(ExclusionReason::CrossMountSkipped);
+                                previews.push_excluded(
+                                    paths.abbreviate_path(&child_path),
+                                    0,
+                                    ExclusionReason::CrossMountSkipped,
+                                );
+                                preserved_stems.insert(stem, ExclusionReason::CrossMountSkipped);
+                                continue;
+                            }
+                            let ft = meta.file_type();
+                            if ft.is_symlink() {
+                                acc.exclusions.record(ExclusionReason::SymlinkSkipped);
+                                previews.push_excluded(
+                                    paths.abbreviate_path(&child_path),
+                                    0,
+                                    ExclusionReason::SymlinkSkipped,
+                                );
+                                preserved_stems.insert(stem, ExclusionReason::SymlinkSkipped);
+                                continue;
+                            }
+                            if ft.is_dir() {
+                                let forced = if meta.uid() != paths.current_uid {
+                                    Some(ExclusionReason::PermissionDenied)
+                                } else if ctx.is_in_use(&child_path, (cdev, meta.ino())) {
+                                    Some(ExclusionReason::InUseByRunningProcess)
+                                } else {
+                                    None
+                                };
+                                let before = acc.exclusions.clone();
+                                if !walk_subtree_for_scan(
+                                    &child_path,
+                                    trash_dev,
+                                    2,
+                                    &SubtreeMode::EligibleAllOwnedRegular,
+                                    forced,
+                                    ctx,
+                                    paths,
+                                    &mut acc,
+                                    &mut previews,
+                                    tracker,
+                                ) {
+                                    return None;
+                                }
+                                if let Some(r) = forced.or_else(|| {
+                                    first_added_exclusion_reason(&before, &acc.exclusions)
+                                }) {
+                                    preserved_stems.insert(stem, r);
+                                }
+                            } else if ft.is_file() {
+                                if !tracker.step_entry(false) {
+                                    return None;
+                                }
+                                let fsize = allocated_meta_bytes(&meta);
+                                acc.record_measured_file((cdev, meta.ino()), meta.nlink(), fsize);
+                                let excl = if meta.uid() != paths.current_uid {
+                                    Some(ExclusionReason::PermissionDenied)
+                                } else if ctx.is_in_use(&child_path, (cdev, meta.ino())) {
+                                    Some(ExclusionReason::InUseByRunningProcess)
+                                } else {
+                                    None
+                                };
+                                if let Some(r) = excl {
+                                    acc.exclusions.record(r);
+                                    previews.push_excluded(
+                                        paths.abbreviate_path(&child_path),
+                                        fsize,
+                                        r,
+                                    );
+                                    preserved_stems.insert(stem, r);
+                                } else {
+                                    acc.record_eligible_file(
+                                        (cdev, meta.ino()),
+                                        meta.nlink(),
+                                        fsize,
+                                    );
+                                    previews
+                                        .push_eligible(paths.abbreviate_path(&child_path), fsize);
+                                }
+                            } else {
+                                acc.exclusions.record(ExclusionReason::SpecialFileSkipped);
+                                previews.push_excluded(
+                                    paths.abbreviate_path(&child_path),
+                                    0,
+                                    ExclusionReason::SpecialFileSkipped,
+                                );
+                                preserved_stems.insert(stem, ExclusionReason::SpecialFileSkipped);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        files_unreadable = true;
+                        if e.kind() == ErrorKind::PermissionDenied {
+                            acc.exclusions.record(ExclusionReason::PermissionDenied);
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            files_unreadable = true;
+            if e.kind() == ErrorKind::PermissionDenied {
+                acc.exclusions.record(ExclusionReason::PermissionDenied);
+            }
+        }
+    }
+
+    // 2. Scan `Trash/expunged` and `Trash/info` (pairing `.trashinfo` with preserved `Trash/files` stems)
+    for (sub, is_info) in [("expunged", false), ("info", true)] {
         let sub_path = trash_root.join(sub);
-        let Ok(sub_meta) = fs::symlink_metadata(&sub_path) else {
-            continue;
+        let sub_meta = match fs::symlink_metadata(&sub_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                acc.exclusions.record(ExclusionReason::PermissionDenied);
+                continue;
+            }
+            Err(_) => continue,
         };
         let dev = effective_dev(&sub_path, sub_meta.dev(), &paths.dev_overrides);
         if dev != trash_dev {
@@ -1854,24 +2537,33 @@ fn scan_user_trash_category(
             acc.exclusions.record(ExclusionReason::SymlinkSkipped);
             continue;
         }
-        if sub_meta.file_type().is_dir()
-            && !walk_subtree_for_scan(
+        if sub_meta.file_type().is_dir() {
+            let mode = if is_info {
+                SubtreeMode::TrashInfo {
+                    files_unreadable,
+                    preserved_stems: &preserved_stems,
+                }
+            } else {
+                SubtreeMode::EligibleAllOwnedRegular
+            };
+            if !walk_subtree_for_scan(
                 &sub_path,
                 trash_dev,
                 1,
-                &SubtreeMode::EligibleAllOwnedRegular,
+                &mode,
                 None,
                 ctx,
                 paths,
                 &mut acc,
                 &mut previews,
                 tracker,
-            )
-        {
-            return None;
+            ) {
+                return None;
+            }
         }
     }
 
+    acc.finalize_reclaimable();
     let (eligible_preview, excluded_preview) = previews.finish();
     let confidence = if acc.exclusions.permission_denied > 0 {
         ScanConfidence::PartialPermissions
@@ -1880,6 +2572,8 @@ fn scan_user_trash_category(
     };
     let status = if acc.eligible_items > 0 {
         CategoryStatus::Cleanable
+    } else if acc.exclusions.permission_denied > 0 {
+        CategoryStatus::PermissionLimited
     } else {
         CategoryStatus::CleanZero
     };
@@ -1888,6 +2582,11 @@ fn scan_user_trash_category(
             "{} trashed item(s) ({}) ready for permanent removal.",
             acc.eligible_items,
             format_bytes_short(acc.reclaimable_bytes)
+        )
+    } else if acc.exclusions.total() > 0 {
+        format!(
+            "No trashed items eligible ({}).",
+            acc.exclusions.summary_line()
         )
     } else {
         "User Trash is currently empty.".to_string()
@@ -1935,7 +2634,7 @@ fn scan_unclassified_cache_category(
     };
     let display_path = format!("{}/* (read-only)", paths.abbreviate_path(cache_home));
 
-    let Ok(cache_sym) = fs::symlink_metadata(cache_home) else {
+    if let Err(reason) = validate_safe_cache_home(cache_home, paths) {
         return Some(CareCategoryReport {
             id: CareCategoryId::UnclassifiedUserCache,
             title: CareCategoryId::UnclassifiedUserCache.title(),
@@ -1944,16 +2643,49 @@ fn scan_unclassified_cache_category(
             target_root: cache_home.clone(),
             status: CategoryStatus::ReadOnlyPolicy,
             confidence: ScanConfidence::UncertainReadOnly,
-            measured_bytes: Some(0),
+            measured_bytes: None,
             measured_items: 0,
             reclaimable_bytes: 0,
             eligible_items: 0,
             exclusions: ExclusionBreakdown::default(),
-            eligibility_reason: "Read-only inspection (0 B present).".to_string(),
+            eligibility_reason: format!("Read-only: {reason}"),
             safety_note: safety.to_string(),
             eligible_preview: Vec::new(),
             excluded_preview: Vec::new(),
         });
+    }
+
+    let cache_sym = match fs::symlink_metadata(cache_home) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Some(CareCategoryReport {
+                id: CareCategoryId::UnclassifiedUserCache,
+                title: CareCategoryId::UnclassifiedUserCache.title(),
+                description: desc,
+                display_path,
+                target_root: cache_home.clone(),
+                status: CategoryStatus::ReadOnlyPolicy,
+                confidence: ScanConfidence::UncertainReadOnly,
+                measured_bytes: Some(0),
+                measured_items: 0,
+                reclaimable_bytes: 0,
+                eligible_items: 0,
+                exclusions: ExclusionBreakdown::default(),
+                eligibility_reason: "Read-only inspection (0 B present).".to_string(),
+                safety_note: safety.to_string(),
+                eligible_preview: Vec::new(),
+                excluded_preview: Vec::new(),
+            });
+        }
+        Err(_) => {
+            return Some(permission_limited_report(
+                CareCategoryId::UnclassifiedUserCache,
+                desc,
+                safety,
+                cache_home.clone(),
+                display_path,
+            ));
+        }
     };
     if cache_sym.file_type().is_symlink() || !cache_sym.file_type().is_dir() {
         return Some(CareCategoryReport {
@@ -1981,75 +2713,84 @@ fn scan_unclassified_cache_category(
     let mut previews = BoundedPreviewCollector::new();
     let mut subdir_count = 0u64;
 
-    if let Ok(rd) = fs::read_dir(cache_home) {
-        for ent_res in rd {
-            if tracker.is_cancelled() {
-                return None;
-            }
-            let Ok(ent) = ent_res else {
-                acc.exclusions.record(ExclusionReason::PermissionDenied);
-                continue;
-            };
-            let fname = ent.file_name();
-            let fname_str = fname.to_string_lossy();
-            if fname_str == "thumbnails"
-                || ALLOWED_TOOLING_CACHES
-                    .iter()
-                    .any(|(allowed, _)| *allowed == fname_str)
-            {
-                continue;
-            }
-
-            let child_path = ent.path();
-            let Ok(meta) = fs::symlink_metadata(&child_path) else {
-                continue;
-            };
-            let dev = effective_dev(&child_path, meta.dev(), &paths.dev_overrides);
-            if dev != cache_dev {
-                acc.exclusions.record(ExclusionReason::CrossMountSkipped);
-                previews.push_excluded(
-                    paths.abbreviate_path(&child_path),
-                    0,
-                    ExclusionReason::CrossMountSkipped,
-                );
-                continue;
-            }
-            let ft = meta.file_type();
-            if ft.is_symlink() {
-                acc.exclusions.record(ExclusionReason::SymlinkSkipped);
-                continue;
-            }
-            if ft.is_dir() {
-                subdir_count += 1;
-                acc.exclusions.record(ExclusionReason::UnclassifiedEntry);
-                if !walk_subtree_for_scan(
-                    &child_path,
-                    cache_dev,
-                    1,
-                    &SubtreeMode::ReadOnlyMeasureOnly,
-                    Some(ExclusionReason::UnclassifiedEntry),
-                    ctx,
-                    paths,
-                    &mut acc,
-                    &mut previews,
-                    tracker,
-                ) {
+    match fs::read_dir(cache_home) {
+        Ok(rd) => {
+            for ent_res in rd {
+                if tracker.is_cancelled() {
                     return None;
                 }
-            } else if ft.is_file() {
-                let fsize = meta.len();
-                acc.measured_items += 1;
-                if acc.seen_measured_inodes.insert((dev, meta.ino())) {
-                    acc.measured_bytes = acc.measured_bytes.saturating_add(fsize);
+                let Ok(ent) = ent_res else {
+                    acc.exclusions.record(ExclusionReason::PermissionDenied);
+                    continue;
+                };
+                let fname = ent.file_name();
+                let fname_str = fname.to_string_lossy();
+                if fname_str == "thumbnails"
+                    || ALLOWED_TOOLING_CACHES
+                        .iter()
+                        .any(|(allowed, _)| *allowed == fname_str)
+                {
+                    continue;
                 }
-                acc.exclusions.record(ExclusionReason::UnclassifiedEntry);
-                previews.push_excluded(
-                    paths.abbreviate_path(&child_path),
-                    fsize,
-                    ExclusionReason::UnclassifiedEntry,
-                );
+
+                let child_path = ent.path();
+                let Ok(meta) = fs::symlink_metadata(&child_path) else {
+                    continue;
+                };
+                let dev = effective_dev(&child_path, meta.dev(), &paths.dev_overrides);
+                if dev != cache_dev {
+                    acc.exclusions.record(ExclusionReason::CrossMountSkipped);
+                    previews.push_excluded(
+                        paths.abbreviate_path(&child_path),
+                        0,
+                        ExclusionReason::CrossMountSkipped,
+                    );
+                    continue;
+                }
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    acc.exclusions.record(ExclusionReason::SymlinkSkipped);
+                    continue;
+                }
+                if ft.is_dir() {
+                    subdir_count += 1;
+                    acc.exclusions.record(ExclusionReason::UnclassifiedEntry);
+                    if !walk_subtree_for_scan(
+                        &child_path,
+                        cache_dev,
+                        1,
+                        &SubtreeMode::ReadOnlyMeasureOnly,
+                        Some(ExclusionReason::UnclassifiedEntry),
+                        ctx,
+                        paths,
+                        &mut acc,
+                        &mut previews,
+                        tracker,
+                    ) {
+                        return None;
+                    }
+                } else if ft.is_file() {
+                    let fsize = allocated_meta_bytes(&meta);
+                    acc.record_measured_file((dev, meta.ino()), meta.nlink(), fsize);
+                    acc.exclusions.record(ExclusionReason::UnclassifiedEntry);
+                    previews.push_excluded(
+                        paths.abbreviate_path(&child_path),
+                        fsize,
+                        ExclusionReason::UnclassifiedEntry,
+                    );
+                }
             }
         }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            return Some(permission_limited_report(
+                CareCategoryId::UnclassifiedUserCache,
+                desc,
+                safety,
+                cache_home.clone(),
+                display_path,
+            ));
+        }
+        Err(_) => {}
     }
 
     let (_, excluded_preview) = previews.finish();
@@ -2472,6 +3213,8 @@ fn open_descendant_nofollow(
         Ok(pair) => pair,
         Err(msg) => return Err((CleanupResultStatus::RejectedSafety, msg)),
     };
+    #[allow(clippy::unnecessary_cast)]
+    let anchor_dev = effective_dev(anchor, cur_st.st_dev as u64, &paths.dev_overrides);
     let mut cur_path = anchor.to_path_buf();
 
     for comp in rel.components() {
@@ -2523,7 +3266,19 @@ fn open_descendant_nofollow(
                 format!("fstat failed on '{}': {io_err}", cur_path.display()),
             ));
         }
-        cur_st = unsafe { next_st.assume_init() };
+        let next_st = unsafe { next_st.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        let step_dev = effective_dev(&cur_path, next_st.st_dev as u64, &paths.dev_overrides);
+        if step_dev != anchor_dev {
+            return Err((
+                CleanupResultStatus::RejectedSafety,
+                format!(
+                    "Blocked by safety policy: '{}' crosses a filesystem mount boundary.",
+                    cur_path.display()
+                ),
+            ));
+        }
+        cur_st = next_st;
         cur_fd = next_owned;
     }
 
@@ -2540,9 +3295,135 @@ fn open_descendant_nofollow(
         }
     }
 
+    Ok(Some((cur_fd, anchor_dev)))
+}
+
+struct PinnedChildDir {
+    fd: OwnedDirFd,
+    path: PathBuf,
+    ino: u64,
+}
+
+fn open_child_dir_pinned(
+    parent_fd: &OwnedDirFd,
+    parent_path: &Path,
+    child_name: &str,
+    expected_dev: u64,
+    expected_uid: u32,
+    paths: &SystemCarePaths,
+) -> Result<Option<PinnedChildDir>, (CleanupResultStatus, String)> {
+    let child_path = parent_path.join(child_name);
+    let c_name = os_to_cstring(OsStr::new(child_name))
+        .map_err(|msg| (CleanupResultStatus::RejectedSafety, msg))?;
+
+    let mut st = MaybeUninit::<libc::stat>::zeroed();
+    if unsafe {
+        libc::fstatat(
+            parent_fd.0,
+            c_name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let io_err = std::io::Error::last_os_error();
+        return match io_err.raw_os_error() {
+            Some(code) if code == libc::ENOENT => Ok(None),
+            _ => Err((
+                CleanupResultStatus::Failed,
+                format!("Cannot inspect '{}': {io_err}", child_path.display()),
+            )),
+        };
+    }
+    let st = unsafe { st.assume_init() };
+    let mode_fmt = st.st_mode & libc::S_IFMT;
+    if mode_fmt == libc::S_IFLNK || mode_fmt != libc::S_IFDIR {
+        return Err((
+            CleanupResultStatus::RejectedSafety,
+            format!(
+                "Blocked by safety policy: '{}' is a symbolic link or non-directory.",
+                child_path.display()
+            ),
+        ));
+    }
     #[allow(clippy::unnecessary_cast)]
-    let dev = effective_dev(target, cur_st.st_dev as u64, &paths.dev_overrides);
-    Ok(Some((cur_fd, dev)))
+    let pre_dev = effective_dev(&child_path, st.st_dev as u64, &paths.dev_overrides);
+    #[allow(clippy::unnecessary_cast)]
+    let pre_ino = st.st_ino as u64;
+    if pre_dev != expected_dev {
+        return Err((
+            CleanupResultStatus::RejectedSafety,
+            format!(
+                "Blocked by safety policy: '{}' crosses a filesystem mount boundary.",
+                child_path.display()
+            ),
+        ));
+    }
+    if st.st_uid != expected_uid {
+        return Err((
+            CleanupResultStatus::RejectedSafety,
+            format!(
+                "Rejected '{}': owned by UID {} instead of current UID {expected_uid}.",
+                child_path.display(),
+                st.st_uid
+            ),
+        ));
+    }
+
+    let next_fd = unsafe {
+        libc::openat(
+            parent_fd.0,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if next_fd < 0 {
+        let io_err = std::io::Error::last_os_error();
+        return match io_err.raw_os_error() {
+            Some(code) if code == libc::ENOENT => Ok(None),
+            Some(code) if code == libc::ELOOP || code == libc::ENOTDIR => Err((
+                CleanupResultStatus::RejectedSafety,
+                format!(
+                    "Blocked by safety policy: '{}' is a symbolic link or non-directory.",
+                    child_path.display()
+                ),
+            )),
+            _ => Err((
+                CleanupResultStatus::Failed,
+                format!("Cannot open '{}': {io_err}", child_path.display()),
+            )),
+        };
+    }
+
+    let owned = OwnedDirFd(next_fd);
+    let mut post_st = MaybeUninit::<libc::stat>::zeroed();
+    if unsafe { libc::fstat(owned.0, post_st.as_mut_ptr()) } != 0 {
+        let io_err = std::io::Error::last_os_error();
+        return Err((
+            CleanupResultStatus::Failed,
+            format!("fstat failed on '{}': {io_err}", child_path.display()),
+        ));
+    }
+    let post_st = unsafe { post_st.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let post_dev = effective_dev(&child_path, post_st.st_dev as u64, &paths.dev_overrides);
+    #[allow(clippy::unnecessary_cast)]
+    let post_ino = post_st.st_ino as u64;
+    if post_dev != expected_dev || post_ino != pre_ino || post_st.st_uid != expected_uid {
+        return Err((
+            CleanupResultStatus::RejectedSafety,
+            format!(
+                "Blocked by safety policy: directory identity changed on '{}'.",
+                child_path.display()
+            ),
+        ));
+    }
+
+    Ok(Some(PinnedChildDir {
+        fd: owned,
+        path: child_path,
+        ino: post_ino,
+    }))
 }
 
 #[derive(Default)]
@@ -2553,7 +3434,6 @@ struct CleanupExecStats {
     items_skipped: u64,
     failed_items: u64,
     errors: Vec<String>,
-    seen_inodes: HashSet<(u64, u64)>,
 }
 
 impl CleanupExecStats {
@@ -2565,10 +3445,41 @@ impl CleanupExecStats {
     }
 }
 
-enum CleanupFileRule {
+enum CleanupFileRule<'a> {
     AllOwnedRegular,
     ThumbnailFilesOnly,
     TempIdle { now_secs: u64 },
+    TrashInfoPaired { files_fd: Option<&'a OwnedDirFd> },
+}
+
+fn trash_counterpart_absent(files_fd: Option<&OwnedDirFd>, info_c_name: &CStr) -> bool {
+    let bytes = info_c_name.to_bytes();
+    let suffix = b".trashinfo";
+    if bytes.len() <= suffix.len() || !bytes.ends_with(suffix) {
+        return true;
+    }
+    let Some(ffd) = files_fd else {
+        // No `Trash/files` directory exists -> orphaned `.trashinfo` can be removed
+        return true;
+    };
+    let stem_bytes = &bytes[..bytes.len() - suffix.len()];
+    let Ok(stem_c) = CString::new(stem_bytes) else {
+        return false;
+    };
+    let mut probe_st = MaybeUninit::<libc::stat>::zeroed();
+    if unsafe {
+        libc::fstatat(
+            ffd.0,
+            stem_c.as_ptr(),
+            probe_st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        // Paired `Trash/files/<stem>` still exists (preserved symlink, active file, or failed unlink)
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2578,7 +3489,7 @@ fn clean_pinned_dir_contents(
     root_dev: u64,
     depth: usize,
     remove_empty_subdirs: bool,
-    rule: &CleanupFileRule,
+    rule: &CleanupFileRule<'_>,
     ctx: &ActiveProcessContext,
     paths: &SystemCarePaths,
     stats: &mut CleanupExecStats,
@@ -2613,8 +3524,20 @@ fn clean_pinned_dir_contents(
 
     let mut child_names: Vec<CString> = Vec::new();
     loop {
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
         let ent_ptr = unsafe { libc::readdir(stream.0) };
         if ent_ptr.is_null() {
+            let err_no = unsafe { *libc::__errno_location() };
+            if err_no != 0 {
+                let err = std::io::Error::from_raw_os_error(err_no);
+                stats.push_error(format!(
+                    "readdir failed on '{}': {err}",
+                    paths.abbreviate_path(dir_path)
+                ));
+                return false;
+            }
             break;
         }
         let c_name = unsafe { CStr::from_ptr((*ent_ptr).d_name.as_ptr()) };
@@ -2731,7 +3654,13 @@ fn clean_pinned_dir_contents(
             let sub_st = unsafe { sub_st.assume_init() };
             #[allow(clippy::unnecessary_cast)]
             let sub_dev = effective_dev(&child_path, sub_st.st_dev as u64, &paths.dev_overrides);
-            if sub_dev != root_dev || sub_st.st_uid != paths.current_uid {
+            #[allow(clippy::unnecessary_cast)]
+            let sub_ino = sub_st.st_ino as u64;
+            if sub_dev != root_dev
+                || sub_ino != ino
+                || sub_st.st_uid != paths.current_uid
+                || ctx.is_in_use(&child_path, (sub_dev, sub_ino))
+            {
                 stats.items_skipped += 1;
                 all_removed = false;
                 continue;
@@ -2800,6 +3729,13 @@ fn clean_pinned_dir_contents(
                             .map(|mt| *now_secs >= mt && (*now_secs - mt) >= MIN_TEMP_IDLE_AGE_SECS)
                             .unwrap_or(false)
                 }
+                CleanupFileRule::TrashInfoPaired { files_fd } => {
+                    if depth == 1 {
+                        trash_counterpart_absent(*files_fd, &c_name)
+                    } else {
+                        true
+                    }
+                }
             }
         };
 
@@ -2811,8 +3747,10 @@ fn clean_pinned_dir_contents(
 
         if unsafe { libc::unlinkat(dir_fd.0, c_name.as_ptr(), 0) } == 0 {
             stats.files_removed += 1;
-            let sz = st.st_size.max(0) as u64;
-            if stats.seen_inodes.insert((dev, ino)) {
+            #[allow(clippy::unnecessary_cast)]
+            let nlink_before = st.st_nlink as u64;
+            if nlink_before <= 1 {
+                let sz = allocated_stat_bytes(&st);
                 stats.bytes_reclaimed = stats.bytes_reclaimed.saturating_add(sz);
             }
         } else {
@@ -2969,15 +3907,24 @@ pub fn execute_category_cleanup(
             );
         }
         CareCategoryId::ThumbnailCache => {
-            let (Some(home), Some(cache_home)) = (&paths.home_dir, &paths.cache_home) else {
+            let Some(cache_home) = &paths.cache_home else {
                 return build_cleanup_outcome(
                     paths,
                     category,
                     CleanupResultStatus::RejectedSafety,
                     stats,
-                    Some("User home or cache directory is not configured.".to_string()),
+                    Some("User cache directory is not configured.".to_string()),
                 );
             };
+            if let Err(reason) = validate_safe_cache_home(cache_home, paths) {
+                return build_cleanup_outcome(
+                    paths,
+                    category,
+                    CleanupResultStatus::RejectedSafety,
+                    stats,
+                    Some(reason),
+                );
+            }
             let thumb_root = cache_home.join("thumbnails");
             if let Err(reason) = validate_cleanup_root_path(&thumb_root, paths) {
                 return build_cleanup_outcome(
@@ -2988,8 +3935,14 @@ pub fn execute_category_cleanup(
                     Some(reason),
                 );
             }
-            // Verify thumb_root itself via O_NOFOLLOW first
-            match open_descendant_nofollow(home, &thumb_root, Some(paths.current_uid), paths) {
+            let anchor = resolve_cleanup_anchor(cache_home, paths);
+            let (cache_fd, cache_dev) = match open_descendant_nofollow(
+                anchor,
+                cache_home,
+                Some(paths.current_uid),
+                paths,
+            ) {
+                Ok(Some(pair)) => pair,
                 Ok(None) => {
                     return build_cleanup_outcome(
                         paths,
@@ -3002,22 +3955,57 @@ pub fn execute_category_cleanup(
                 Err((st_kind, msg)) => {
                     return build_cleanup_outcome(paths, category, st_kind, stats, Some(msg));
                 }
-                Ok(Some(_)) => {}
-            }
+            };
+            let PinnedChildDir {
+                fd: thumb_fd,
+                path: thumb_path,
+                ..
+            } = match open_child_dir_pinned(
+                &cache_fd,
+                cache_home,
+                "thumbnails",
+                cache_dev,
+                paths.current_uid,
+                paths,
+            ) {
+                Ok(Some(pinned)) => pinned,
+                Ok(None) => {
+                    return build_cleanup_outcome(
+                        paths,
+                        category,
+                        CleanupResultStatus::NothingEligible,
+                        stats,
+                        None,
+                    );
+                }
+                Err((st_kind, msg)) => {
+                    return build_cleanup_outcome(paths, category, st_kind, stats, Some(msg));
+                }
+            };
 
             for sub in ALLOWED_THUMBNAIL_SUBDIRS {
-                let sub_path = thumb_root.join(sub);
-                if validate_cleanup_root_path(&sub_path, paths).is_err() {
+                let candidate_sub = thumb_path.join(sub);
+                if validate_cleanup_root_path(&candidate_sub, paths).is_err() {
                     stats.items_skipped += 1;
                     continue;
                 }
-                match open_descendant_nofollow(home, &sub_path, Some(paths.current_uid), paths) {
-                    Ok(Some((sub_fd, sub_dev))) => {
-                        // Preserve standard thumbnail subdir skeletons (`remove_empty_subdirs = false` at top level, true inside nested fail/*)
+                match open_child_dir_pinned(
+                    &thumb_fd,
+                    &thumb_path,
+                    sub,
+                    cache_dev,
+                    paths.current_uid,
+                    paths,
+                ) {
+                    Ok(Some(sub_dir)) => {
+                        if ctx.is_in_use(&sub_dir.path, (cache_dev, sub_dir.ino)) {
+                            stats.items_skipped += 1;
+                            continue;
+                        }
                         let _ = clean_pinned_dir_contents(
-                            &sub_fd,
-                            &sub_path,
-                            sub_dev,
+                            &sub_dir.fd,
+                            &sub_dir.path,
+                            cache_dev,
                             1,
                             true,
                             &CleanupFileRule::ThumbnailFilesOnly,
@@ -3037,18 +4025,49 @@ pub fn execute_category_cleanup(
             }
         }
         CareCategoryId::ToolingCaches => {
-            let (Some(home), Some(cache_home)) = (&paths.home_dir, &paths.cache_home) else {
+            let Some(cache_home) = &paths.cache_home else {
                 return build_cleanup_outcome(
                     paths,
                     category,
                     CleanupResultStatus::RejectedSafety,
                     stats,
-                    Some("User home or cache directory is not configured.".to_string()),
+                    Some("User cache directory is not configured.".to_string()),
                 );
             };
+            if let Err(reason) = validate_safe_cache_home(cache_home, paths) {
+                return build_cleanup_outcome(
+                    paths,
+                    category,
+                    CleanupResultStatus::RejectedSafety,
+                    stats,
+                    Some(reason),
+                );
+            }
+            let anchor = resolve_cleanup_anchor(cache_home, paths);
+            let (cache_fd, cache_dev) = match open_descendant_nofollow(
+                anchor,
+                cache_home,
+                Some(paths.current_uid),
+                paths,
+            ) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    return build_cleanup_outcome(
+                        paths,
+                        category,
+                        CleanupResultStatus::NothingEligible,
+                        stats,
+                        None,
+                    );
+                }
+                Err((st_kind, msg)) => {
+                    return build_cleanup_outcome(paths, category, st_kind, stats, Some(msg));
+                }
+            };
+
             for (subdir, bins) in ALLOWED_TOOLING_CACHES {
                 let dir_path = cache_home.join(subdir);
-                if !dir_path.exists() && fs::symlink_metadata(&dir_path).is_err() {
+                if fs::symlink_metadata(&dir_path).is_err() {
                     continue;
                 }
                 if validate_cleanup_root_path(&dir_path, paths).is_err() {
@@ -3059,12 +4078,23 @@ pub fn execute_category_cleanup(
                     stats.items_skipped += 1;
                     continue;
                 }
-                match open_descendant_nofollow(home, &dir_path, Some(paths.current_uid), paths) {
-                    Ok(Some((sub_fd, sub_dev))) => {
+                match open_child_dir_pinned(
+                    &cache_fd,
+                    cache_home,
+                    subdir,
+                    cache_dev,
+                    paths.current_uid,
+                    paths,
+                ) {
+                    Ok(Some(sub_dir)) => {
+                        if ctx.is_in_use(&sub_dir.path, (cache_dev, sub_dir.ino)) {
+                            stats.items_skipped += 1;
+                            continue;
+                        }
                         let _ = clean_pinned_dir_contents(
-                            &sub_fd,
-                            &dir_path,
-                            sub_dev,
+                            &sub_dir.fd,
+                            &sub_dir.path,
+                            cache_dev,
                             1,
                             true,
                             &CleanupFileRule::AllOwnedRegular,
@@ -3084,16 +4114,32 @@ pub fn execute_category_cleanup(
             }
         }
         CareCategoryId::UserTrash => {
-            let (Some(home), Some(trash_root)) = (&paths.home_dir, &paths.trash_dir) else {
+            let Some(trash_root) = &paths.trash_dir else {
                 return build_cleanup_outcome(
                     paths,
                     category,
                     CleanupResultStatus::RejectedSafety,
                     stats,
-                    Some("User home or Trash directory is not configured.".to_string()),
+                    Some("User Trash directory is not configured.".to_string()),
                 );
             };
-            match open_descendant_nofollow(home, trash_root, Some(paths.current_uid), paths) {
+            if let Err(reason) = validate_safe_trash_dir(trash_root, paths) {
+                return build_cleanup_outcome(
+                    paths,
+                    category,
+                    CleanupResultStatus::RejectedSafety,
+                    stats,
+                    Some(reason),
+                );
+            }
+            let anchor = resolve_cleanup_anchor(trash_root, paths);
+            let (trash_fd, trash_dev) = match open_descendant_nofollow(
+                anchor,
+                trash_root,
+                Some(paths.current_uid),
+                paths,
+            ) {
+                Ok(Some(pair)) => pair,
                 Ok(None) => {
                     return build_cleanup_outcome(
                         paths,
@@ -3106,29 +4152,132 @@ pub fn execute_category_cleanup(
                 Err((st_kind, msg)) => {
                     return build_cleanup_outcome(paths, category, st_kind, stats, Some(msg));
                 }
-                Ok(Some(_)) => {}
+            };
+
+            // 1. Clean `Trash/files` first while retaining `files_fd` to pair `.trashinfo` removal
+            let mut files_fd_keep: Option<OwnedDirFd> = None;
+            let mut files_open_blocked = false;
+            let files_sub = trash_root.join("files");
+            if validate_cleanup_root_path(&files_sub, paths).is_err() {
+                stats.items_skipped += 1;
+                files_open_blocked = true;
+            } else {
+                match open_child_dir_pinned(
+                    &trash_fd,
+                    trash_root,
+                    "files",
+                    trash_dev,
+                    paths.current_uid,
+                    paths,
+                ) {
+                    Ok(Some(sub_dir)) => {
+                        if ctx.is_in_use(&sub_dir.path, (trash_dev, sub_dir.ino)) {
+                            stats.items_skipped += 1;
+                            files_open_blocked = true;
+                        } else {
+                            let _ = clean_pinned_dir_contents(
+                                &sub_dir.fd,
+                                &sub_dir.path,
+                                trash_dev,
+                                1,
+                                true,
+                                &CleanupFileRule::AllOwnedRegular,
+                                &ctx,
+                                paths,
+                                &mut stats,
+                            );
+                            files_fd_keep = Some(sub_dir.fd);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err((CleanupResultStatus::RejectedSafety, _)) => {
+                        stats.items_skipped += 1;
+                        files_open_blocked = true;
+                    }
+                    Err((_, msg)) => {
+                        stats.push_error(msg);
+                        files_open_blocked = true;
+                    }
+                }
             }
 
-            for sub in ["files", "info", "expunged"] {
-                let sub_path = trash_root.join(sub);
-                if validate_cleanup_root_path(&sub_path, paths).is_err() {
+            // 2. Clean `Trash/expunged`
+            let exp_sub = trash_root.join("expunged");
+            if fs::symlink_metadata(&exp_sub).is_ok() {
+                if validate_cleanup_root_path(&exp_sub, paths).is_err() {
                     stats.items_skipped += 1;
-                    continue;
+                } else {
+                    match open_child_dir_pinned(
+                        &trash_fd,
+                        trash_root,
+                        "expunged",
+                        trash_dev,
+                        paths.current_uid,
+                        paths,
+                    ) {
+                        Ok(Some(sub_dir)) => {
+                            if ctx.is_in_use(&sub_dir.path, (trash_dev, sub_dir.ino)) {
+                                stats.items_skipped += 1;
+                            } else {
+                                let _ = clean_pinned_dir_contents(
+                                    &sub_dir.fd,
+                                    &sub_dir.path,
+                                    trash_dev,
+                                    1,
+                                    true,
+                                    &CleanupFileRule::AllOwnedRegular,
+                                    &ctx,
+                                    paths,
+                                    &mut stats,
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err((CleanupResultStatus::RejectedSafety, _)) => {
+                            stats.items_skipped += 1;
+                        }
+                        Err((_, msg)) => {
+                            stats.push_error(msg);
+                        }
+                    }
                 }
-                match open_descendant_nofollow(home, &sub_path, Some(paths.current_uid), paths) {
-                    Ok(Some((sub_fd, sub_dev))) => {
-                        // Preserve `Trash/files` and `Trash/info` themselves while removing nested contents & empty nested dirs
-                        let _ = clean_pinned_dir_contents(
-                            &sub_fd,
-                            &sub_path,
-                            sub_dev,
-                            1,
-                            true,
-                            &CleanupFileRule::AllOwnedRegular,
-                            &ctx,
-                            paths,
-                            &mut stats,
-                        );
+            }
+
+            // 3. Clean `Trash/info`, unlinking `<stem>.trashinfo` ONLY if `Trash/files/<stem>` is absent
+            let info_sub = trash_root.join("info");
+            if files_open_blocked {
+                if fs::symlink_metadata(&info_sub).is_ok() {
+                    stats.items_skipped += 1;
+                }
+            } else if validate_cleanup_root_path(&info_sub, paths).is_err() {
+                stats.items_skipped += 1;
+            } else {
+                match open_child_dir_pinned(
+                    &trash_fd,
+                    trash_root,
+                    "info",
+                    trash_dev,
+                    paths.current_uid,
+                    paths,
+                ) {
+                    Ok(Some(sub_dir)) => {
+                        if ctx.is_in_use(&sub_dir.path, (trash_dev, sub_dir.ino)) {
+                            stats.items_skipped += 1;
+                        } else {
+                            let _ = clean_pinned_dir_contents(
+                                &sub_dir.fd,
+                                &sub_dir.path,
+                                trash_dev,
+                                1,
+                                true,
+                                &CleanupFileRule::TrashInfoPaired {
+                                    files_fd: files_fd_keep.as_ref(),
+                                },
+                                &ctx,
+                                paths,
+                                &mut stats,
+                            );
+                        }
                     }
                     Ok(None) => {}
                     Err((CleanupResultStatus::RejectedSafety, _)) => {
@@ -3351,13 +4500,18 @@ impl SystemCareWorker {
     }
 
     pub fn shutdown(&self) {
-        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        self.scan_epoch.store(0, Ordering::SeqCst);
-        self.cleanup_epoch.store(0, Ordering::SeqCst);
-        if let Some(cancel) = guard.current_scan_cancel.take() {
-            cancel.store(true, Ordering::Relaxed);
+        let handles = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            self.scan_epoch.store(0, Ordering::SeqCst);
+            self.cleanup_epoch.store(0, Ordering::SeqCst);
+            if let Some(cancel) = guard.current_scan_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            std::mem::take(&mut guard.handles)
+        };
+        for h in handles {
+            let _ = h.join();
         }
-        reap_finished_handles(&mut guard.handles);
     }
 
     pub fn active_scan_epoch(&self) -> u64 {
@@ -3376,9 +4530,7 @@ impl SystemCareWorker {
     pub fn is_worker_spawned(&self) -> bool {
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         reap_finished_handles(&mut guard.handles);
-        (self.scan_epoch.load(Ordering::SeqCst) != 0
-            || self.cleanup_epoch.load(Ordering::SeqCst) != 0)
-            && self.in_flight_jobs.load(Ordering::SeqCst) > 0
+        self.in_flight_jobs.load(Ordering::SeqCst) > 0 || !guard.handles.is_empty()
     }
 }
 
@@ -3892,5 +5044,198 @@ mod tests {
         assert!(!worker.is_worker_spawned());
         worker.shutdown();
         assert_eq!(worker.active_cleanup_epoch(), 0);
+    }
+
+    #[test]
+    fn review_regressions_xdg_misconfig_trashinfo_pairing_mount_toctou_cwd_sparse_hardlinks_and_perms(
+    ) {
+        let mut fx = CareFixture::new("review7");
+        let home = fx.paths.home_dir.as_ref().unwrap().clone();
+        let cache = fx.paths.cache_home.as_ref().unwrap().clone();
+        let trash = fx.paths.trash_dir.as_ref().unwrap().clone();
+
+        // C1a: validate_cleanup_root_path must reject forbidden system prefixes even if cache_home is misconfigured to /etc
+        let mut sys_misconfig = fx.paths.clone();
+        sys_misconfig.cache_home = Some(PathBuf::from("/etc"));
+        assert!(
+            validate_cleanup_root_path(Path::new("/etc/pip"), &sys_misconfig).is_err(),
+            "must unconditionally reject /etc/pip even when cache_home=/etc"
+        );
+
+        // C1b: Misconfigured XDG_CACHE_HOME pointing to $HOME or $HOME/Documents must be blocked (never clean ~/npm or ~/Documents/pip!)
+        let user_proj_npm = home.join("Documents/npm");
+        fs::create_dir_all(&user_proj_npm).unwrap();
+        let proj_src = user_proj_npm.join("index.js");
+        fs::write(&proj_src, b"console.log('keep me');").unwrap();
+        let mut docs_misconfig = fx.paths.clone();
+        docs_misconfig.cache_home = Some(home.join("Documents"));
+        assert!(validate_cleanup_root_path(&user_proj_npm, &docs_misconfig).is_err());
+        let bad_xdg_out = execute_category_cleanup(&docs_misconfig, CareCategoryId::ToolingCaches);
+        assert_eq!(bad_xdg_out.status, CleanupResultStatus::RejectedSafety);
+        assert!(proj_src.exists(), "must never delete ~/Documents/npm");
+
+        // C1c: Legitimate external user-owned XDG_CACHE_HOME outside $HOME (e.g. secondary disk) must scan & clean safely!
+        let ext_cache = fx.root.join("fastdisk/mukti-cache");
+        fs::create_dir_all(ext_cache.join("thumbnails/normal")).unwrap();
+        fs::write(ext_cache.join("thumbnails/normal/ext.png"), [4u8; 1024]).unwrap();
+        let mut ext_paths = fx.paths.clone();
+        ext_paths.cache_home = Some(ext_cache.clone());
+        let ext_out = execute_category_cleanup(&ext_paths, CareCategoryId::ThumbnailCache);
+        assert_eq!(ext_out.status, CleanupResultStatus::Completed);
+        assert!(!ext_cache.join("thumbnails/normal/ext.png").exists());
+
+        // C2: UserTrash must preserve `<name>.trashinfo` whenever `Trash/files/<name>` is preserved (e.g. symlink or active open FD)!
+        let ext_target = home.join("keep_target.txt");
+        fs::write(&ext_target, b"important").unwrap();
+        symlink(&ext_target, trash.join("files/keep_link")).unwrap();
+        fs::write(
+            trash.join("info/keep_link.trashinfo"),
+            b"[Trash Info]\nPath=/home/mukti/keep_target.txt\n",
+        )
+        .unwrap();
+        let active_trashed = trash.join("files/open_in_viewer.pdf");
+        fs::write(&active_trashed, vec![b'P'; 4096]).unwrap();
+        fs::write(
+            trash.join("info/open_in_viewer.pdf.trashinfo"),
+            b"[Trash Info]\nPath=/home/mukti/open_in_viewer.pdf\n",
+        )
+        .unwrap();
+        fx.add_mock_proc(7100, fx.paths.current_uid, &["evince"], &[&active_trashed]);
+
+        let trash_snap = collect_system_care_snapshot(&fx.paths, None, None).unwrap();
+        let trash_rep = trash_snap
+            .categories
+            .iter()
+            .find(|c| c.id == CareCategoryId::UserTrash)
+            .unwrap();
+        assert_eq!(
+            trash_rep.reclaimable_bytes, 0,
+            "paired .trashinfo for excluded Trash/files entries must also be excluded"
+        );
+
+        let trash_clean = execute_category_cleanup(&fx.paths, CareCategoryId::UserTrash);
+        assert_eq!(trash_clean.status, CleanupResultStatus::NothingEligible);
+        assert!(
+            trash.join("info/keep_link.trashinfo").exists(),
+            "must preserve .trashinfo for preserved symlink"
+        );
+        assert!(
+            trash.join("info/open_in_viewer.pdf.trashinfo").exists(),
+            "must preserve .trashinfo for active open file"
+        );
+        // Clean up trash test items for next checks
+        fs::remove_file(trash.join("files/keep_link")).unwrap();
+        fs::remove_file(trash.join("info/keep_link.trashinfo")).unwrap();
+        fs::remove_file(&active_trashed).unwrap();
+        fs::remove_file(trash.join("info/open_in_viewer.pdf.trashinfo")).unwrap();
+
+        // C3: Mount-boundary check on category subroots (`~/.cache/pip` or `Trash/files` mounted on different st_dev)
+        let mounted_pip = cache.join("pip");
+        fs::create_dir_all(&mounted_pip).unwrap();
+        let mounted_whl = mounted_pip.join("mounted.whl");
+        fs::write(&mounted_whl, vec![b'm'; 2048]).unwrap();
+        fx.paths.dev_overrides.insert(mounted_pip.clone(), 888_888);
+        let mount_clean = execute_category_cleanup(&fx.paths, CareCategoryId::ToolingCaches);
+        assert!(
+            mounted_whl.exists(),
+            "cleanup must not enter subroot mounted on a different st_dev"
+        );
+        assert_eq!(mount_clean.audit.files_removed, 0);
+        fx.paths.dev_overrides.remove(&mounted_pip);
+        fs::remove_dir_all(&mounted_pip).unwrap();
+
+        // I4: Process with CWD inside `/tmp/work_tree` protects `/tmp/work_tree/sub/data.tmp`,
+        // and `python3 -u -W ignore -m pip install pkg` detects `pip` past arg 3!
+        let work_sub = fx.paths.tmp_dir.join("work_tree/sub");
+        fs::create_dir_all(&work_sub).unwrap();
+        let cwd_child = work_sub.join("data.tmp");
+        fs::write(&cwd_child, vec![b'c'; 2048]).unwrap();
+        CareFixture::set_mtime_secs(&cwd_child, (TEST_NOW_SECS - 200_000) as i64);
+        CareFixture::set_mtime_secs(&work_sub, (TEST_NOW_SECS - 200_000) as i64);
+        CareFixture::set_mtime_secs(
+            &fx.paths.tmp_dir.join("work_tree"),
+            (TEST_NOW_SECS - 200_000) as i64,
+        );
+        let p7200 = fx.paths.proc_root.join("7200");
+        fs::create_dir_all(p7200.join("fd")).unwrap();
+        fs::write(
+            p7200.join("status"),
+            format!(
+                "Name:\tpython3\nUid:\t{}\t{}\t{}\t{}\n",
+                fx.paths.current_uid,
+                fx.paths.current_uid,
+                fx.paths.current_uid,
+                fx.paths.current_uid
+            ),
+        )
+        .unwrap();
+        fs::write(
+            p7200.join("cmdline"),
+            b"python3\0-u\0-W\0ignore\0-m\0pip\0install\0requests\0",
+        )
+        .unwrap();
+        symlink(fx.paths.tmp_dir.join("work_tree"), p7200.join("cwd")).unwrap();
+
+        let pip_sub = cache.join("pip/http");
+        fs::create_dir_all(&pip_sub).unwrap();
+        let pip_file = pip_sub.join("cached.whl");
+        fs::write(&pip_file, vec![b'w'; 1024]).unwrap();
+
+        let _ = execute_category_cleanup(&fx.paths, CareCategoryId::UserTempFiles);
+        assert!(
+            cwd_child.exists(),
+            "file under active process CWD subtree must be preserved"
+        );
+        let _ = execute_category_cleanup(&fx.paths, CareCategoryId::ToolingCaches);
+        assert!(
+            pip_file.exists(),
+            "`python3 -u -W ignore -m pip` must mark pip cache active"
+        );
+
+        // I6: Sparse file (`set_len` with 0 disk blocks) & external hardlink (`st_nlink == 2` to ~/Documents) must report 0 reclaimable bytes!
+        let sparse_tmp = fx.paths.tmp_dir.join("sparse_zero_blocks.tmp");
+        let sf = File::create(&sparse_tmp).unwrap();
+        sf.set_len(10 * 1024 * 1024).unwrap();
+        drop(sf);
+        CareFixture::set_mtime_secs(&sparse_tmp, (TEST_NOW_SECS - 200_000) as i64);
+
+        let external_master = home.join("master_archive.bin");
+        fs::write(&external_master, vec![b'M'; 16_384]).unwrap();
+        CareFixture::set_mtime_secs(&external_master, (TEST_NOW_SECS - 200_000) as i64);
+        let tmp_hardlink_to_ext = fx.paths.tmp_dir.join("ext_hardlink.tmp");
+        fs::hard_link(&external_master, &tmp_hardlink_to_ext).unwrap();
+
+        let sparse_snap = collect_system_care_snapshot(&fx.paths, None, None).unwrap();
+        let tmp_rep = sparse_snap
+            .categories
+            .iter()
+            .find(|c| c.id == CareCategoryId::UserTempFiles)
+            .unwrap();
+        assert_eq!(
+            tmp_rep.reclaimable_bytes, 0,
+            "0-block sparse file and external hardlink must report 0 B reclaimable"
+        );
+        let ext_hl_clean = execute_category_cleanup(&fx.paths, CareCategoryId::UserTempFiles);
+        assert_eq!(
+            ext_hl_clean.audit.bytes_reclaimed, 0,
+            "unlinking external hardlink frees 0 disk blocks"
+        );
+        assert!(external_master.exists());
+
+        // I8: Permission-denied category with 0 eligible items must report CategoryStatus::PermissionLimited (not CleanZero)
+        if fx.paths.current_uid != 0 {
+            let locked_thumb = cache.join("thumbnails/normal");
+            fs::create_dir_all(&locked_thumb).unwrap();
+            fs::write(locked_thumb.join("hidden.png"), [1u8; 256]).unwrap();
+            fs::set_permissions(&locked_thumb, fs::Permissions::from_mode(0o000)).unwrap();
+            let perm_snap = collect_system_care_snapshot(&fx.paths, None, None).unwrap();
+            fs::set_permissions(&locked_thumb, fs::Permissions::from_mode(0o755)).unwrap();
+            let th_rep = perm_snap
+                .categories
+                .iter()
+                .find(|c| c.id == CareCategoryId::ThumbnailCache)
+                .unwrap();
+            assert_eq!(th_rep.status, CategoryStatus::PermissionLimited);
+        }
     }
 }

@@ -64,6 +64,7 @@ enum FeedbackTone {
 struct MutableState {
     snapshot: Option<SystemCareSnapshot>,
     selected_category: CareCategoryId,
+    user_selected_category: bool,
     scanning: bool,
     cleanup_in_flight: bool,
     feedback: Option<(FeedbackTone, String)>,
@@ -121,11 +122,24 @@ impl SystemCarePage {
         root.set_hexpand(true);
         root.set_vexpand(true);
 
-        let scan_for_hdr = on_request_scan.clone();
+        let hdr_inner_slot: Rc<RefCell<Option<Weak<SystemCareInner>>>> =
+            Rc::new(RefCell::new(None));
+        let hdr_slot_cb = hdr_inner_slot.clone();
         let header = PageHeader::new_with_refresh(
             "System Care",
             "Inspect temporary files, user caches, Trash, and read-only package cache opportunities",
-            move || scan_for_hdr(),
+            move || {
+                if let Some(weak) = hdr_slot_cb.borrow().as_ref() {
+                    if let Some(rc) = weak.upgrade() {
+                        let st = rc.state.borrow();
+                        if st.scanning || st.cleanup_in_flight {
+                            return;
+                        }
+                        drop(st);
+                        (rc.on_request_scan)();
+                    }
+                }
+            },
         );
         root.append(header.widget());
 
@@ -432,6 +446,7 @@ impl SystemCarePage {
             state: RefCell::new(MutableState {
                 snapshot: None,
                 selected_category: CareCategoryId::UserTempFiles,
+                user_selected_category: false,
                 scanning: false,
                 cleanup_in_flight: false,
                 feedback: None,
@@ -441,6 +456,7 @@ impl SystemCarePage {
             on_cancel_scan,
             on_confirm_cleanup,
         });
+        *hdr_inner_slot.borrow_mut() = Some(Rc::downgrade(&inner));
 
         // Select first row by default without triggering action callbacks
         inner.syncing_selection.set(true);
@@ -516,9 +532,9 @@ impl SystemCarePage {
         let keep_spinning = {
             let mut st = self.inner.state.borrow_mut();
             st.scanning = false;
-            // Auto-select the first Cleanable category on very first snapshot if default has 0 eligible items
+            // Auto-select the first Cleanable category on very first snapshot unless user already chose one
             let is_initial = st.snapshot.is_none();
-            if is_initial {
+            if is_initial && !st.user_selected_category {
                 let cur_cleanable = snapshot
                     .categories
                     .iter()
@@ -548,9 +564,6 @@ impl SystemCarePage {
     }
 
     pub fn apply_cleanup_outcome(&self, outcome: CleanupOutcome) {
-        self.inner
-            .header
-            .set_sampled_time(&outcome.snapshot.sampled_time_hms);
         let tone = match outcome.status {
             CleanupResultStatus::Completed => FeedbackTone::Success,
             CleanupResultStatus::PartialSuccess | CleanupResultStatus::NothingEligible => {
@@ -560,9 +573,8 @@ impl SystemCarePage {
                 FeedbackTone::Danger
             }
         };
-        {
+        let keep_scanning = {
             let mut st = self.inner.state.borrow_mut();
-            st.scanning = false;
             st.cleanup_in_flight = false;
             st.feedback = Some((tone, outcome.message));
             if st.audit_log.len() >= MAX_AUDIT_RECORDS {
@@ -570,6 +582,12 @@ impl SystemCarePage {
             }
             st.audit_log.push_back(outcome.audit);
             st.snapshot = Some(outcome.snapshot);
+            st.scanning
+        };
+        if keep_scanning {
+            self.inner.header.set_refreshing(true);
+        } else if let Some(snap) = self.inner.state.borrow().snapshot.as_ref() {
+            self.inner.header.set_sampled_time(&snap.sampled_time_hms);
         }
         refresh_all_ui(&self.inner);
     }
@@ -592,6 +610,7 @@ impl SystemCarePage {
         {
             let mut st = self.inner.state.borrow_mut();
             st.selected_category = id;
+            st.user_selected_category = true;
             st.feedback = None;
         }
         self.inner.syncing_selection.set(true);
@@ -602,6 +621,14 @@ impl SystemCarePage {
         refresh_inspector(&self.inner);
         sync_action_sensitivity(&self.inner);
         true
+    }
+
+    pub fn selected_category_id(&self) -> CareCategoryId {
+        self.inner.state.borrow().selected_category
+    }
+
+    pub fn cache_card_value_text(&self) -> String {
+        self.inner.cache_val_lbl.text().to_string()
     }
 
     pub fn category_row_count(&self) -> usize {
@@ -632,6 +659,24 @@ impl SystemCarePage {
         selected_category_clone(&self.inner)
             .map(|c| format_category_preview_text(&c))
             .unwrap_or_default()
+    }
+
+    pub fn trigger_preview_button_for_test(&self) {
+        self.inner
+            .inspector
+            .preview_btn
+            .emit_by_name::<()>("clicked", &[]);
+    }
+
+    pub fn trigger_clean_button_for_test(&self) {
+        self.inner
+            .inspector
+            .clean_btn
+            .emit_by_name::<()>("clicked", &[]);
+    }
+
+    pub fn trigger_audit_button_for_test(&self) {
+        self.inner.audit_view_btn.emit_by_name::<()>("clicked", &[]);
     }
 
     pub fn confirm_cleanup_selected_for_test(&self) {
@@ -895,17 +940,46 @@ fn refresh_all_ui(inner: &SystemCareInner) {
         }
     }
 
-    set_text_if_changed(
-        &inner.cache_val_lbl,
-        &format_bytes_short(s.user_cache_reclaimable_bytes),
-    );
-    set_text_if_changed(
-        &inner.cache_sub_lbl,
-        &format!(
-            "Safe cache • {} read-only",
-            format_bytes_short(s.unclassified_cache_bytes)
-        ),
-    );
+    let thumb_cat = snap
+        .categories
+        .iter()
+        .find(|c| c.id == CareCategoryId::ThumbnailCache);
+    let tool_cat = snap
+        .categories
+        .iter()
+        .find(|c| c.id == CareCategoryId::ToolingCaches);
+    let both_cache_unavail = thumb_cat
+        .map(|c| c.status == CategoryStatus::Unavailable)
+        .unwrap_or(true)
+        && tool_cat
+            .map(|c| c.status == CategoryStatus::Unavailable)
+            .unwrap_or(true);
+    let any_cache_perm = thumb_cat
+        .map(|c| c.status == CategoryStatus::PermissionLimited)
+        .unwrap_or(false)
+        || tool_cat
+            .map(|c| c.status == CategoryStatus::PermissionLimited)
+            .unwrap_or(false);
+
+    if both_cache_unavail {
+        set_text_if_changed(&inner.cache_val_lbl, "Unavailable");
+        set_text_if_changed(&inner.cache_sub_lbl, "User cache directory absent");
+    } else if s.user_cache_reclaimable_bytes == 0 && any_cache_perm {
+        set_text_if_changed(&inner.cache_val_lbl, "Perm Limited");
+        set_text_if_changed(&inner.cache_sub_lbl, "Permission denied in ~/.cache");
+    } else {
+        set_text_if_changed(
+            &inner.cache_val_lbl,
+            &format_bytes_short(s.user_cache_reclaimable_bytes),
+        );
+        set_text_if_changed(
+            &inner.cache_sub_lbl,
+            &format!(
+                "Safe cache • {} read-only",
+                format_bytes_short(s.unclassified_cache_bytes)
+            ),
+        );
+    }
 
     let trash_cat = snap
         .categories
@@ -1326,12 +1400,20 @@ fn show_cleanup_confirmation_modal(inner: &Rc<SystemCareInner>, cat: &CareCatego
     hdr.add_css_class("headline-md");
     hdr.set_halign(gtk4::Align::Start);
 
+    let exact_scope = if cat.id == CareCategoryId::ToolingCaches {
+        format!(
+            "{}/{{pip,go-build,deno,npm,yarn,pnpm,matplotlib}}",
+            cat.target_root.display()
+        )
+    } else {
+        format!("{} ({})", cat.display_path, cat.target_root.display())
+    };
     let details_txt = format!(
         "Category:              {}\nEligible Items:        {} item(s)\nEst. Reclaimed Space:  {}\nExact Cleanup Scope:   {}\nExcluded / Skipped:    {} ({})",
         cat.title,
         cat.eligible_items,
         format_bytes_short(cat.reclaimable_bytes),
-        cat.target_root.display(),
+        exact_scope,
         cat.exclusions.total(),
         cat.exclusions.summary_line()
     );
@@ -1470,7 +1552,9 @@ fn wire_controls(inner: &Rc<SystemCareInner>) {
     let weak = Rc::downgrade(inner);
     inner.scan_btn.connect_clicked(move |_| {
         if let Some(rc) = weak.upgrade() {
-            if !rc.state.borrow().cleanup_in_flight {
+            let st = rc.state.borrow();
+            if !st.scanning && !st.cleanup_in_flight {
+                drop(st);
                 (rc.on_request_scan)();
             }
         }
@@ -1492,7 +1576,7 @@ fn wire_controls(inner: &Rc<SystemCareInner>) {
         };
         if rc.syncing_selection.get() {
             return;
-        }
+        };
         let Some(row) = row_opt else {
             return;
         };
@@ -1504,6 +1588,7 @@ fn wire_controls(inner: &Rc<SystemCareInner>) {
             {
                 let mut st = rc.state.borrow_mut();
                 st.selected_category = slot.id;
+                st.user_selected_category = true;
                 st.feedback = None;
             }
             refresh_inspector(&rc);

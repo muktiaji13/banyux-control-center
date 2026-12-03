@@ -1491,6 +1491,46 @@ fn verify_system_care_categories_inspector_confirmation_and_audit() {
         }
     };
 
+    // M10: Explicit user category selection prior to initial snapshot arrival must be preserved
+    let pinned_page =
+        system_care::SystemCarePage::new(Rc::new(|| {}), Rc::new(|| {}), Rc::new(|_| {}));
+    assert!(pinned_page.select_category(CareCategoryId::UserTempFiles));
+    pinned_page.apply_snapshot(mk_snapshot(4 * 1024 * 1024, 128));
+    assert_eq!(
+        pinned_page.selected_category_id(),
+        CareCategoryId::UserTempFiles,
+        "initial snapshot must not override an explicit user category selection"
+    );
+
+    // I8: Summary Card 2 (`User Caches`) shows `Perm Limited` when cache categories are permission-limited with 0 reclaimable bytes
+    let mut perm_cache_snap = mk_snapshot(0, 0);
+    perm_cache_snap.summary.user_cache_reclaimable_bytes = 0;
+    for cat in &mut perm_cache_snap.categories {
+        if matches!(
+            cat.id,
+            CareCategoryId::ThumbnailCache | CareCategoryId::ToolingCaches
+        ) {
+            cat.status = CategoryStatus::PermissionLimited;
+            cat.reclaimable_bytes = 0;
+            cat.eligible_items = 0;
+        }
+    }
+    pinned_page.apply_snapshot(perm_cache_snap);
+    assert_eq!(pinned_page.cache_card_value_text(), "Perm Limited");
+
+    let host_win = gtk4::Window::builder()
+        .default_width(1280)
+        .default_height(800)
+        .child(page.widget())
+        .build();
+    host_win.present();
+    let ctx = glib::MainContext::default();
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+
     page.apply_snapshot(mk_snapshot(4 * 1024 * 1024, 128));
     assert!(page.has_snapshot());
     assert!(cleanups_dispatched.borrow().is_empty());
@@ -1515,6 +1555,39 @@ fn verify_system_care_categories_inspector_confirmation_and_audit() {
     assert!(page.select_category(CareCategoryId::SystemAptCache));
     assert!(!page.is_clean_action_enabled());
     assert_eq!(page.inspector_measured_text(), "Unavailable");
+
+    // M9 & M12: Realize Preview modal and Confirm Cleanup modal via actual button clicks
+    assert!(page.select_category(CareCategoryId::ToolingCaches));
+    assert!(page.is_clean_action_enabled());
+    page.trigger_preview_button_for_test();
+    page.trigger_clean_button_for_test();
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    assert!(
+        cleanups_dispatched.borrow().is_empty(),
+        "opening confirmation modal must never execute cleanup before explicit confirmation"
+    );
+    let mut closed_modals = 0usize;
+    let toplevels = gtk4::Window::toplevels();
+    let mut to_close = Vec::new();
+    for i in 0..toplevels.n_items() {
+        if let Some(w) = toplevels.item(i).and_downcast::<gtk4::Window>() {
+            if w.transient_for().as_ref() == Some(&host_win) {
+                to_close.push(w);
+            }
+        }
+    }
+    for m in to_close {
+        m.close();
+        closed_modals += 1;
+    }
+    assert_eq!(
+        closed_modals, 2,
+        "Preview and Confirm Cleanup modals must realize transiently"
+    );
 
     // Select Cleanable (`ThumbnailCache`) -> Clean button enabled, and preview text comes purely from snapshot!
     assert!(page.select_category(CareCategoryId::ThumbnailCache));
@@ -1556,7 +1629,38 @@ fn verify_system_care_categories_inspector_confirmation_and_audit() {
     assert_eq!(page.audit_record_count(), 1);
     assert!(!page.is_clean_action_enabled());
 
-    // Realized 1280x800 and 1280x720 window refresh latency (< 25 ms, zero widget churn)
+    // M12: Realize Session Audit Log modal via actual button click and close cleanly
+    page.trigger_audit_button_for_test();
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    let toplevels_after = gtk4::Window::toplevels();
+    let mut audit_modals = Vec::new();
+    for i in 0..toplevels_after.n_items() {
+        if let Some(w) = toplevels_after.item(i).and_downcast::<gtk4::Window>() {
+            if w.transient_for().as_ref() == Some(&host_win) {
+                audit_modals.push(w);
+            }
+        }
+    }
+    assert_eq!(audit_modals.len(), 1, "Audit Log modal must realize");
+    for m in audit_modals {
+        m.close();
+    }
+
+    // 1280x800 realized window refresh latency (< 25 ms)
+    let t_ref_800 = Instant::now();
+    page.apply_snapshot(mk_snapshot(8 * 1024 * 1024, 256));
+    let ref_800_ms = t_ref_800.elapsed().as_secs_f64() * 1000.0;
+    host_win.close();
+    assert!(
+        ref_800_ms < 25.0,
+        "1280x800 SystemCarePage UI refresh stalled main thread for {ref_800_ms:.2} ms (must be < 25 ms)"
+    );
+
+    // Realized 1280x720 window refresh latency (< 25 ms, zero widget churn)
     let perf_page =
         system_care::SystemCarePage::new(Rc::new(|| {}), Rc::new(|| {}), Rc::new(|_| {}));
     let win = gtk4::Window::builder()
@@ -1565,7 +1669,6 @@ fn verify_system_care_categories_inspector_confirmation_and_audit() {
         .child(perf_page.widget())
         .build();
     win.present();
-    let ctx = glib::MainContext::default();
     for _ in 0..8 {
         if !ctx.iteration(false) {
             break;
