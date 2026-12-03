@@ -7,7 +7,6 @@ use crate::system::process::{
     SortOrder, TaskManagerQuery, TaskManagerSnapshot, TerminateOutcome,
 };
 use crate::ui::components::page_header::PageHeader;
-use crate::ui::components::placeholder_page::{build_placeholder_page, PlaceholderPageSpec};
 use crate::ui::components::status_badge::{BadgeTone, StatusBadge};
 use crate::ui::icons::{icon_image, IconName, IconTone};
 use crate::utils::format::{format_cpu_time_hms, format_percent, format_process_memory};
@@ -1118,15 +1117,4 @@ fn append_kv_row(parent: &gtk4::Box, key: &str) -> gtk4::Label {
     row.append(&dd);
     parent.append(&row);
     dd
-}
-
-pub fn build_page() -> gtk4::Box {
-    build_placeholder_page(&PlaceholderPageSpec {
-        title: "Task Manager",
-        subtitle: "Live running process inspection, sorting, search, and confirmed termination",
-        stage_badge: "Scheduled for Stage 3",
-        icon: IconName::Memory,
-        summary: "Process table enumeration only runs while Task Manager is active to keep idle overhead near zero.",
-        planned_items: &[],
-    })
 }

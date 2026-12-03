@@ -259,10 +259,27 @@ fn verify_dashboard_and_page_scoped_timers() {
     // DeviceHealth one-shot warmup has settled; only its 4s periodic timer remains
     assert_eq!(shell.active_timer_count(), 1);
 
-    // Switching from DeviceHealth to an unimplemented placeholder (TaskManager) stops ALL polling
+    // Switching to TaskManager cancels DeviceHealth timer and starts TaskManager warmup + 5s periodic timer
     shell.navigate_to(PageId::TaskManager);
     assert_eq!(shell.active_page(), PageId::TaskManager);
+    assert_eq!(shell.active_timer_count(), 2);
+
+    let tm_deadline = Instant::now() + Duration::from_millis(320);
+    while Instant::now() < tm_deadline {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(shell.active_timer_count(), 1);
+
+    // Switching from TaskManager to an unimplemented placeholder (StorageAnalyzer) stops ALL polling
+    shell.navigate_to(PageId::StorageAnalyzer);
+    assert_eq!(shell.active_page(), PageId::StorageAnalyzer);
     assert_eq!(shell.active_timer_count(), 0);
+
+    // Navigating back to TaskManager never creates duplicate timers
+    shell.navigate_to(PageId::TaskManager);
+    assert_eq!(shell.active_page(), PageId::TaskManager);
+    assert_eq!(shell.active_timer_count(), 2);
 
     // Switching to Settings also keeps 0 active timers
     shell.navigate_to(PageId::Settings);
@@ -279,8 +296,9 @@ fn verify_dashboard_and_page_scoped_timers() {
     shell.shutdown();
     assert_eq!(shell.active_timer_count(), 0);
 
-    // Dropping BanyuxShell without explicit shutdown() must stop timers and release GtkStack (0 Rc/GObject cycles)
+    // Dropping BanyuxShell after visiting TaskManager without explicit shutdown() must release GtkStack
     let leak_probe_shell = BanyuxShell::new(AppConfig::default());
+    leak_probe_shell.navigate_to(PageId::TaskManager);
     let weak_stack = leak_probe_shell.debug_weak_stack();
     drop(leak_probe_shell);
     while ctx.iteration(false) {}

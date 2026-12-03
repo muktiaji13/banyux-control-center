@@ -3,10 +3,11 @@
 
 use crate::config::{AppConfig, HealthThresholds, APP_NAME, CPU_WARMUP_MS};
 use crate::system::host::collect_host_summary;
+use crate::system::process::ProcessCollector;
 use crate::system::DashboardCollector;
 use crate::ui::pages::{
     backup_recovery, dashboard::DashboardPage, device_health::DeviceHealthPage, network_monitor,
-    settings, startup_manager, storage_analyzer, system_care, task_manager,
+    settings, startup_manager, storage_analyzer, system_care, task_manager::TaskManagerPage,
 };
 use crate::ui::sidebar::SidebarView;
 use crate::ui::{load_css_provider, PageId};
@@ -57,6 +58,7 @@ impl BanyuxShell {
     pub fn new(config: AppConfig) -> Self {
         let host = collect_host_summary();
         let collector = Rc::new(RefCell::new(DashboardCollector::new()));
+        let process_collector = Rc::new(RefCell::new(ProcessCollector::new()));
         let timers = Rc::new(RefCell::new(ActiveTimers::default()));
         let thresholds = config.thresholds;
 
@@ -112,10 +114,22 @@ impl BanyuxShell {
         );
         *device_health_slot.borrow_mut() = Some(device_health_page);
 
+        let task_manager_slot: Rc<RefCell<Option<TaskManagerPage>>> = Rc::new(RefCell::new(None));
+        let proc_tm_manual = process_collector.clone();
+        let tm_manual = Rc::downgrade(&task_manager_slot);
+        let on_tm_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
+            if let Some(tm_rc) = tm_manual.upgrade() {
+                refresh_task_manager_once(&proc_tm_manual, &tm_rc);
+            }
+        });
+
+        let task_manager_page = TaskManagerPage::new(on_tm_manual_refresh);
         stack.add_named(
-            &task_manager::build_page(),
+            task_manager_page.widget(),
             Some(PageId::TaskManager.stack_name()),
         );
+        *task_manager_slot.borrow_mut() = Some(task_manager_page);
+
         stack.add_named(
             &storage_analyzer::build_page(),
             Some(PageId::StorageAnalyzer.stack_name()),
@@ -155,10 +169,13 @@ impl BanyuxShell {
         let sidebar_for_notify = sidebar.clone();
         let timers_weak = Rc::downgrade(&timers);
         let collector_for_notify = collector.clone();
+        let proc_for_notify = process_collector;
         let dash_for_notify = dashboard_slot.clone();
         let dh_for_notify = device_health_slot;
+        let tm_for_notify = task_manager_slot;
         let dashboard_interval = config.refresh.dashboard_secs.max(1);
         let device_health_interval = config.refresh.device_health_secs.max(1);
+        let task_manager_interval = config.refresh.task_manager_secs.max(1);
 
         stack.connect_visible_child_name_notify(move |stk| {
             let Some(timers_rc) = timers_weak.upgrade() else {
@@ -170,6 +187,10 @@ impl BanyuxShell {
                 .and_then(|n| PageId::from_stack_name(&n))
                 .unwrap_or(PageId::Dashboard);
             sidebar_for_notify.set_active(active);
+
+            if active != PageId::TaskManager {
+                proc_for_notify.borrow_mut().reset_baseline();
+            }
 
             match active {
                 PageId::Dashboard => activate_dashboard_monitoring(
@@ -184,6 +205,12 @@ impl BanyuxShell {
                     &dh_for_notify,
                     device_health_interval,
                     thresholds,
+                ),
+                PageId::TaskManager => activate_task_manager_monitoring(
+                    &timers_rc,
+                    &proc_for_notify,
+                    &tm_for_notify,
+                    task_manager_interval,
                 ),
                 _ => {}
             }
@@ -252,6 +279,16 @@ fn refresh_device_health_once(
     }
 }
 
+fn refresh_task_manager_once(
+    collector: &Rc<RefCell<ProcessCollector>>,
+    task_manager: &Rc<RefCell<Option<TaskManagerPage>>>,
+) {
+    let snap = collector.borrow_mut().collect();
+    if let Some(page) = task_manager.borrow().as_ref() {
+        page.apply_snapshot(snap);
+    }
+}
+
 fn schedule_page_timers(
     timers: &Rc<RefCell<ActiveTimers>>,
     interval_secs: u32,
@@ -315,6 +352,26 @@ fn activate_device_health_monitoring(
         Rc::new(move || {
             if let Some(dh_rc) = dh.upgrade() {
                 refresh_device_health_once(&col, &dh_rc, &thresholds);
+            }
+        }),
+    );
+}
+
+fn activate_task_manager_monitoring(
+    timers: &Rc<RefCell<ActiveTimers>>,
+    collector: &Rc<RefCell<ProcessCollector>>,
+    task_manager: &Rc<RefCell<Option<TaskManagerPage>>>,
+    interval_secs: u32,
+) {
+    collector.borrow_mut().reset_baseline();
+    let col = collector.clone();
+    let tm = Rc::downgrade(task_manager);
+    schedule_page_timers(
+        timers,
+        interval_secs,
+        Rc::new(move || {
+            if let Some(tm_rc) = tm.upgrade() {
+                refresh_task_manager_once(&col, &tm_rc);
             }
         }),
     );
