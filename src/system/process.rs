@@ -396,6 +396,405 @@ pub fn read_kernel_task_count() -> Option<u32> {
     parse_loadavg_total_tasks(&raw)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessSortColumn {
+    Cpu,
+    Memory,
+    Name,
+    Pid,
+}
+
+impl ProcessSortColumn {
+    pub fn default_order(self) -> SortOrder {
+        match self {
+            Self::Cpu | Self::Memory => SortOrder::Descending,
+            Self::Name | Self::Pid => SortOrder::Ascending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    Ascending,
+    Descending,
+}
+
+impl SortOrder {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Ascending => Self::Descending,
+            Self::Descending => Self::Ascending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessScope {
+    AllSystem,
+    UserProcesses,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskManagerQuery {
+    pub search: String,
+    pub scope: ProcessScope,
+    pub sort_by: ProcessSortColumn,
+    pub sort_order: SortOrder,
+}
+
+impl Default for TaskManagerQuery {
+    fn default() -> Self {
+        Self {
+            search: String::new(),
+            scope: ProcessScope::AllSystem,
+            sort_by: ProcessSortColumn::Cpu,
+            sort_order: SortOrder::Descending,
+        }
+    }
+}
+
+pub fn query_processes(
+    entries: &[ProcessEntry],
+    query: &TaskManagerQuery,
+    current_uid: u32,
+) -> Vec<usize> {
+    let trimmed = query.search.trim();
+    let needle_lower = trimmed.to_lowercase();
+    let has_search = !needle_lower.is_empty();
+
+    let mut indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| match query.scope {
+            ProcessScope::AllSystem => true,
+            ProcessScope::UserProcesses => !p.is_kernel_thread && p.uid == Some(current_uid),
+        })
+        .filter(|(_, p)| {
+            if !has_search {
+                return true;
+            }
+            contains_case_insensitive(&p.name, &needle_lower) || pid_contains_digits(p.pid, trimmed)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    indices.sort_by(|&ia, &ib| {
+        let a = &entries[ia];
+        let b = &entries[ib];
+        let primary = match query.sort_by {
+            ProcessSortColumn::Cpu => a
+                .cpu_percent
+                .total_cmp(&b.cpu_percent)
+                .then_with(|| a.memory_bytes.cmp(&b.memory_bytes)),
+            ProcessSortColumn::Memory => a
+                .memory_bytes
+                .cmp(&b.memory_bytes)
+                .then_with(|| a.cpu_percent.total_cmp(&b.cpu_percent)),
+            ProcessSortColumn::Name => cmp_ascii_case_insensitive(&a.name, &b.name),
+            ProcessSortColumn::Pid => a.pid.cmp(&b.pid),
+        };
+        let directed = match query.sort_order {
+            SortOrder::Ascending => primary,
+            SortOrder::Descending => primary.reverse(),
+        };
+        directed.then_with(|| a.pid.cmp(&b.pid))
+    });
+
+    indices
+}
+
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let n_bytes = needle_lower.as_bytes();
+        if n_bytes.is_empty() {
+            return true;
+        }
+        return haystack
+            .as_bytes()
+            .windows(n_bytes.len())
+            .any(|w| w.eq_ignore_ascii_case(n_bytes));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+fn pid_contains_digits(mut pid: u32, needle: &str) -> bool {
+    if needle.is_empty() || !needle.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut buf = [0u8; 10];
+    let mut pos = buf.len();
+    if pid == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while pid > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (pid % 10) as u8;
+            pid /= 10;
+        }
+    }
+    let pid_bytes = &buf[pos..];
+    let n_bytes = needle.as_bytes();
+    pid_bytes.windows(n_bytes.len()).any(|w| w == n_bytes)
+}
+
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ca, cb) in a.bytes().zip(b.bytes()) {
+        let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CmdlineState {
+    Available(String),
+    EmptyKernelThread,
+    Empty,
+    Restricted,
+    Exited,
+}
+
+impl CmdlineState {
+    pub fn display_text(&self) -> String {
+        match self {
+            Self::Available(s) => s.clone(),
+            Self::EmptyKernelThread => {
+                "Unavailable (Kernel thread — no user-space command line)".to_string()
+            }
+            Self::Empty => "Unavailable (No command-line arguments exposed)".to_string(),
+            Self::Restricted => "Restricted (Permission denied)".to_string(),
+            Self::Exited => "Unavailable (Process has exited)".to_string(),
+        }
+    }
+}
+
+pub fn read_process_cmdline(proc_root: &Path, pid: u32, is_kernel_thread: bool) -> CmdlineState {
+    let pid_dir = proc_root.join(pid.to_string());
+    let cmd_path = pid_dir.join("cmdline");
+
+    let file = match File::open(&cmd_path) {
+        Ok(f) => f,
+        Err(err) => {
+            return match err.kind() {
+                std::io::ErrorKind::NotFound => CmdlineState::Exited,
+                std::io::ErrorKind::PermissionDenied => CmdlineState::Restricted,
+                _ if !pid_dir.exists() => CmdlineState::Exited,
+                _ => CmdlineState::Restricted,
+            };
+        }
+    };
+
+    let mut raw = Vec::with_capacity(256);
+    if let Err(err) = file.take(4096).read_to_end(&mut raw) {
+        return match err.kind() {
+            std::io::ErrorKind::NotFound => CmdlineState::Exited,
+            std::io::ErrorKind::PermissionDenied => CmdlineState::Restricted,
+            _ => CmdlineState::Exited,
+        };
+    }
+
+    let args: Vec<String> = raw
+        .split(|&b| b == 0)
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| {
+            String::from_utf8_lossy(seg)
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+        })
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+
+    if args.is_empty() {
+        return if is_kernel_thread {
+            CmdlineState::EmptyKernelThread
+        } else {
+            CmdlineState::Empty
+        };
+    }
+
+    let mut joined = args.join(" ");
+    if joined.chars().count() > 512 {
+        let cutoff = joined
+            .char_indices()
+            .nth(512)
+            .map(|(i, _)| i)
+            .unwrap_or(joined.len());
+        joined.truncate(cutoff);
+        joined.push('…');
+    }
+    CmdlineState::Available(joined)
+}
+
+pub fn current_effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and always succeeds on POSIX/Linux.
+    unsafe { libc::geteuid() }
+}
+
+const PROTECTED_DAEMON_NAMES: &[&str] = &[
+    "systemd",
+    "init",
+    "dbus-daemon",
+    "dbus-broker",
+    "dbus-broker-lau",
+    "gnome-session-b",
+    "gnome-session-binary",
+    "Xorg",
+    "Xwayland",
+    "wayland",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminateDenyReason {
+    ProtectedPid,
+    KernelThread,
+    SelfProcess,
+    ProtectedSystemDaemon,
+    NotOwnedByCurrentUser,
+}
+
+impl TerminateDenyReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::ProtectedPid => "Protected init/kernel manager PID cannot be terminated.",
+            Self::KernelThread => "Linux kernel threads cannot be terminated from user space.",
+            Self::SelfProcess => {
+                "Close BANYUX Control Center normally using the window close button."
+            }
+            Self::ProtectedSystemDaemon => {
+                "Protected desktop/system session daemon cannot be terminated."
+            }
+            Self::NotOwnedByCurrentUser => {
+                "Owned by another user — only processes owned by your account can be ended."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminateOutcome {
+    Sent,
+    AlreadyExited,
+    PermissionDenied,
+    Denied(TerminateDenyReason),
+    SystemError(i32),
+}
+
+impl TerminateOutcome {
+    pub fn message(self, pid: u32, name: &str) -> String {
+        match self {
+            Self::Sent => format!("Sent graceful SIGTERM to \"{name}\" (PID {pid})."),
+            Self::AlreadyExited => format!("Process \"{name}\" (PID {pid}) has already exited."),
+            Self::PermissionDenied => {
+                format!("Permission denied when sending SIGTERM to PID {pid}.")
+            }
+            Self::Denied(reason) => reason.message().to_string(),
+            Self::SystemError(errno) => {
+                format!("Kernel rejected SIGTERM for PID {pid} (errno {errno}).")
+            }
+        }
+    }
+}
+
+pub fn check_termination_eligibility(
+    proc: &ProcessEntry,
+    current_uid: u32,
+    self_pid: u32,
+) -> Result<(), TerminateDenyReason> {
+    if proc.pid <= 2 {
+        return Err(TerminateDenyReason::ProtectedPid);
+    }
+    if proc.is_kernel_thread {
+        return Err(TerminateDenyReason::KernelThread);
+    }
+    if proc.pid == self_pid {
+        return Err(TerminateDenyReason::SelfProcess);
+    }
+    if PROTECTED_DAEMON_NAMES
+        .iter()
+        .any(|d| proc.name.eq_ignore_ascii_case(d))
+    {
+        return Err(TerminateDenyReason::ProtectedSystemDaemon);
+    }
+    if proc.uid != Some(current_uid) {
+        return Err(TerminateDenyReason::NotOwnedByCurrentUser);
+    }
+    Ok(())
+}
+
+pub fn terminate_process_sigterm(
+    proc_root: &Path,
+    target: &ProcessEntry,
+    current_uid: u32,
+    self_pid: u32,
+) -> TerminateOutcome {
+    if let Err(reason) = check_termination_eligibility(target, current_uid, self_pid) {
+        return TerminateOutcome::Denied(reason);
+    }
+
+    let Ok(pid_i32) = i32::try_from(target.pid) else {
+        return TerminateOutcome::Denied(TerminateDenyReason::ProtectedPid);
+    };
+    if pid_i32 <= 2 {
+        return TerminateOutcome::Denied(TerminateDenyReason::ProtectedPid);
+    }
+
+    // Re-verify live /proc/<pid> identity right before kill() to prevent TOCTOU / PID-reuse signaling
+    let pid_dir = proc_root.join(target.pid.to_string());
+    let live_meta = match fs::metadata(&pid_dir) {
+        Ok(m) => m,
+        Err(err) => {
+            return match err.kind() {
+                std::io::ErrorKind::NotFound => TerminateOutcome::AlreadyExited,
+                std::io::ErrorKind::PermissionDenied => TerminateOutcome::PermissionDenied,
+                _ => TerminateOutcome::AlreadyExited,
+            };
+        }
+    };
+
+    if live_meta.uid() != current_uid {
+        return TerminateOutcome::Denied(TerminateDenyReason::NotOwnedByCurrentUser);
+    }
+
+    let stat_raw = match fs::read_to_string(pid_dir.join("stat")) {
+        Ok(s) => s,
+        Err(err) => {
+            return match err.kind() {
+                std::io::ErrorKind::NotFound => TerminateOutcome::AlreadyExited,
+                std::io::ErrorKind::PermissionDenied => TerminateOutcome::PermissionDenied,
+                _ => TerminateOutcome::AlreadyExited,
+            };
+        }
+    };
+
+    let Some(live_stat) = parse_proc_stat(&stat_raw, 4096) else {
+        return TerminateOutcome::AlreadyExited;
+    };
+
+    if live_stat.pid != target.pid || live_stat.starttime_ticks != target.starttime_ticks {
+        return TerminateOutcome::AlreadyExited;
+    }
+    if live_stat.is_kernel_thread {
+        return TerminateOutcome::Denied(TerminateDenyReason::KernelThread);
+    }
+
+    // SAFETY: pid_i32 > 2 is verified above as a live user-owned non-kernel process matching starttime.
+    let rc = unsafe { libc::kill(pid_i32, libc::SIGTERM) };
+    if rc == 0 {
+        return TerminateOutcome::Sent;
+    }
+
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => TerminateOutcome::AlreadyExited,
+        Some(libc::EPERM) | Some(libc::EACCES) => TerminateOutcome::PermissionDenied,
+        Some(errno) => TerminateOutcome::SystemError(errno),
+        None => TerminateOutcome::SystemError(-1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,5 +946,257 @@ mod tests {
 
         fs::set_permissions(&restricted_stat, fs::Permissions::from_mode(0o644)).unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_entry(
+        pid: u32,
+        name: &str,
+        uid: Option<u32>,
+        cpu: f32,
+        mem: u64,
+        is_kthread: bool,
+    ) -> ProcessEntry {
+        ProcessEntry {
+            pid,
+            name: name.to_string(),
+            uid,
+            owner: uid.map(|u| {
+                if u == 0 {
+                    "root".into()
+                } else {
+                    "mukti".into()
+                }
+            }),
+            cpu_percent: cpu,
+            cpu_time_secs: 12,
+            memory_bytes: mem,
+            state: ProcessState::Sleeping,
+            ppid: if is_kthread { 2 } else { 1 },
+            is_kernel_thread: is_kthread,
+            num_threads: 4,
+            nice: 0,
+            starttime_ticks: 1000 + pid as u64,
+        }
+    }
+
+    #[test]
+    fn query_sorts_and_filters_by_name_pid_scope_and_empty_results() {
+        let entries = vec![
+            sample_entry(1, "systemd", Some(0), 0.2, 16_000_000, false),
+            sample_entry(88, "kworker/0:1", Some(0), 1.5, 0, true),
+            sample_entry(2148, "gnome-shell", Some(1000), 4.8, 412_000_000, false),
+            sample_entry(4821, "Firefox-Bin", Some(1000), 9.2, 1_240_000_000, false),
+            sample_entry(6310, "code-oss", Some(1000), 2.1, 684_000_000, false),
+        ];
+
+        // Default query: AllSystem, Cpu Descending
+        let q_default = TaskManagerQuery::default();
+        let idx = query_processes(&entries, &q_default, 1000);
+        let pids: Vec<u32> = idx.iter().map(|&i| entries[i].pid).collect();
+        assert_eq!(pids, vec![4821, 2148, 6310, 88, 1]);
+
+        // Sort by Memory Descending then Ascending
+        let q_mem = TaskManagerQuery {
+            sort_by: ProcessSortColumn::Memory,
+            sort_order: SortOrder::Descending,
+            ..TaskManagerQuery::default()
+        };
+        let mem_pids: Vec<u32> = query_processes(&entries, &q_mem, 1000)
+            .iter()
+            .map(|&i| entries[i].pid)
+            .collect();
+        assert_eq!(mem_pids, vec![4821, 6310, 2148, 1, 88]);
+
+        // Sort by Name Ascending (case-insensitive)
+        let q_name = TaskManagerQuery {
+            sort_by: ProcessSortColumn::Name,
+            sort_order: SortOrder::Ascending,
+            ..TaskManagerQuery::default()
+        };
+        let name_pids: Vec<u32> = query_processes(&entries, &q_name, 1000)
+            .iter()
+            .map(|&i| entries[i].pid)
+            .collect();
+        assert_eq!(name_pids, vec![6310, 4821, 2148, 88, 1]);
+
+        // Sort by PID Ascending
+        let q_pid = TaskManagerQuery {
+            sort_by: ProcessSortColumn::Pid,
+            sort_order: SortOrder::Ascending,
+            ..TaskManagerQuery::default()
+        };
+        let asc_pids: Vec<u32> = query_processes(&entries, &q_pid, 1000)
+            .iter()
+            .map(|&i| entries[i].pid)
+            .collect();
+        assert_eq!(asc_pids, vec![1, 88, 2148, 4821, 6310]);
+
+        // Search by case-insensitive process name
+        let q_search_name = TaskManagerQuery {
+            search: "  firefox ".to_string(),
+            ..TaskManagerQuery::default()
+        };
+        let sn = query_processes(&entries, &q_search_name, 1000);
+        assert_eq!(sn.len(), 1);
+        assert_eq!(entries[sn[0]].pid, 4821);
+
+        // Search by partial PID digits
+        let q_search_pid = TaskManagerQuery {
+            search: "214".to_string(),
+            ..TaskManagerQuery::default()
+        };
+        let sp = query_processes(&entries, &q_search_pid, 1000);
+        assert_eq!(sp.len(), 1);
+        assert_eq!(entries[sp[0]].pid, 2148);
+
+        // Empty search results
+        let q_empty = TaskManagerQuery {
+            search: "nonexistent_daemon_99999".to_string(),
+            ..TaskManagerQuery::default()
+        };
+        assert!(query_processes(&entries, &q_empty, 1000).is_empty());
+
+        // UserProcesses scope excludes root (UID 0) and kernel threads
+        let q_user = TaskManagerQuery {
+            scope: ProcessScope::UserProcesses,
+            ..TaskManagerQuery::default()
+        };
+        let user_pids: Vec<u32> = query_processes(&entries, &q_user, 1000)
+            .iter()
+            .map(|&i| entries[i].pid)
+            .collect();
+        assert_eq!(user_pids, vec![4821, 2148, 6310]);
+    }
+
+    #[test]
+    fn cmdline_reader_distinguishes_available_empty_kernel_restricted_and_exited() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let root = PathBuf::from(format!(
+            "/tmp/banyux_cmdline_test_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("200")).unwrap();
+        fs::create_dir_all(root.join("201")).unwrap();
+        fs::create_dir_all(root.join("202")).unwrap();
+        fs::create_dir_all(root.join("203")).unwrap();
+
+        fs::write(
+            root.join("200/cmdline"),
+            b"/usr/lib/firefox/firefox-bin\0-contentproc\0\0",
+        )
+        .unwrap();
+        fs::write(root.join("201/cmdline"), b"").unwrap();
+        fs::write(root.join("202/cmdline"), b"").unwrap();
+        let restricted = root.join("203/cmdline");
+        fs::write(&restricted, b"/sbin/secret\0").unwrap();
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert_eq!(
+            read_process_cmdline(&root, 200, false),
+            CmdlineState::Available("/usr/lib/firefox/firefox-bin -contentproc".to_string())
+        );
+        assert_eq!(
+            read_process_cmdline(&root, 201, true),
+            CmdlineState::EmptyKernelThread
+        );
+        assert_eq!(read_process_cmdline(&root, 202, false), CmdlineState::Empty);
+        assert_eq!(
+            read_process_cmdline(&root, 203, false),
+            CmdlineState::Restricted
+        );
+        assert_eq!(
+            read_process_cmdline(&root, 99999, false),
+            CmdlineState::Exited
+        );
+
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn safe_termination_enforces_ownership_protections_pid_reuse_and_real_sigterm() {
+        use std::process::Command;
+
+        let my_uid = current_effective_uid();
+        let self_pid = std::process::id();
+
+        // Block PID 1, PID 2, kernel threads, self, protected daemons, and root-owned processes
+        let init_proc = sample_entry(1, "init", Some(my_uid), 0.0, 1024, false);
+        assert_eq!(
+            check_termination_eligibility(&init_proc, my_uid, self_pid),
+            Err(TerminateDenyReason::ProtectedPid)
+        );
+
+        let kthread = sample_entry(45, "kthreadd-helper", Some(my_uid), 0.0, 0, true);
+        assert_eq!(
+            check_termination_eligibility(&kthread, my_uid, self_pid),
+            Err(TerminateDenyReason::KernelThread)
+        );
+
+        let self_proc = sample_entry(self_pid, "banyux-control", Some(my_uid), 0.5, 4096, false);
+        assert_eq!(
+            check_termination_eligibility(&self_proc, my_uid, self_pid),
+            Err(TerminateDenyReason::SelfProcess)
+        );
+
+        let protected_daemon = sample_entry(900, "dbus-daemon", Some(my_uid), 0.1, 4096, false);
+        assert_eq!(
+            check_termination_eligibility(&protected_daemon, my_uid, self_pid),
+            Err(TerminateDenyReason::ProtectedSystemDaemon)
+        );
+
+        let other_user = sample_entry(901, "nginx", Some(my_uid + 1), 0.1, 4096, false);
+        assert_eq!(
+            check_termination_eligibility(&other_user, my_uid, self_pid),
+            Err(TerminateDenyReason::NotOwnedByCurrentUser)
+        );
+
+        // Spawn a real owned child sleep process, collect it from /proc, and terminate via SIGTERM
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep child");
+        let child_pid = child.id();
+
+        let mut collector = ProcessCollector::new();
+        let snap = collector.collect();
+        let target = snap
+            .processes
+            .iter()
+            .find(|p| p.pid == child_pid)
+            .expect("spawned sleep process present in /proc")
+            .clone();
+        assert_eq!(
+            check_termination_eligibility(&target, my_uid, self_pid),
+            Ok(())
+        );
+
+        // Tampered starttime_ticks (simulating PID reuse right before signal) must NOT kill child!
+        let mut stale_target = target.clone();
+        stale_target.starttime_ticks = target.starttime_ticks.wrapping_add(99_999);
+        assert_eq!(
+            terminate_process_sigterm(Path::new("/proc"), &stale_target, my_uid, self_pid),
+            TerminateOutcome::AlreadyExited
+        );
+        assert!(child.try_wait().unwrap().is_none());
+
+        // Authentic target receives graceful SIGTERM and exits cleanly
+        assert_eq!(
+            terminate_process_sigterm(Path::new("/proc"), &target, my_uid, self_pid),
+            TerminateOutcome::Sent
+        );
+        let status = child.wait().expect("wait on terminated sleep child");
+        assert!(!status.success());
+
+        // Re-sending after process exited reports AlreadyExited cleanly
+        assert_eq!(
+            terminate_process_sigterm(Path::new("/proc"), &target, my_uid, self_pid),
+            TerminateOutcome::AlreadyExited
+        );
     }
 }

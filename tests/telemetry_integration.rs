@@ -205,3 +205,35 @@ fn live_dashboard_collector_never_enumerates_processes_and_resets_baselines() {
     assert_eq!(dh.sampled_time_hms.len(), 8);
     assert_eq!(collector.debug_tracked_process_count(), 0);
 }
+
+#[test]
+fn live_process_collector_enumerates_real_processes_and_keeps_dashboard_isolated() {
+    use banyux_control_center::system::process::{
+        current_effective_uid, query_processes, ProcessCollector, TaskManagerQuery,
+    };
+
+    let dash = DashboardCollector::new();
+    let mut proc_collector = ProcessCollector::new();
+
+    let first = proc_collector.collect();
+    assert!(!first.cpu_calibrated);
+    assert!(first.total_processes >= 2);
+    let self_pid = std::process::id();
+    assert!(first.processes.iter().any(|p| p.pid == self_pid));
+
+    std::thread::sleep(std::time::Duration::from_millis(220));
+    let second = proc_collector.collect();
+    assert!(second.cpu_calibrated);
+    assert!(second
+        .processes
+        .iter()
+        .all(|p| (0.0..=100.0).contains(&p.cpu_percent)));
+
+    let sorted = query_processes(
+        &second.processes,
+        &TaskManagerQuery::default(),
+        current_effective_uid(),
+    );
+    assert_eq!(sorted.len(), second.total_processes);
+    assert_eq!(dash.debug_tracked_process_count(), 0);
+}
