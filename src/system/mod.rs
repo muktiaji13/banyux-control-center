@@ -9,6 +9,7 @@ pub mod memory;
 pub mod network;
 pub mod process;
 pub mod storage;
+pub mod storage_scan;
 
 use crate::config::HealthThresholds;
 use advisories::{evaluate_advisories, AdvisoryPaths, OverallStatus, SystemAdvisory};

@@ -868,7 +868,7 @@ pub fn query_processes(
     indices
 }
 
-fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+pub(crate) fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     if haystack.is_ascii() && needle_lower.is_ascii() {
         let n_bytes = needle_lower.as_bytes();
         if n_bytes.is_empty() {
@@ -903,7 +903,7 @@ fn pid_contains_digits(mut pid: u32, needle: &str) -> bool {
     pid_bytes.windows(n_bytes.len()).any(|w| w == n_bytes)
 }
 
-fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
     for (ca, cb) in a.bytes().zip(b.bytes()) {
         let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
         if ord != std::cmp::Ordering::Equal {
