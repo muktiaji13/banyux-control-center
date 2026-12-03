@@ -18,6 +18,7 @@ use host::{collect_host_summary, HostSummary};
 use memory::{collect_memory, MemorySnapshot};
 use network::{NetworkCollector, NetworkState};
 use process::read_kernel_task_count;
+pub use process::TaskManagerSnapshot;
 use storage::{collect_root_storage, RootStorageSnapshot};
 use sysinfo::System;
 
@@ -117,7 +118,7 @@ impl DashboardCollector {
     }
 }
 
-fn current_time_hms() -> String {
+pub(crate) fn current_time_hms() -> String {
     gtk4::glib::DateTime::now_local()
         .ok()
         .and_then(|dt| dt.format("%H:%M:%S").ok())

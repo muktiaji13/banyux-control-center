@@ -50,6 +50,26 @@ pub fn format_temp_celsius(celsius: f32) -> String {
     format!("{:.0}°C", celsius)
 }
 
+pub fn format_process_memory(bytes: u64) -> String {
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_cpu_time_hms(total_secs: u64) -> String {
+    let hours = total_secs / 3_600;
+    let minutes = (total_secs % 3_600) / 60;
+    let seconds = total_secs % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +86,16 @@ mod tests {
         assert_eq!(format_uptime(245), "0d 0h 4m");
         assert_eq!(format_percent(18.44), "18.4%");
         assert_eq!(format_temp_celsius(46.2), "46°C");
+    }
+
+    #[test]
+    fn formats_process_memory_and_cpu_time_hms() {
+        assert_eq!(format_process_memory(0), "0 B");
+        assert_eq!(format_process_memory(655_360), "640 KiB");
+        assert_eq!(format_process_memory(432_013_312), "412.0 MiB");
+        assert_eq!(format_process_memory(1_331_439_862), "1.24 GiB");
+        assert_eq!(format_cpu_time_hms(0), "00:00:00");
+        assert_eq!(format_cpu_time_hms(2_538), "00:42:18");
+        assert_eq!(format_cpu_time_hms(366_105), "101:41:45");
     }
 }
