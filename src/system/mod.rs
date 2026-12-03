@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mukutist
 
 pub mod advisories;
+pub mod backup_recovery;
 pub mod cpu;
 pub mod health;
 pub mod host;
