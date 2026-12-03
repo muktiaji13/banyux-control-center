@@ -9,11 +9,13 @@ use crate::system::process::ProcessRefreshWorker;
 use crate::system::startup::{StartupActionRequest, StartupWorker, StartupWorkerEvent};
 use crate::system::storage::collect_mounted_volumes;
 use crate::system::storage_scan::{ScanOptions, ScanWorkerEvent, StorageScanWorker};
+use crate::system::system_care::{CareCategoryId, SystemCareWorker, SystemCareWorkerEvent};
 use crate::system::DashboardCollector;
 use crate::ui::pages::{
     backup_recovery, dashboard::DashboardPage, device_health::DeviceHealthPage,
     network_monitor::NetworkMonitorPage, settings, startup_manager::StartupManagerPage,
-    storage_analyzer::StorageAnalyzerPage, system_care, task_manager::TaskManagerPage,
+    storage_analyzer::StorageAnalyzerPage, system_care::SystemCarePage,
+    task_manager::TaskManagerPage,
 };
 use crate::ui::sidebar::SidebarView;
 use crate::ui::{load_css_provider, PageId};
@@ -66,6 +68,7 @@ struct LazyPageRegistry {
     storage_worker: Rc<StorageScanWorker>,
     net_worker: Rc<NetworkMonitorWorker>,
     startup_worker: Rc<StartupWorker>,
+    system_care_worker: Rc<SystemCareWorker>,
     net_ctrl: Rc<RefCell<NetControlState>>,
     timers_weak: Weak<RefCell<ActiveTimers>>,
     stack_weak: glib::WeakRef<gtk4::Stack>,
@@ -74,6 +77,7 @@ struct LazyPageRegistry {
     storage_analyzer: Rc<RefCell<Option<StorageAnalyzerPage>>>,
     network_monitor: Rc<RefCell<Option<NetworkMonitorPage>>>,
     startup_manager: Rc<RefCell<Option<StartupManagerPage>>>,
+    system_care: Rc<RefCell<Option<SystemCarePage>>>,
     containers: HashMap<PageId, gtk4::Box>,
     built: HashMap<PageId, bool>,
 }
@@ -332,7 +336,65 @@ impl LazyPageRegistry {
                 slot_box.append(sm_page.widget());
                 *self.startup_manager.borrow_mut() = Some(sm_page);
             }
-            PageId::SystemCare => slot_box.append(&system_care::build_page()),
+            PageId::SystemCare => {
+                let wk_scan = Rc::downgrade(&self.system_care_worker);
+                let sc_scan = Rc::downgrade(&self.system_care);
+                let on_scan: Rc<dyn Fn()> = Rc::new(move || {
+                    let Some(worker) = wk_scan.upgrade() else {
+                        return;
+                    };
+                    if worker.has_cleanup_in_flight() {
+                        return;
+                    }
+                    if let Some(sc_rc) = sc_scan.upgrade() {
+                        if let Some(p) = sc_rc.borrow().as_ref() {
+                            p.mark_scan_started();
+                        }
+                    }
+                    if worker.request_scan() == 0 {
+                        if let Some(sc_rc) = sc_scan.upgrade() {
+                            if let Some(p) = sc_rc.borrow().as_ref() {
+                                p.mark_scan_cancelled();
+                            }
+                        }
+                    }
+                });
+
+                let wk_cancel = Rc::downgrade(&self.system_care_worker);
+                let sc_cancel = Rc::downgrade(&self.system_care);
+                let on_cancel: Rc<dyn Fn()> = Rc::new(move || {
+                    if let Some(worker) = wk_cancel.upgrade() {
+                        worker.cancel_scan();
+                    }
+                    if let Some(sc_rc) = sc_cancel.upgrade() {
+                        if let Some(p) = sc_rc.borrow().as_ref() {
+                            p.mark_scan_cancelled();
+                        }
+                    }
+                });
+
+                let wk_clean = Rc::downgrade(&self.system_care_worker);
+                let sc_clean = Rc::downgrade(&self.system_care);
+                let on_cleanup: Rc<dyn Fn(CareCategoryId)> = Rc::new(move |cat_id| {
+                    let Some(worker) = wk_clean.upgrade() else {
+                        return;
+                    };
+                    if worker.request_cleanup(cat_id) == 0 {
+                        if let Some(sc_rc) = sc_clean.upgrade() {
+                            if let Some(p) = sc_rc.borrow().as_ref() {
+                                p.mark_cleanup_dispatch_failed(
+                                    "Could not start background cleanup worker (another cleanup may already be running)."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                });
+
+                let sc_page = SystemCarePage::new(on_scan, on_cancel, on_cleanup);
+                slot_box.append(sc_page.widget());
+                *self.system_care.borrow_mut() = Some(sc_page);
+            }
             PageId::BackupRecovery => slot_box.append(&backup_recovery::build_page()),
             PageId::Settings => slot_box.append(&settings::build_page()),
         }
@@ -351,10 +413,12 @@ pub struct BanyuxShell {
     storage_worker: Rc<StorageScanWorker>,
     net_worker: Rc<NetworkMonitorWorker>,
     startup_worker: Rc<StartupWorker>,
+    system_care_worker: Rc<SystemCareWorker>,
     net_ctrl: Rc<RefCell<NetControlState>>,
     storage_analyzer_slot: Rc<RefCell<Option<StorageAnalyzerPage>>>,
     network_monitor_slot: Rc<RefCell<Option<NetworkMonitorPage>>>,
     startup_manager_slot: Rc<RefCell<Option<StartupManagerPage>>>,
+    system_care_slot: Rc<RefCell<Option<SystemCarePage>>>,
 }
 
 impl BanyuxShell {
@@ -393,6 +457,7 @@ impl BanyuxShell {
             Rc::new(RefCell::new(None));
         let startup_manager_slot: Rc<RefCell<Option<StartupManagerPage>>> =
             Rc::new(RefCell::new(None));
+        let system_care_slot: Rc<RefCell<Option<SystemCarePage>>> = Rc::new(RefCell::new(None));
         let net_ctrl = Rc::new(RefCell::new(NetControlState {
             live_enabled: true,
             interval_secs: config.refresh.network_monitor_secs.max(1),
@@ -451,6 +516,19 @@ impl BanyuxShell {
         let sm_drain_id =
             register_startup_receiver(Rc::downgrade(&startup_worker), sm_for_worker, sm_rx);
 
+        // Non-blocking System Care scan & cleanup worker marshaling progress & outcomes onto GTK main thread
+        let sc_for_worker = Rc::downgrade(&system_care_slot);
+        let (sc_tx, sc_rx) = std::sync::mpsc::channel::<SystemCareWorkerEvent>();
+        let sc_rx = Rc::new(RefCell::new(sc_rx));
+
+        let system_care_worker = Rc::new(SystemCareWorker::new(move |event| {
+            let _ = sc_tx.send(event);
+            glib::MainContext::default().invoke(dispatch_pending_worker_snapshots);
+        }));
+
+        let sc_drain_id =
+            register_system_care_receiver(Rc::downgrade(&system_care_worker), sc_for_worker, sc_rx);
+
         let collector_dash_manual = collector.clone();
         let dash_manual = Rc::downgrade(&dashboard_slot);
         let on_dash_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
@@ -490,6 +568,7 @@ impl BanyuxShell {
             storage_worker: storage_worker.clone(),
             net_worker: net_worker.clone(),
             startup_worker: startup_worker.clone(),
+            system_care_worker: system_care_worker.clone(),
             net_ctrl: net_ctrl.clone(),
             timers_weak: Rc::downgrade(&timers),
             stack_weak: stack.downgrade(),
@@ -498,6 +577,7 @@ impl BanyuxShell {
             storage_analyzer: storage_analyzer_slot.clone(),
             network_monitor: network_monitor_slot.clone(),
             startup_manager: startup_manager_slot.clone(),
+            system_care: system_care_slot.clone(),
             containers,
             built,
         }));
@@ -524,6 +604,7 @@ impl BanyuxShell {
         let storage_worker_for_notify = storage_worker.clone();
         let net_worker_for_notify = net_worker.clone();
         let startup_worker_for_notify = startup_worker.clone();
+        let system_care_worker_for_notify = system_care_worker.clone();
         let net_ctrl_for_notify = net_ctrl.clone();
         let dash_for_notify = dashboard_slot.clone();
         let dh_for_notify = device_health_slot;
@@ -531,12 +612,19 @@ impl BanyuxShell {
         let sa_for_notify = storage_analyzer_slot.clone();
         let nm_for_notify = network_monitor_slot.clone();
         let sm_for_notify = startup_manager_slot.clone();
+        let sc_for_notify = system_care_slot.clone();
         let dashboard_interval = config.refresh.dashboard_secs.max(1);
         let device_health_interval = config.refresh.device_health_secs.max(1);
         let task_manager_interval = config.refresh.task_manager_secs.max(1);
 
         stack.connect_visible_child_name_notify(move |stk| {
-            let _keep_drain_registration = (&drain_id, &sa_drain_id, &nm_drain_id, &sm_drain_id);
+            let _keep_drain_registration = (
+                &drain_id,
+                &sa_drain_id,
+                &nm_drain_id,
+                &sm_drain_id,
+                &sc_drain_id,
+            );
             let Some(timers_rc) = timers_weak.upgrade() else {
                 return;
             };
@@ -569,6 +657,16 @@ impl BanyuxShell {
                 if !startup_worker_for_notify.has_action_in_flight() {
                     if let Some(sm) = sm_for_notify.borrow().as_ref() {
                         sm.set_refreshing(false);
+                    }
+                }
+            }
+            if active != PageId::SystemCare
+                && system_care_worker_for_notify.active_scan_epoch() != 0
+            {
+                system_care_worker_for_notify.cancel_scan();
+                if !system_care_worker_for_notify.has_cleanup_in_flight() {
+                    if let Some(sc) = sc_for_notify.borrow().as_ref() {
+                        sc.mark_scan_cancelled();
                     }
                 }
             }
@@ -634,6 +732,17 @@ impl BanyuxShell {
                         }
                     }
                 }
+                PageId::SystemCare if !system_care_worker_for_notify.has_cleanup_in_flight() => {
+                    // Initial read-only asynchronous scan with 0 periodic timers; never runs cleanup!
+                    if let Some(p) = sc_for_notify.borrow().as_ref() {
+                        p.mark_scan_started();
+                    }
+                    if system_care_worker_for_notify.request_scan() == 0 {
+                        if let Some(p) = sc_for_notify.borrow().as_ref() {
+                            p.mark_scan_cancelled();
+                        }
+                    }
+                }
                 _ => {}
             }
         });
@@ -652,10 +761,12 @@ impl BanyuxShell {
             storage_worker,
             net_worker,
             startup_worker,
+            system_care_worker,
             net_ctrl,
             storage_analyzer_slot,
             network_monitor_slot,
             startup_manager_slot,
+            system_care_slot,
         }
     }
 
@@ -689,6 +800,26 @@ impl BanyuxShell {
 
     pub fn is_startup_worker_spawned(&self) -> bool {
         self.startup_worker.is_worker_spawned()
+    }
+
+    pub fn is_system_care_worker_spawned(&self) -> bool {
+        self.system_care_worker.is_worker_spawned()
+    }
+
+    pub fn request_system_care_scan_once(&self) {
+        if self.active_page() != PageId::SystemCare
+            || self.system_care_worker.has_cleanup_in_flight()
+        {
+            return;
+        }
+        if let Some(page) = self.system_care_slot.borrow().as_ref() {
+            page.mark_scan_started();
+        }
+        if self.system_care_worker.request_scan() == 0 {
+            if let Some(page) = self.system_care_slot.borrow().as_ref() {
+                page.mark_scan_cancelled();
+            }
+        }
     }
 
     pub fn request_startup_refresh_once(&self) {
@@ -793,6 +924,7 @@ impl BanyuxShell {
         self.storage_worker.clear_active_scan();
         self.net_worker.deactivate_and_reset();
         self.startup_worker.shutdown();
+        self.system_care_worker.shutdown();
     }
 
     pub fn debug_weak_stack(&self) -> glib::WeakRef<gtk4::Stack> {
@@ -1004,6 +1136,74 @@ fn register_startup_receiver(
                     page.apply_action_outcome(outcome);
                 } else if let Some(snapshot) = latest_snapshot {
                     page.apply_snapshot(snapshot);
+                }
+            }),
+        );
+    });
+
+    DrainGuard(id)
+}
+
+fn register_system_care_receiver(
+    worker_weak: Weak<SystemCareWorker>,
+    sc_weak: Weak<RefCell<Option<SystemCarePage>>>,
+    rx: Rc<RefCell<std::sync::mpsc::Receiver<SystemCareWorkerEvent>>>,
+) -> DrainGuard {
+    let id = next_drain_handler_id();
+
+    DRAIN_HANDLERS.with(|map| {
+        map.borrow_mut().insert(
+            id,
+            Rc::new(move || {
+                let Some(worker) = worker_weak.upgrade() else {
+                    while rx.borrow().try_recv().is_ok() {}
+                    return;
+                };
+                let cur_scan_ep = worker.active_scan_epoch();
+                let cur_clean_ep = worker.active_cleanup_epoch();
+                let mut latest_progress = None;
+                let mut latest_snapshot = None;
+                let mut latest_cleanup = None;
+                {
+                    let rx_guard = rx.borrow();
+                    while let Ok(ev) = rx_guard.try_recv() {
+                        match ev {
+                            SystemCareWorkerEvent::ScanProgress { epoch, progress } => {
+                                if cur_scan_ep != 0 && epoch == cur_scan_ep {
+                                    latest_progress = Some(progress);
+                                }
+                            }
+                            SystemCareWorkerEvent::ScanCompleted { epoch, snapshot } => {
+                                if cur_scan_ep != 0 && epoch == cur_scan_ep {
+                                    latest_snapshot = Some(snapshot);
+                                }
+                            }
+                            SystemCareWorkerEvent::CleanupCompleted { epoch, outcome } => {
+                                if cur_clean_ep != 0 && epoch == cur_clean_ep {
+                                    latest_cleanup = Some(outcome);
+                                }
+                            }
+                        }
+                    }
+                }
+                if latest_cleanup.is_none()
+                    && latest_snapshot.is_none()
+                    && latest_progress.is_none()
+                {
+                    return;
+                }
+                let Some(sc_rc) = sc_weak.upgrade() else {
+                    return;
+                };
+                let Some(page) = sc_rc.borrow().as_ref().cloned() else {
+                    return;
+                };
+                if let Some(outcome) = latest_cleanup {
+                    page.apply_cleanup_outcome(outcome);
+                } else if let Some(snapshot) = latest_snapshot {
+                    page.apply_snapshot(snapshot);
+                } else if let Some(progress) = latest_progress {
+                    page.apply_scan_progress(progress);
                 }
             }),
         );

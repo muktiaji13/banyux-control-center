@@ -924,4 +924,68 @@ button.sm-filter-pill.active {
     padding-bottom: 5px;
 }
 
+/* Stage 7: System Care Category List, Audit Strip & Confirmation Warning */
+listbox.sc-category-list {
+    background-color: transparent;
+    color: #F9FAFB;
+}
+
+listbox.sc-category-list > row {
+    background-color: transparent;
+    border-bottom: 1px solid #1E293B;
+    border-left: 3px solid transparent;
+    padding: 9px 14px 9px 11px;
+    margin: 0;
+    outline: none;
+    transition: background-color 100ms ease-out;
+}
+
+listbox.sc-category-list > row:hover {
+    background-color: #233044;
+}
+
+listbox.sc-category-list > row:selected {
+    background-color: #273449;
+    border-left-color: #38BDF8;
+    color: #F9FAFB;
+}
+
+.sc-audit-strip {
+    background-color: #0B1220;
+    border-top: 1px solid #334155;
+    border-bottom-left-radius: 8px;
+    border-bottom-right-radius: 8px;
+    padding: 6px 12px;
+}
+
+.sc-warning-box {
+    background-color: #472A00;
+    border: 1px solid #F59E0B;
+    border-radius: 6px;
+    padding: 8px 10px;
+}
+
+.sc-warning-text {
+    color: #FFDDB8;
+    font-size: 12px;
+}
+
+button.sc-audit-btn {
+    background-image: none;
+    background-color: #1F2937;
+    color: #C4E7FF;
+    border: 1px solid #334155;
+    border-radius: 4px;
+    padding: 3px 8px;
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+button.sc-audit-btn:hover {
+    border-color: #38BDF8;
+    background-color: #273449;
+}
+
+
 

@@ -36,8 +36,9 @@ fn main() {
     verify_storage_analyzer_volumes_explorer_large_files_and_scan_lifecycle();
     verify_network_monitor_interfaces_selection_fallback_chart_and_controls();
     verify_startup_manager_filtering_inspector_actions_and_virtualization();
+    verify_system_care_categories_inspector_confirmation_and_audit();
     verify_dashboard_and_page_scoped_timers();
-    println!("gtk_lifecycle: all Stage 0–6 GTK4 UI, virtualization, and lifecycle checks ok");
+    println!("gtk_lifecycle: all Stage 0–7 GTK4 UI, virtualization, and lifecycle checks ok");
 }
 
 fn verify_stylesheet_and_icons() {
@@ -76,12 +77,8 @@ fn verify_sidebar_and_placeholders() {
     sidebar.set_active(PageId::Settings);
     sidebar.set_active(PageId::Dashboard);
 
-    let placeholders = [
-        system_care::build_page(),
-        backup_recovery::build_page(),
-        settings::build_page(),
-    ];
-    assert_eq!(placeholders.len(), 3);
+    let placeholders = [backup_recovery::build_page(), settings::build_page()];
+    assert_eq!(placeholders.len(), 2);
 }
 
 fn verify_device_health_page_in_place_updates() {
@@ -1302,6 +1299,294 @@ fn verify_startup_manager_filtering_inspector_actions_and_virtualization() {
     );
 }
 
+fn verify_system_care_categories_inspector_confirmation_and_audit() {
+    use banyux_control_center::system::system_care::{
+        CareCategoryId, CareCategoryReport, CategoryStatus, CleanupAuditRecord, CleanupOutcome,
+        CleanupResultStatus, ExclusionBreakdown, ExclusionReason, PreviewItem, ScanConfidence,
+        SystemCareSnapshot, SystemCareSummary,
+    };
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    let scans_requested = Rc::new(Cell::new(0usize));
+    let cancels_requested = Rc::new(Cell::new(0usize));
+    let cleanups_dispatched: Rc<RefCell<Vec<CareCategoryId>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let scans_cb = scans_requested.clone();
+    let cancels_cb = cancels_requested.clone();
+    let cleanups_cb = cleanups_dispatched.clone();
+
+    let page = system_care::SystemCarePage::new(
+        Rc::new(move || scans_cb.set(scans_cb.get() + 1)),
+        Rc::new(move || cancels_cb.set(cancels_cb.get() + 1)),
+        Rc::new(move |cat| cleanups_cb.borrow_mut().push(cat)),
+    );
+
+    // Must never auto-dispatch cleanup on page construction
+    assert!(cleanups_dispatched.borrow().is_empty());
+    assert!(!page.has_snapshot());
+    assert!(!page.is_clean_action_enabled());
+
+    let mk_snapshot = |thumb_bytes: u64, thumb_items: u64| -> SystemCareSnapshot {
+        let thumb_status = if thumb_items > 0 {
+            CategoryStatus::Cleanable
+        } else {
+            CategoryStatus::CleanZero
+        };
+        let categories = vec![
+            CareCategoryReport {
+                id: CareCategoryId::UserTempFiles,
+                title: CareCategoryId::UserTempFiles.title(),
+                description: "User-owned stale temp files.",
+                display_path: "/tmp".to_string(),
+                target_root: PathBuf::from("/tmp"),
+                status: CategoryStatus::CleanZero,
+                confidence: ScanConfidence::ExactVerified,
+                measured_bytes: Some(2048),
+                measured_items: 2,
+                reclaimable_bytes: 0,
+                eligible_items: 0,
+                exclusions: ExclusionBreakdown {
+                    recent_skipped: 2,
+                    ..ExclusionBreakdown::default()
+                },
+                eligibility_reason: "No stale temp files eligible (2 recent (<24h)).".to_string(),
+                safety_note: "Protected /tmp policy.".to_string(),
+                eligible_preview: Vec::new(),
+                excluded_preview: vec![PreviewItem {
+                    size_bytes: 2048,
+                    display_path: "/tmp/recent.tmp".to_string(),
+                    exclusion: Some(ExclusionReason::RecentActivity),
+                }],
+            },
+            CareCategoryReport {
+                id: CareCategoryId::ThumbnailCache,
+                title: CareCategoryId::ThumbnailCache.title(),
+                description: "FreeDesktop preview thumbnails.",
+                display_path: "~/.cache/thumbnails".to_string(),
+                target_root: PathBuf::from("/nonexistent_test_home/.cache/thumbnails"),
+                status: thumb_status,
+                confidence: ScanConfidence::ExactVerified,
+                measured_bytes: Some(thumb_bytes),
+                measured_items: thumb_items,
+                reclaimable_bytes: thumb_bytes,
+                eligible_items: thumb_items,
+                exclusions: ExclusionBreakdown::default(),
+                eligibility_reason: format!(
+                    "{thumb_items} cached thumbnail file(s) verified safe."
+                ),
+                safety_note: "Regenerated automatically.".to_string(),
+                eligible_preview: if thumb_items > 0 {
+                    vec![PreviewItem {
+                        size_bytes: thumb_bytes,
+                        display_path: "~/.cache/thumbnails/normal/a.png".to_string(),
+                        exclusion: None,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                excluded_preview: Vec::new(),
+            },
+            CareCategoryReport {
+                id: CareCategoryId::ToolingCaches,
+                title: CareCategoryId::ToolingCaches.title(),
+                description: "Developer caches.",
+                display_path: "~/.cache/{pip,go-build,…}".to_string(),
+                target_root: PathBuf::from("/nonexistent_test_home/.cache"),
+                status: CategoryStatus::Cleanable,
+                confidence: ScanConfidence::ExactVerified,
+                measured_bytes: Some(10 * 1024 * 1024),
+                measured_items: 42,
+                reclaimable_bytes: 10 * 1024 * 1024,
+                eligible_items: 42,
+                exclusions: ExclusionBreakdown::default(),
+                eligibility_reason: "Idle caches (go-build) verified safe to clean.".to_string(),
+                safety_note: "Active tools guarded.".to_string(),
+                eligible_preview: Vec::new(),
+                excluded_preview: Vec::new(),
+            },
+            CareCategoryReport {
+                id: CareCategoryId::UserTrash,
+                title: CareCategoryId::UserTrash.title(),
+                description: "User Trash.",
+                display_path: "~/.local/share/Trash".to_string(),
+                target_root: PathBuf::from("/nonexistent_test_home/.local/share/Trash"),
+                status: CategoryStatus::PermissionLimited,
+                confidence: ScanConfidence::PartialPermissions,
+                measured_bytes: None,
+                measured_items: 0,
+                reclaimable_bytes: 0,
+                eligible_items: 0,
+                exclusions: ExclusionBreakdown {
+                    permission_denied: 1,
+                    ..ExclusionBreakdown::default()
+                },
+                eligibility_reason: "Permission denied reading directory metadata.".to_string(),
+                safety_note: "Trash safety note.".to_string(),
+                eligible_preview: Vec::new(),
+                excluded_preview: Vec::new(),
+            },
+            CareCategoryReport {
+                id: CareCategoryId::UnclassifiedUserCache,
+                title: CareCategoryId::UnclassifiedUserCache.title(),
+                description: "Browser & session caches.",
+                display_path: "~/.cache/* (read-only)".to_string(),
+                target_root: PathBuf::from("/nonexistent_test_home/.cache"),
+                status: CategoryStatus::ReadOnlyPolicy,
+                confidence: ScanConfidence::UncertainReadOnly,
+                measured_bytes: Some(64 * 1024 * 1024),
+                measured_items: 500,
+                reclaimable_bytes: 0,
+                eligible_items: 0,
+                exclusions: ExclusionBreakdown {
+                    unclassified_skipped: 8,
+                    ..ExclusionBreakdown::default()
+                },
+                eligibility_reason: "Read-only: browser/session caches excluded.".to_string(),
+                safety_note: "Read-only.".to_string(),
+                eligible_preview: Vec::new(),
+                excluded_preview: Vec::new(),
+            },
+            CareCategoryReport {
+                id: CareCategoryId::SystemAptCache,
+                title: CareCategoryId::SystemAptCache.title(),
+                description: "APT package cache.",
+                display_path: "/var/cache/apt/archives".to_string(),
+                target_root: PathBuf::from("/var/cache/apt/archives"),
+                status: CategoryStatus::Unavailable,
+                confidence: ScanConfidence::Unavailable,
+                measured_bytes: None,
+                measured_items: 0,
+                reclaimable_bytes: 0,
+                eligible_items: 0,
+                exclusions: ExclusionBreakdown::default(),
+                eligibility_reason: "Unavailable on this host.".to_string(),
+                safety_note: "System read-only.".to_string(),
+                eligible_preview: Vec::new(),
+                excluded_preview: Vec::new(),
+            },
+        ];
+
+        SystemCareSnapshot {
+            sampled_time_hms: "03:10:00".to_string(),
+            scan_duration_ms: 42,
+            summary: SystemCareSummary {
+                total_measured_bytes: 2048 + thumb_bytes + 74 * 1024 * 1024,
+                total_reclaimable_bytes: thumb_bytes + 10 * 1024 * 1024,
+                total_eligible_items: thumb_items + 42,
+                total_excluded_items: 11,
+                temp_reclaimable_bytes: 0,
+                user_cache_reclaimable_bytes: thumb_bytes + 10 * 1024 * 1024,
+                unclassified_cache_bytes: 64 * 1024 * 1024,
+                trash_reclaimable_bytes: 0,
+                trash_items: 0,
+                trash_available: true,
+                apt_cache_bytes: None,
+                apt_status: CategoryStatus::Unavailable,
+                pending_updates: Some((3, 1)),
+                reboot_required: false,
+                overall_confidence: ScanConfidence::PartialPermissions,
+            },
+            categories,
+        }
+    };
+
+    page.apply_snapshot(mk_snapshot(4 * 1024 * 1024, 128));
+    assert!(page.has_snapshot());
+    assert!(cleanups_dispatched.borrow().is_empty());
+    assert_eq!(page.category_row_count(), 6);
+
+    // Select CleanZero category (`UserTempFiles`) -> Clean button MUST be disabled!
+    assert!(page.select_category(CareCategoryId::UserTempFiles));
+    assert!(!page.is_clean_action_enabled());
+    assert!(page.inspector_reason_text().contains("recent"));
+
+    // Select ReadOnlyPolicy (`UnclassifiedUserCache`) -> Clean button MUST be disabled!
+    assert!(page.select_category(CareCategoryId::UnclassifiedUserCache));
+    assert!(!page.is_clean_action_enabled());
+    assert_eq!(page.inspector_reclaimable_text(), "0 B (Read-only)");
+
+    // Select PermissionLimited (`UserTrash`) -> Clean button MUST be disabled!
+    assert!(page.select_category(CareCategoryId::UserTrash));
+    assert!(!page.is_clean_action_enabled());
+    assert_eq!(page.inspector_measured_text(), "Permission-limited");
+
+    // Select Unavailable (`SystemAptCache`) -> Clean button MUST be disabled!
+    assert!(page.select_category(CareCategoryId::SystemAptCache));
+    assert!(!page.is_clean_action_enabled());
+    assert_eq!(page.inspector_measured_text(), "Unavailable");
+
+    // Select Cleanable (`ThumbnailCache`) -> Clean button enabled, and preview text comes purely from snapshot!
+    assert!(page.select_category(CareCategoryId::ThumbnailCache));
+    assert!(page.is_clean_action_enabled());
+    assert!(page
+        .build_preview_text_for_selected()
+        .contains("~/.cache/thumbnails/normal/a.png"));
+
+    // Explicit confirmation dispatches cleanup once and disables duplicate cleanup while in-flight
+    page.confirm_cleanup_selected_for_test();
+    assert_eq!(
+        *cleanups_dispatched.borrow(),
+        vec![CareCategoryId::ThumbnailCache]
+    );
+    assert!(!page.is_clean_action_enabled());
+
+    // Apply verified post-cleanup outcome -> updates snapshot and appends session audit record
+    let post_snap = mk_snapshot(0, 0);
+    page.apply_cleanup_outcome(CleanupOutcome {
+        status: CleanupResultStatus::Completed,
+        message:
+            "Cleaned Thumbnail Preview Cache: removed 128 file(s) (4 MiB), verified 0 B remaining."
+                .to_string(),
+        audit: CleanupAuditRecord {
+            timestamp_hms: "03:10:05".to_string(),
+            category: CareCategoryId::ThumbnailCache,
+            status: CleanupResultStatus::Completed,
+            files_removed: 128,
+            dirs_removed: 0,
+            bytes_reclaimed: 4 * 1024 * 1024,
+            items_skipped: 0,
+            failed_items: 0,
+            verified_remaining_reclaimable_bytes: 0,
+            summary_message: "Cleaned Thumbnail Preview Cache".to_string(),
+        },
+        errors: Vec::new(),
+        snapshot: post_snap,
+    });
+    assert_eq!(page.audit_record_count(), 1);
+    assert!(!page.is_clean_action_enabled());
+
+    // Realized 1280x800 and 1280x720 window refresh latency (< 25 ms, zero widget churn)
+    let perf_page =
+        system_care::SystemCarePage::new(Rc::new(|| {}), Rc::new(|| {}), Rc::new(|_| {}));
+    let win = gtk4::Window::builder()
+        .default_width(1280)
+        .default_height(720)
+        .child(perf_page.widget())
+        .build();
+    win.present();
+    let ctx = glib::MainContext::default();
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    perf_page.apply_snapshot(mk_snapshot(4 * 1024 * 1024, 128));
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    let t_ref = Instant::now();
+    perf_page.apply_snapshot(mk_snapshot(8 * 1024 * 1024, 256));
+    let ref_ms = t_ref.elapsed().as_secs_f64() * 1000.0;
+    win.close();
+    assert!(
+        ref_ms < 25.0,
+        "SystemCarePage UI refresh stalled main thread for {ref_ms:.2} ms (must be < 25 ms)"
+    );
+}
+
 fn verify_dashboard_and_page_scoped_timers() {
     let shell = BanyuxShell::new(AppConfig::default());
     assert_eq!(shell.active_page(), PageId::Dashboard);
@@ -1392,6 +1677,19 @@ fn verify_dashboard_and_page_scoped_timers() {
     assert_eq!(shell.active_timer_count(), 0);
     assert!(!shell.is_startup_worker_spawned());
 
+    // Switching to SystemCare runs initial read-only scan off-thread with 0 periodic timers and exits worker when idle
+    shell.navigate_to(PageId::SystemCare);
+    assert_eq!(shell.active_page(), PageId::SystemCare);
+    assert_eq!(shell.active_timer_count(), 0);
+    let sc_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < sc_deadline && shell.is_system_care_worker_spawned() {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    while ctx.iteration(false) {}
+    assert_eq!(shell.active_timer_count(), 0);
+    assert!(!shell.is_system_care_worker_spawned());
+
     // Re-entering DeviceHealth restarts warmup + periodic timers cleanly
     shell.navigate_to(PageId::DeviceHealth);
     assert_eq!(shell.active_timer_count(), 2);
@@ -1402,13 +1700,15 @@ fn verify_dashboard_and_page_scoped_timers() {
     shell.shutdown();
     assert_eq!(shell.active_timer_count(), 0);
     assert!(!shell.is_startup_worker_spawned());
+    assert!(!shell.is_system_care_worker_spawned());
 
-    // Dropping BanyuxShell after visiting TaskManager, StorageAnalyzer, NetworkMonitor, and StartupManager without explicit shutdown() must release GtkStack
+    // Dropping BanyuxShell after visiting TaskManager, StorageAnalyzer, NetworkMonitor, StartupManager, and SystemCare without explicit shutdown() must release GtkStack
     let leak_probe_shell = BanyuxShell::new(AppConfig::default());
     leak_probe_shell.navigate_to(PageId::TaskManager);
     leak_probe_shell.navigate_to(PageId::StorageAnalyzer);
     leak_probe_shell.navigate_to(PageId::NetworkMonitor);
     leak_probe_shell.navigate_to(PageId::StartupManager);
+    leak_probe_shell.navigate_to(PageId::SystemCare);
     let weak_stack = leak_probe_shell.debug_weak_stack();
     drop(leak_probe_shell);
     while ctx.iteration(false) {}
