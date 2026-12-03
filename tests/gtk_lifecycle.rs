@@ -151,13 +151,9 @@ fn verify_task_manager_page_sorting_filtering_and_inspector() {
 
     let mk = |pid: u32, name: &str, uid: u32, cpu: f32, mem: u64, kthread: bool| ProcessEntry {
         pid,
-        name: name.to_string(),
+        name: std::sync::Arc::from(name),
         uid: Some(uid),
-        owner: Some(if uid == 0 {
-            "root".to_string()
-        } else {
-            "user".to_string()
-        }),
+        owner: Some(std::sync::Arc::from(if uid == 0 { "root" } else { "user" })),
         cpu_percent: cpu,
         cpu_time_secs: 95,
         memory_bytes: mem,
@@ -176,6 +172,7 @@ fn verify_task_manager_page_sorting_filtering_and_inspector() {
     let snap = TaskManagerSnapshot {
         sampled_time_hms: "14:20:00".to_string(),
         cpu_calibrated: true,
+        total_memory_bytes: 8 * 1024 * 1024 * 1024,
         total_processes: 4,
         processes: vec![
             mk(1, "systemd", 0, 0.2, 16 * 1024 * 1024, false),
@@ -190,6 +187,14 @@ fn verify_task_manager_page_sorting_filtering_and_inspector() {
     assert_eq!(page.displayed_pids(), vec![4821, 2148, 88, 1]);
     assert_eq!(page.selected_pid(), Some(4821));
     assert_eq!(page.inspector_title(), "firefox-bin");
+    assert!(page.top_memory_summary_text().contains("firefox-bin"));
+
+    // One-click Top Memory shortcut sorts by Memory Descending even after toggling Memory Ascending
+    page.set_sort(ProcessSortColumn::Memory);
+    page.set_sort(ProcessSortColumn::Memory); // now Ascending
+    assert_eq!(page.displayed_pids(), vec![88, 1, 2148, 4821]);
+    page.sort_by_memory_desc();
+    assert_eq!(page.displayed_pids(), vec![4821, 2148, 1, 88]);
 
     // Sort by PID ascending then toggle descending while preserving selected PID
     page.set_sort(ProcessSortColumn::Pid);
@@ -224,6 +229,7 @@ fn verify_task_manager_page_sorting_filtering_and_inspector() {
     let snap2 = TaskManagerSnapshot {
         sampled_time_hms: "14:20:05".to_string(),
         cpu_calibrated: true,
+        total_memory_bytes: 8 * 1024 * 1024 * 1024,
         total_processes: 4,
         processes: vec![
             mk(1, "systemd", 0, 0.1, 16 * 1024 * 1024, false),
@@ -252,6 +258,82 @@ fn verify_task_manager_page_sorting_filtering_and_inspector() {
     assert!(expected_msg.contains("already exited"));
     page.apply_snapshot(snap2);
     assert_eq!(page.inspector_feedback_text(), expected_msg);
+
+    // Performance regression guard: rank-shifted refresh of 250 processes in a realized GTK4 window must complete in < 25ms
+    let perf_page = task_manager::TaskManagerPage::new(Rc::new(|| {}));
+    let win = gtk4::Window::builder()
+        .default_width(1280)
+        .default_height(800)
+        .child(perf_page.widget())
+        .build();
+    win.present();
+    let ctx = glib::MainContext::default();
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+
+    let procs_a: Vec<ProcessEntry> = (0..250u32)
+        .map(|i| {
+            mk(
+                2000 + i,
+                if i % 2 == 0 {
+                    "firefox-bin"
+                } else {
+                    "code-oss"
+                },
+                my_uid,
+                (i % 40) as f32 * 0.5,
+                ((i as u64 + 1) * 12) * 1024 * 1024,
+                false,
+            )
+        })
+        .collect();
+    let procs_b: Vec<ProcessEntry> = (0..250u32)
+        .map(|i| {
+            mk(
+                2000 + i,
+                if i % 2 == 0 {
+                    "firefox-bin"
+                } else {
+                    "code-oss"
+                },
+                my_uid,
+                ((250 - i) % 45) as f32 * 0.6,
+                ((i as u64 + 1) * 12) * 1024 * 1024,
+                false,
+            )
+        })
+        .collect();
+
+    perf_page.apply_snapshot(TaskManagerSnapshot {
+        sampled_time_hms: "15:00:00".to_string(),
+        cpu_calibrated: true,
+        total_memory_bytes: 8 * 1024 * 1024 * 1024,
+        total_processes: 250,
+        processes: procs_a,
+    });
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+
+    let t_refresh = Instant::now();
+    perf_page.apply_snapshot(TaskManagerSnapshot {
+        sampled_time_hms: "15:00:05".to_string(),
+        cpu_calibrated: true,
+        total_memory_bytes: 8 * 1024 * 1024 * 1024,
+        total_processes: 250,
+        processes: procs_b,
+    });
+    let elapsed_ms = t_refresh.elapsed().as_secs_f64() * 1000.0;
+    win.close();
+    assert!(
+        elapsed_ms < 25.0,
+        "250-process rank-shifted UI refresh stalled main thread for {elapsed_ms:.2} ms (must be < 25 ms)"
+    );
 }
 
 fn verify_dashboard_and_page_scoped_timers() {

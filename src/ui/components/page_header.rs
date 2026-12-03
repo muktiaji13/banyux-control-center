@@ -58,12 +58,31 @@ impl PageHeader {
     }
 
     pub fn set_subtitle(&self, subtitle: &str) {
-        self.subtitle_label.set_text(subtitle);
+        if self.subtitle_label.text().as_str() != subtitle {
+            self.subtitle_label.set_text(subtitle);
+        }
     }
 
     pub fn set_sampled_time(&self, hms: &str) {
         if let Some(lbl) = &self.sampled_label {
-            lbl.set_text(&format!("Sampled {hms}"));
+            lbl.remove_css_class("tone-primary");
+            let formatted = format!("Sampled {hms}");
+            if lbl.text().as_str() != formatted {
+                lbl.set_text(&formatted);
+            }
+        }
+    }
+
+    pub fn set_refreshing(&self, refreshing: bool) {
+        if let Some(lbl) = &self.sampled_label {
+            if refreshing {
+                lbl.add_css_class("tone-primary");
+                if lbl.text().as_str() != "Refreshing…" {
+                    lbl.set_text("Refreshing…");
+                }
+            } else {
+                lbl.remove_css_class("tone-primary");
+            }
         }
     }
 }

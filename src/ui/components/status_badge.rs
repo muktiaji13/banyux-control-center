@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mukutist
 
 use gtk4::prelude::*;
+use std::cell::Cell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeTone {
@@ -54,6 +55,7 @@ pub struct StatusBadge {
     root: gtk4::Box,
     dot: Option<gtk4::Box>,
     label: gtk4::Label,
+    current_tone: Cell<BadgeTone>,
 }
 
 impl StatusBadge {
@@ -77,7 +79,12 @@ impl StatusBadge {
         let label = gtk4::Label::new(Some(text));
         root.append(&label);
 
-        Self { root, dot, label }
+        Self {
+            root,
+            dot,
+            label,
+            current_tone: Cell::new(tone),
+        }
     }
 
     pub fn widget(&self) -> &gtk4::Box {
@@ -85,18 +92,23 @@ impl StatusBadge {
     }
 
     pub fn set_state(&self, tone: BadgeTone, text: &str) {
-        for cls in ALL_BADGE_CLASSES {
-            self.root.remove_css_class(cls);
-        }
-        self.root.add_css_class(tone.badge_class());
-
-        if let Some(dot) = &self.dot {
-            for cls in ALL_DOT_CLASSES {
-                dot.remove_css_class(cls);
+        if self.current_tone.get() != tone {
+            for cls in ALL_BADGE_CLASSES {
+                self.root.remove_css_class(cls);
             }
-            dot.add_css_class(tone.dot_class());
+            self.root.add_css_class(tone.badge_class());
+
+            if let Some(dot) = &self.dot {
+                for cls in ALL_DOT_CLASSES {
+                    dot.remove_css_class(cls);
+                }
+                dot.add_css_class(tone.dot_class());
+            }
+            self.current_tone.set(tone);
         }
 
-        self.label.set_text(text);
+        if self.label.text().as_str() != text {
+            self.label.set_text(text);
+        }
     }
 }

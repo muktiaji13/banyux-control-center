@@ -489,6 +489,37 @@ searchentry.tm-search-entry:focus-within {
     padding: 3px;
 }
 
+.tm-top-mem-pill {
+    background-color: #0B1220;
+    border: 1px solid #1E293B;
+    border-radius: 6px;
+    padding: 5px 10px;
+}
+
+button.tm-quick-sort-btn {
+    background-image: none;
+    background-color: #1F2937;
+    color: #9CA3AF;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 5px 10px;
+    box-shadow: none;
+    font-size: 12px;
+    font-weight: 500;
+    transition: border-color 100ms ease-out, background-color 100ms ease-out, color 100ms ease-out;
+}
+
+button.tm-quick-sort-btn:hover {
+    border-color: #38BDF8;
+    color: #F9FAFB;
+}
+
+button.tm-quick-sort-btn.active {
+    background-color: #00354A;
+    border-color: #38BDF8;
+    color: #C4E7FF;
+}
+
 button.tm-scope-tab {
     background-image: none;
     background-color: transparent;
@@ -508,7 +539,7 @@ button.tm-scope-tab:hover {
 
 button.tm-scope-tab.active {
     background-color: #273449;
-    color: #F9FAFB;
+    color: #38BDF8;
 }
 
 .tm-table-header {
@@ -523,9 +554,9 @@ button.tm-sort-btn {
     background-image: none;
     background-color: transparent;
     color: #9CA3AF;
-    border: none;
+    border: 1px solid transparent;
     border-radius: 4px;
-    padding: 4px 4px;
+    padding: 3px 6px;
     box-shadow: none;
     font-size: 12px;
     font-weight: 600;
@@ -537,6 +568,8 @@ button.tm-sort-btn:hover {
 }
 
 button.tm-sort-btn.active {
+    background-color: #00354A;
+    border-color: #0284C7;
     color: #38BDF8;
 }
 
@@ -552,7 +585,8 @@ listview.tm-listview {
 listview.tm-listview > row {
     background-color: transparent;
     border-bottom: 1px solid #1E293B;
-    padding: 8px 14px;
+    border-left: 3px solid transparent;
+    padding: 7px 14px 7px 11px;
     margin: 0;
 }
 
@@ -562,7 +596,44 @@ listview.tm-listview > row:hover {
 
 listview.tm-listview > row:selected {
     background-color: #273449;
+    border-left-color: #38BDF8;
     color: #F9FAFB;
+}
+
+progressbar.tm-mem-bar > trough {
+    background-color: #111827;
+    border-radius: 9999px;
+    min-height: 4px;
+    border: none;
+}
+
+progressbar.tm-mem-bar > trough > progress {
+    background-color: #0284C7;
+    border-radius: 9999px;
+    min-height: 4px;
+    border: none;
+}
+
+progressbar.tm-mem-bar.mem-moderate > trough > progress {
+    background-color: #38BDF8;
+}
+
+progressbar.tm-mem-bar.mem-high > trough > progress {
+    background-color: #F59E0B;
+}
+
+.inspector-section-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    color: #38BDF8;
+}
+
+.mono-xs-muted {
+    font-family: "Source Code Pro", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+    font-size: 11px;
+    font-weight: 400;
+    color: #9CA3AF;
 }
 
 .tm-cmd-box {

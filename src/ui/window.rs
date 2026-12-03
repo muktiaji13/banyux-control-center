@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Mukutist
 
 use crate::config::{AppConfig, HealthThresholds, APP_NAME, CPU_WARMUP_MS};
-use crate::system::host::collect_host_summary;
-use crate::system::process::ProcessCollector;
+use crate::system::host::{collect_host_summary, HostSummary};
+use crate::system::process::ProcessRefreshWorker;
 use crate::system::DashboardCollector;
 use crate::ui::pages::{
     backup_recovery, dashboard::DashboardPage, device_health::DeviceHealthPage, network_monitor,
@@ -15,6 +15,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Once;
 use std::time::Duration;
@@ -46,19 +47,84 @@ impl Drop for ActiveTimers {
     }
 }
 
+struct LazyPageRegistry {
+    host: HostSummary,
+    thresholds: HealthThresholds,
+    collector: Rc<RefCell<DashboardCollector>>,
+    proc_worker: Rc<ProcessRefreshWorker>,
+    device_health: Rc<RefCell<Option<DeviceHealthPage>>>,
+    task_manager: Rc<RefCell<Option<TaskManagerPage>>>,
+    containers: HashMap<PageId, gtk4::Box>,
+    built: HashMap<PageId, bool>,
+}
+
+impl LazyPageRegistry {
+    fn ensure_built(&mut self, page: PageId) {
+        if self.built.get(&page).copied().unwrap_or(false) {
+            return;
+        }
+        let Some(slot_box) = self.containers.get(&page).cloned() else {
+            return;
+        };
+
+        match page {
+            PageId::Dashboard => {}
+            PageId::DeviceHealth => {
+                let col = self.collector.clone();
+                let dh_weak = Rc::downgrade(&self.device_health);
+                let thresholds = self.thresholds;
+                let on_refresh: Rc<dyn Fn()> = Rc::new(move || {
+                    if let Some(dh_rc) = dh_weak.upgrade() {
+                        refresh_device_health_once(&col, &dh_rc, &thresholds);
+                    }
+                });
+                let dh_page = DeviceHealthPage::new(&self.host, on_refresh);
+                slot_box.append(dh_page.widget());
+                *self.device_health.borrow_mut() = Some(dh_page);
+            }
+            PageId::TaskManager => {
+                let worker = self.proc_worker.clone();
+                let tm_weak = Rc::downgrade(&self.task_manager);
+                let on_refresh: Rc<dyn Fn()> = Rc::new(move || {
+                    let ep = worker.active_epoch();
+                    if ep != 0 {
+                        if let Some(tm_rc) = tm_weak.upgrade() {
+                            if let Some(p) = tm_rc.borrow().as_ref() {
+                                p.set_refreshing(true);
+                            }
+                        }
+                        worker.request_refresh(ep);
+                    }
+                });
+                let tm_page = TaskManagerPage::new(on_refresh);
+                slot_box.append(tm_page.widget());
+                *self.task_manager.borrow_mut() = Some(tm_page);
+            }
+            PageId::StorageAnalyzer => slot_box.append(&storage_analyzer::build_page()),
+            PageId::NetworkMonitor => slot_box.append(&network_monitor::build_page()),
+            PageId::StartupManager => slot_box.append(&startup_manager::build_page()),
+            PageId::SystemCare => slot_box.append(&system_care::build_page()),
+            PageId::BackupRecovery => slot_box.append(&backup_recovery::build_page()),
+            PageId::Settings => slot_box.append(&settings::build_page()),
+        }
+
+        self.built.insert(page, true);
+    }
+}
+
 #[derive(Clone)]
 pub struct BanyuxShell {
     root: gtk4::Box,
     stack: gtk4::Stack,
     sidebar: SidebarView,
     timers: Rc<RefCell<ActiveTimers>>,
+    proc_worker: Rc<ProcessRefreshWorker>,
 }
 
 impl BanyuxShell {
     pub fn new(config: AppConfig) -> Self {
         let host = collect_host_summary();
         let collector = Rc::new(RefCell::new(DashboardCollector::new()));
-        let process_collector = Rc::new(RefCell::new(ProcessCollector::new()));
         let timers = Rc::new(RefCell::new(ActiveTimers::default()));
         let thresholds = config.thresholds;
 
@@ -83,6 +149,23 @@ impl BanyuxShell {
         });
 
         let dashboard_slot: Rc<RefCell<Option<DashboardPage>>> = Rc::new(RefCell::new(None));
+        let device_health_slot: Rc<RefCell<Option<DeviceHealthPage>>> = Rc::new(RefCell::new(None));
+        let task_manager_slot: Rc<RefCell<Option<TaskManagerPage>>> = Rc::new(RefCell::new(None));
+
+        // Non-blocking Task Manager worker marshaling snapshots onto GTK main thread
+        let tm_for_worker = Rc::downgrade(&task_manager_slot);
+        let (snap_tx, snap_rx) =
+            std::sync::mpsc::channel::<(u64, crate::system::TaskManagerSnapshot)>();
+        let snap_rx = Rc::new(RefCell::new(snap_rx));
+
+        let proc_worker = Rc::new(ProcessRefreshWorker::new(move |epoch, _tid, snap| {
+            let _ = snap_tx.send((epoch, snap));
+            glib::MainContext::default().invoke(dispatch_pending_worker_snapshots);
+        }));
+
+        let drain_id =
+            register_main_thread_receiver(Rc::downgrade(&proc_worker), tm_for_worker, snap_rx);
+
         let collector_dash_manual = collector.clone();
         let dash_manual = Rc::downgrade(&dashboard_slot);
         let on_dash_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
@@ -98,59 +181,32 @@ impl BanyuxShell {
         );
         *dashboard_slot.borrow_mut() = Some(dashboard_page);
 
-        let device_health_slot: Rc<RefCell<Option<DeviceHealthPage>>> = Rc::new(RefCell::new(None));
-        let collector_dh_manual = collector.clone();
-        let dh_manual = Rc::downgrade(&device_health_slot);
-        let on_dh_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
-            if let Some(dh_rc) = dh_manual.upgrade() {
-                refresh_device_health_once(&collector_dh_manual, &dh_rc, &thresholds);
+        let mut containers = HashMap::with_capacity(8);
+        let mut built = HashMap::with_capacity(9);
+        built.insert(PageId::Dashboard, true);
+
+        for page in PageId::ALL_NAV {
+            if page == PageId::Dashboard {
+                continue;
             }
-        });
+            let lazy_slot = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            lazy_slot.set_hexpand(true);
+            lazy_slot.set_vexpand(true);
+            stack.add_named(&lazy_slot, Some(page.stack_name()));
+            containers.insert(page, lazy_slot);
+            built.insert(page, false);
+        }
 
-        let device_health_page = DeviceHealthPage::new(&host, on_dh_manual_refresh);
-        stack.add_named(
-            device_health_page.widget(),
-            Some(PageId::DeviceHealth.stack_name()),
-        );
-        *device_health_slot.borrow_mut() = Some(device_health_page);
-
-        let task_manager_slot: Rc<RefCell<Option<TaskManagerPage>>> = Rc::new(RefCell::new(None));
-        let proc_tm_manual = process_collector.clone();
-        let tm_manual = Rc::downgrade(&task_manager_slot);
-        let on_tm_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
-            if let Some(tm_rc) = tm_manual.upgrade() {
-                refresh_task_manager_once(&proc_tm_manual, &tm_rc);
-            }
-        });
-
-        let task_manager_page = TaskManagerPage::new(on_tm_manual_refresh);
-        stack.add_named(
-            task_manager_page.widget(),
-            Some(PageId::TaskManager.stack_name()),
-        );
-        *task_manager_slot.borrow_mut() = Some(task_manager_page);
-
-        stack.add_named(
-            &storage_analyzer::build_page(),
-            Some(PageId::StorageAnalyzer.stack_name()),
-        );
-        stack.add_named(
-            &network_monitor::build_page(),
-            Some(PageId::NetworkMonitor.stack_name()),
-        );
-        stack.add_named(
-            &startup_manager::build_page(),
-            Some(PageId::StartupManager.stack_name()),
-        );
-        stack.add_named(
-            &system_care::build_page(),
-            Some(PageId::SystemCare.stack_name()),
-        );
-        stack.add_named(
-            &backup_recovery::build_page(),
-            Some(PageId::BackupRecovery.stack_name()),
-        );
-        stack.add_named(&settings::build_page(), Some(PageId::Settings.stack_name()));
+        let registry = Rc::new(RefCell::new(LazyPageRegistry {
+            host,
+            thresholds,
+            collector: collector.clone(),
+            proc_worker: proc_worker.clone(),
+            device_health: device_health_slot.clone(),
+            task_manager: task_manager_slot.clone(),
+            containers,
+            built,
+        }));
 
         let scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -168,8 +224,9 @@ impl BanyuxShell {
 
         let sidebar_for_notify = sidebar.clone();
         let timers_weak = Rc::downgrade(&timers);
+        let reg_for_notify = registry;
         let collector_for_notify = collector.clone();
-        let proc_for_notify = process_collector;
+        let worker_for_notify = proc_worker.clone();
         let dash_for_notify = dashboard_slot.clone();
         let dh_for_notify = device_health_slot;
         let tm_for_notify = task_manager_slot;
@@ -178,6 +235,7 @@ impl BanyuxShell {
         let task_manager_interval = config.refresh.task_manager_secs.max(1);
 
         stack.connect_visible_child_name_notify(move |stk| {
+            let _keep_drain_registration = &drain_id;
             let Some(timers_rc) = timers_weak.upgrade() else {
                 return;
             };
@@ -188,8 +246,10 @@ impl BanyuxShell {
                 .unwrap_or(PageId::Dashboard);
             sidebar_for_notify.set_active(active);
 
+            reg_for_notify.borrow_mut().ensure_built(active);
+
             if active != PageId::TaskManager {
-                proc_for_notify.borrow_mut().reset_baseline();
+                worker_for_notify.deactivate_and_reset();
             }
 
             match active {
@@ -208,7 +268,7 @@ impl BanyuxShell {
                 ),
                 PageId::TaskManager => activate_task_manager_monitoring(
                     &timers_rc,
-                    &proc_for_notify,
+                    &worker_for_notify,
                     &tm_for_notify,
                     task_manager_interval,
                 ),
@@ -226,6 +286,7 @@ impl BanyuxShell {
             stack,
             sidebar,
             timers,
+            proc_worker,
         }
     }
 
@@ -251,10 +312,68 @@ impl BanyuxShell {
 
     pub fn shutdown(&self) {
         self.timers.borrow_mut().stop_all();
+        self.proc_worker.deactivate_and_reset();
     }
 
     pub fn debug_weak_stack(&self) -> glib::WeakRef<gtk4::Stack> {
         self.stack.downgrade()
+    }
+}
+
+struct DrainGuard(u64);
+
+type DrainFn = Rc<dyn Fn()>;
+
+thread_local! {
+    static DRAIN_HANDLERS: RefCell<HashMap<u64, DrainFn>> = RefCell::new(HashMap::new());
+}
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        DRAIN_HANDLERS.with(|map| {
+            map.borrow_mut().remove(&self.0);
+        });
+    }
+}
+
+fn register_main_thread_receiver(
+    worker_weak: Weak<ProcessRefreshWorker>,
+    tm_weak: Weak<RefCell<Option<TaskManagerPage>>>,
+    rx: Rc<RefCell<std::sync::mpsc::Receiver<(u64, crate::system::TaskManagerSnapshot)>>>,
+) -> DrainGuard {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+
+    DRAIN_HANDLERS.with(|map| {
+        map.borrow_mut().insert(
+            id,
+            Rc::new(move || {
+                while let Ok((epoch, snap)) = rx.borrow().try_recv() {
+                    let Some(worker) = worker_weak.upgrade() else {
+                        continue;
+                    };
+                    if worker.active_epoch() != epoch {
+                        continue;
+                    }
+                    if let Some(tm_rc) = tm_weak.upgrade() {
+                        if let Some(page) = tm_rc.borrow().as_ref() {
+                            page.apply_snapshot(snap);
+                        }
+                    }
+                }
+            }),
+        );
+    });
+
+    DrainGuard(id)
+}
+
+fn dispatch_pending_worker_snapshots() {
+    let handlers: Vec<DrainFn> =
+        DRAIN_HANDLERS.with(|map| map.borrow().values().cloned().collect());
+    for handler in handlers {
+        handler();
     }
 }
 
@@ -276,16 +395,6 @@ fn refresh_device_health_once(
     let snap = collector.borrow_mut().collect_device_health(thresholds);
     if let Some(page) = device_health.borrow().as_ref() {
         page.apply_snapshot(&snap);
-    }
-}
-
-fn refresh_task_manager_once(
-    collector: &Rc<RefCell<ProcessCollector>>,
-    task_manager: &Rc<RefCell<Option<TaskManagerPage>>>,
-) {
-    let snap = collector.borrow_mut().collect();
-    if let Some(page) = task_manager.borrow().as_ref() {
-        page.apply_snapshot(snap);
     }
 }
 
@@ -359,20 +468,31 @@ fn activate_device_health_monitoring(
 
 fn activate_task_manager_monitoring(
     timers: &Rc<RefCell<ActiveTimers>>,
-    collector: &Rc<RefCell<ProcessCollector>>,
+    worker: &Rc<ProcessRefreshWorker>,
     task_manager: &Rc<RefCell<Option<TaskManagerPage>>>,
     interval_secs: u32,
 ) {
-    collector.borrow_mut().reset_baseline();
-    let col = collector.clone();
+    let epoch = worker.deactivate_and_reset() + 1;
+    worker.set_active_epoch(epoch);
+
+    let wk = Rc::downgrade(worker);
     let tm = Rc::downgrade(task_manager);
     schedule_page_timers(
         timers,
         interval_secs,
         Rc::new(move || {
-            if let Some(tm_rc) = tm.upgrade() {
-                refresh_task_manager_once(&col, &tm_rc);
+            let Some(worker_rc) = wk.upgrade() else {
+                return;
+            };
+            if worker_rc.active_epoch() != epoch {
+                return;
             }
+            if let Some(tm_rc) = tm.upgrade() {
+                if let Some(page) = tm_rc.borrow().as_ref() {
+                    page.set_refreshing(true);
+                }
+            }
+            worker_rc.request_refresh(epoch);
         }),
     );
 }
