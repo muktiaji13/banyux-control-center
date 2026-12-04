@@ -45,7 +45,34 @@ sudo apt install -y build-essential pkg-config libgtk-4-dev cargo rustc
 
 *(For headless automated UI testing in CI environments, also install `xvfb` and `dbus-x11`.)*
 
-## Build, Verification, and Launch
+## Native Linux Installation & Launch
+
+Install **BANYUX Control Center** as a native Linux desktop application (binary, `16×16`–`512×512` PNG + scalable SVG `hicolor` icons, and `org.banyux.ControlCenter.desktop` launcher):
+
+```bash
+# Build optimized release binary (as your normal user)
+cargo build --release --locked
+
+# Option A: System-wide install into /usr (recommended)
+sudo ./scripts/install.sh
+
+# Option B: Per-user install into ~/.local (no sudo required)
+./scripts/install.sh --user
+
+# Option C: Build & install a native Ubuntu/Debian .deb package
+./scripts/build-deb.sh
+sudo apt install -y ./target/debian/banyux-control-center_0.1.0-1_amd64.deb
+```
+
+Once installed, launch **BANYUX Control Center** directly from GNOME Application Search / Ubuntu's Application Menu, or run `banyux-control-center` as a standard desktop user (do **not** launch as `root`).
+
+To uninstall cleanly while preserving user configuration (`~/.config/banyux-control-center/settings.conf`) and personal backup snapshots (`banyux-backup-*`):
+
+```bash
+sudo ./scripts/uninstall.sh          # or: ./scripts/uninstall.sh --user
+```
+
+## Development Verification
 
 Run all verification checks from the `banyux-control-center/` directory:
 
@@ -55,13 +82,7 @@ cargo check
 cargo test
 xvfb-run -a cargo test
 cargo clippy --all-targets -- -D warnings
-cargo build --release
-```
-
-Launch the release binary as a standard desktop user (do **not** launch as `root`):
-
-```bash
-./target/release/banyux-control-center
+cargo build --release --locked
 ```
 
 ## Selective Backup & Restore Workflow (Stage 8.1)
@@ -101,7 +122,8 @@ See **[docs/INSTALL.md](docs/INSTALL.md)** for complete instructions on:
 
 ## Architecture, Specs, Plans & Engineering Reports
 
-- **Cross-Device Installation Guide:** [docs/INSTALL.md](docs/INSTALL.md)
+- **Native Linux Installation & Distribution Guide:** [docs/INSTALL.md](docs/INSTALL.md)
+- **Native Linux Installation & Branding Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-linux-installation-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-linux-installation-report.md)
 - **Final Stage 0–9 Audit & Readiness Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-final-audit-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-final-audit-report.md)
 - **Stage 8 Design Specification:** [docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-backup-recovery-design.md](docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-backup-recovery-design.md)
 - **Stage 8 Engineering Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-backup-recovery-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-backup-recovery-report.md)
