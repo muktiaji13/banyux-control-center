@@ -70,6 +70,34 @@ pub fn format_cpu_time_hms(total_secs: u64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
+/// Strips ASCII C0/C1 control characters and Unicode Bidi overrides (`U+202A..=U+202E`,
+/// `U+2066..=U+2069`) while normalizing `\r`/`\n`/`\t` to single spaces for safe UI/log display.
+pub fn sanitize_display_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut last_was_space = false;
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+        ) {
+            continue;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        last_was_space = ch == ' ';
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

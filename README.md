@@ -23,7 +23,7 @@ Engineered for entry-level and mainstream desktop/laptop hardware (such as Intel
 - **Support:** `support@mukutist.my.id`
 - **Security:** `security@mukutist.my.id`
 
-## Current Implementation Status (Stages 0–8.1)
+## Current Implementation Status (Stages 0–9 — Feature Complete)
 
 - **Stage 0 (Complete):** Cargo crate (`edition = "2021"`, `rust-version = "1.75"`), centralized `src/config.rs`, Stitch GTK4 CSS theme (`resources/style.css`), 17 embedded vector icons (`resources/icons/`), shared UI components, 220px sidebar, 8 core module routes, and separate `Settings` route.
 - **Stage 1 (Complete):** Live **Dashboard** with baseline-calibrated CPU usage, optional thermal sensor reading, RAM usage, `Root Filesystem (/)` `statvfs` capacity, default-route RX/TX throughput, `/proc/loadavg` task count, and Ubuntu/Linux advisories.
@@ -34,7 +34,7 @@ Engineered for entry-level and mainstream desktop/laptop hardware (such as Intel
 - **Stage 6 (Complete):** **Startup Manager** with XDG autostart `.desktop` inspection & non-destructive enable/disable/restore overrides, user `systemd` unit & timer inspection, `crontab` & shell profile startup auditing, and secret-redacted command previews.
 - **Stage 7 (Complete):** **System Care** with read-only diagnostic scanning and opt-in, symlink-safe user-space cleanup across Trash (`files` + `info` pairing), user thumbnails, aged `/tmp` items, browser/app caches, and developer caches with open-FD & running-process guards.
 - **Stage 8 & 8.1 (Complete):** **Backup & Recovery (Selective File, Folder & Mixed Multi-Source)** with incremental **Add Files…** (`FileDialog::open_multiple`) and **Add Folders…** (`FileDialog::select_multiple_folders`), duplicate prevention, reachability-verified parent/child overlap deduplication, explicit invalid-selection retention, case-folded collision-safe `payload/` layout (`<name>` or `source-NN-<slug>/<name>`), `64 KiB` streaming into `.banyux-staging-*`, self-sealed `BANYUX-BACKUP-MANIFEST-V1` (`manifest.v1.banyux`), standalone SHA-256 payload verification, and non-destructive two-phase restore (`SkipExisting`, `RestoreOnlyMissing`, `RestoreIntoNewDirectory`) with 100% backward compatibility with Stage 8 snapshots.
-- **Stage 9 (Placeholder Ready):** `Settings`.
+- **Stage 9 (Complete):** **Settings & Application Configuration** with live page-scoped refresh interval controls (`Dashboard` `2–30s`, `Device Health` `2–30s`, `Task Manager` `2–30s`, `Network Monitor` `1s/2s/5s`), live theme switching (`System Default`, `Dark`, `Light` across GTK4 stylesheets, SVG icons, and Cairo charts), application metadata & config path display, corruption-tolerant config loading, and `O_NOFOLLOW` atomic XDG persistence (`~/.config/banyux-control-center/settings.conf`).
 
 ## Prerequisites (Ubuntu 24.04 LTS / BANYUX OS)
 
@@ -71,11 +71,18 @@ Launch the release binary as a standard desktop user (do **not** launch as `root
 3. **Collision-Safe Archive Layout:** Unique source names are stored directly under `payload/<name>`. When two or more selected items share the same name (case-insensitively, e.g., `~/work/Report.pdf` and `~/personal/report.pdf`), each colliding item is placed inside `payload/source-NN-<parent>/<name>` so files and folders never overwrite or merge accidentally.
 4. **Verify & Restore:** Select any `banyux-backup-*` snapshot (created in Stage 8 or Stage 8.1), click **Verify Integrity** to re-hash every payload file against `manifest.v1.banyux`, or choose a **Restore To** folder and click **Restore Snapshot…** to preview conflicts and restore using **Skip Existing**, **Restore Only Missing**, or **Restore Into New Directory**.
 
+## Settings & Application Configuration (Stage 9)
+
+- **Configuration Path:** `$XDG_CONFIG_HOME/banyux-control-center/settings.conf` (defaults to `~/.config/banyux-control-center/settings.conf`, overridable for isolated testing via `BANYUX_CONFIG_DIR`).
+- **Live Refresh Intervals:** Configure polling intervals for the 4 periodic monitoring pages (`Dashboard`: `2–30s`, default `4s`; `Device Health`: `2–30s`, default `4s`; `Task Manager`: `2–30s`, default `5s`; `Network Monitor`: `1s`, `2s`, or `5s`, default `2s`). Event-driven modules (`Storage Analyzer`, `Startup Manager`, `System Care`, `Backup & Recovery`) and `Settings` maintain strictly `0` background timers.
+- **Theme Modes:** Switch live between **System Default** (tracks GNOME `org.gnome.desktop.interface` `color-scheme` / `gtk-theme`), **Dark (BANYUX Slate)** (default), and **Light** without restarting.
+- **Safe Recovery & Atomic Persistence:** Startup never creates or overwrites files implicitly. Malformed or out-of-range configurations fall back safely with a non-blocking notice on `Settings`, and **Save & Apply** writes atomically (`O_NOFOLLOW` + `.tmp` + `fdatasync` + `renameat` + directory `fsync`), preserving a prior malformed file as `settings.conf.bak`.
+
 ## Resource Measurement Instructions
 
 ```bash
 # 1. Launch release binary in background on a desktop session
-#    (Optional: BANYUX_INITIAL_PAGE=dashboard | device-health | task-manager | storage-analyzer | network-monitor | startup-manager | system-care | backup-recovery)
+#    (Optional: BANYUX_INITIAL_PAGE=dashboard | device-health | task-manager | storage-analyzer | network-monitor | startup-manager | system-care | backup-recovery | settings)
 ./target/release/banyux-control-center &
 APP_PID=$!
 
@@ -91,6 +98,9 @@ grep -E '^(Pss|Private_Dirty):' "/proc/$APP_PID/smaps_rollup"
 - **Stage 8.1 Selective Backup Design Specification:** [docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-1-selective-backup-design.md](docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-1-selective-backup-design.md)
 - **Stage 8.1 Implementation Plan:** [docs/superpowers/plans/2026-12-04-banyux-control-center-stage8-1-selective-backup.md](docs/superpowers/plans/2026-12-04-banyux-control-center-stage8-1-selective-backup.md)
 - **Stage 8.1 Selective Backup Engineering Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-1-selective-backup-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-1-selective-backup-report.md)
+- **Stage 9 Settings Design Specification:** [docs/superpowers/specs/2026-12-04-banyux-control-center-stage9-settings-design.md](docs/superpowers/specs/2026-12-04-banyux-control-center-stage9-settings-design.md)
+- **Stage 9 Implementation Plan:** [docs/superpowers/plans/2026-12-04-banyux-control-center-stage9-settings.md](docs/superpowers/plans/2026-12-04-banyux-control-center-stage9-settings.md)
+- **Stage 9 Settings Engineering Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-stage9-settings-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-stage9-settings-report.md)
 
 ## License
 

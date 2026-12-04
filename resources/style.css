@@ -1108,3 +1108,84 @@ button.br-row-remove-btn:hover {
     color: #FECACA;
 }
 
+/* Stage 9: Settings & Application Configuration Controls */
+.st-card {
+    padding: 12px 14px;
+}
+
+.st-interval-row {
+    border-bottom: 1px solid #1E293B;
+    padding-top: 7px;
+    padding-bottom: 7px;
+}
+
+.st-interval-row-last {
+    padding-top: 7px;
+    padding-bottom: 4px;
+}
+
+.st-val-pill {
+    background-color: #00354A;
+    color: #C4E7FF;
+    border: 1px solid #0284C7;
+    border-radius: 5px;
+    padding: 3px 8px;
+    min-width: 38px;
+    font-family: "Source Code Pro", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+button.st-step-btn {
+    background-image: none;
+    background-color: #111827;
+    color: #F9FAFB;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 2px 8px;
+    min-width: 26px;
+    box-shadow: none;
+    font-family: "Source Code Pro", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+button.st-step-btn label {
+    color: inherit;
+}
+
+button.st-step-btn:hover {
+    background-color: #273449;
+    border-color: #38BDF8;
+}
+
+button.st-step-btn:disabled {
+    opacity: 0.45;
+}
+
+button.st-theme-btn {
+    background-image: none;
+    background-color: #111827;
+    color: #E5E7EB;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 6px 10px;
+    box-shadow: none;
+    transition: background-color 100ms ease-out, border-color 100ms ease-out;
+}
+
+button.st-theme-btn:hover {
+    background-color: #1E293B;
+    border-color: #38BDF8;
+}
+
+button.st-theme-btn.active {
+    background-color: #00354A;
+    border-color: #38BDF8;
+    color: #F9FAFB;
+}
+
+.st-action-bar {
+    padding: 8px 14px;
+}
+

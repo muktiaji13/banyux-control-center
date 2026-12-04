@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
+use crate::config::normalize_network_interval_secs;
 use crate::system::network_monitor::{
     AdminState, InterfaceKind, InterfaceSnapshot, IpConfigState, LinkState, NetworkMonitorSnapshot,
     SystemConnectivity, ThroughputState, TrafficPoint, MAX_TRAFFIC_HISTORY,
@@ -8,6 +9,7 @@ use crate::system::network_monitor::{
 use crate::ui::components::page_header::PageHeader;
 use crate::ui::components::status_badge::{BadgeTone, StatusBadge};
 use crate::ui::icons::{icon_image, IconName, IconTone};
+use crate::ui::theme::{current_resolved_theme, ResolvedTheme};
 use crate::utils::format::{format_process_memory, format_rate_bytes_per_sec};
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -446,11 +448,7 @@ impl NetworkMonitorPage {
         split.append(&detail_panel);
         root.append(&split);
 
-        let init_iv = match initial_interval_secs {
-            1 => 1,
-            5 => 5,
-            _ => 2,
-        };
+        let init_iv = normalize_network_interval_secs(initial_interval_secs);
 
         let inner = Rc::new(NetworkMonitorInner {
             header,
@@ -606,6 +604,14 @@ impl NetworkMonitorPage {
         set_interval_state(&self.inner, secs, false);
     }
 
+    pub fn interval_secs(&self) -> u32 {
+        self.inner.state.borrow().interval_secs
+    }
+
+    pub fn queue_chart_redraw(&self) {
+        self.inner.chart_area.queue_draw();
+    }
+
     pub fn selected_iface_name(&self) -> Option<String> {
         self.inner.state.borrow().selected_iface.clone()
     }
@@ -710,11 +716,7 @@ fn set_live_state(inner: &NetworkMonitorInner, enabled: bool, notify: bool) {
 }
 
 fn set_interval_state(inner: &NetworkMonitorInner, secs: u32, notify: bool) {
-    let clamped = match secs {
-        1 => 1,
-        5 => 5,
-        _ => 2,
-    };
+    let clamped = normalize_network_interval_secs(secs);
     {
         let mut st = inner.state.borrow_mut();
         st.interval_secs = clamped;
@@ -1203,21 +1205,38 @@ fn refresh_summary_chart_and_details(inner: &NetworkMonitorInner) {
 fn draw_traffic_chart(cr: &gtk4::cairo::Context, width: i32, height: i32, series: &ChartSeries) {
     let w = width.max(1) as f64;
     let h = height.max(1) as f64;
+    let is_light = current_resolved_theme() == ResolvedTheme::Light;
 
-    // Background #111827
-    cr.set_source_rgb(
-        0x11 as f64 / 255.0,
-        0x18 as f64 / 255.0,
-        0x27 as f64 / 255.0,
-    );
+    // Theme-aware background (#F1F5F9 Light / #111827 Dark)
+    if is_light {
+        cr.set_source_rgb(
+            0xF1 as f64 / 255.0,
+            0xF5 as f64 / 255.0,
+            0xF9 as f64 / 255.0,
+        );
+    } else {
+        cr.set_source_rgb(
+            0x11 as f64 / 255.0,
+            0x18 as f64 / 255.0,
+            0x27 as f64 / 255.0,
+        );
+    }
     let _ = cr.paint();
 
-    // Subtle horizontal grid lines #1E293B
-    cr.set_source_rgb(
-        0x1E as f64 / 255.0,
-        0x29 as f64 / 255.0,
-        0x3B as f64 / 255.0,
-    );
+    // Subtle horizontal grid lines (#CBD5E1 Light / #1E293B Dark)
+    if is_light {
+        cr.set_source_rgb(
+            0xCB as f64 / 255.0,
+            0xD5 as f64 / 255.0,
+            0xE1 as f64 / 255.0,
+        );
+    } else {
+        cr.set_source_rgb(
+            0x1E as f64 / 255.0,
+            0x29 as f64 / 255.0,
+            0x3B as f64 / 255.0,
+        );
+    }
     cr.set_line_width(1.0);
     for frac in [0.25, 0.50, 0.75] {
         let y = (h * frac).floor() + 0.5;
@@ -1243,13 +1262,35 @@ fn draw_traffic_chart(cr: &gtk4::cairo::Context, width: i32, height: i32, series
         pad_top + usable_h * (1.0 - ratio)
     };
 
-    // Subtle translucent fill under Download (#38BDF8 @ 12% alpha)
-    cr.set_source_rgba(
-        0x38 as f64 / 255.0,
-        0xBD as f64 / 255.0,
-        0xF8 as f64 / 255.0,
-        0.12,
-    );
+    let (rx_r, rx_g, rx_b) = if is_light {
+        (
+            0x02 as f64 / 255.0,
+            0x84 as f64 / 255.0,
+            0xC7 as f64 / 255.0,
+        )
+    } else {
+        (
+            0x38 as f64 / 255.0,
+            0xBD as f64 / 255.0,
+            0xF8 as f64 / 255.0,
+        )
+    };
+    let (tx_r, tx_g, tx_b) = if is_light {
+        (
+            0x16 as f64 / 255.0,
+            0xA3 as f64 / 255.0,
+            0x4A as f64 / 255.0,
+        )
+    } else {
+        (
+            0x22 as f64 / 255.0,
+            0xC5 as f64 / 255.0,
+            0x5E as f64 / 255.0,
+        )
+    };
+
+    // Subtle translucent fill under Download
+    cr.set_source_rgba(rx_r, rx_g, rx_b, 0.12);
     let first_x = (start_slot as f64) * step_x;
     cr.move_to(first_x, h - pad_bot);
     for (idx, pt) in series.points.iter().enumerate() {
@@ -1261,12 +1302,8 @@ fn draw_traffic_chart(cr: &gtk4::cairo::Context, width: i32, height: i32, series
     cr.close_path();
     let _ = cr.fill();
 
-    // Download polyline (#38BDF8)
-    cr.set_source_rgb(
-        0x38 as f64 / 255.0,
-        0xBD as f64 / 255.0,
-        0xF8 as f64 / 255.0,
-    );
+    // Download polyline
+    cr.set_source_rgb(rx_r, rx_g, rx_b);
     cr.set_line_width(2.0);
     for (idx, pt) in series.points.iter().enumerate() {
         let x = ((start_slot + idx) as f64) * step_x;
@@ -1282,12 +1319,8 @@ fn draw_traffic_chart(cr: &gtk4::cairo::Context, width: i32, height: i32, series
     }
     let _ = cr.stroke();
 
-    // Upload polyline (#22C55E)
-    cr.set_source_rgb(
-        0x22 as f64 / 255.0,
-        0xC5 as f64 / 255.0,
-        0x5E as f64 / 255.0,
-    );
+    // Upload polyline
+    cr.set_source_rgb(tx_r, tx_g, tx_b);
     cr.set_line_width(2.0);
     for (idx, pt) in series.points.iter().enumerate() {
         let x = ((start_slot + idx) as f64) * step_x;

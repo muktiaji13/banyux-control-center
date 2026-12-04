@@ -81,7 +81,22 @@ pub fn evaluate_advisories(
     root_storage: Option<&RootStorageSnapshot>,
     paths: &AdvisoryPaths,
 ) -> AdvisoryEvaluation {
-    let thresholds = HealthThresholds::default();
+    evaluate_advisories_with_thresholds(
+        cpu,
+        memory,
+        root_storage,
+        paths,
+        &HealthThresholds::default(),
+    )
+}
+
+pub fn evaluate_advisories_with_thresholds(
+    cpu: &CpuSnapshot,
+    memory: &MemorySnapshot,
+    root_storage: Option<&RootStorageSnapshot>,
+    paths: &AdvisoryPaths,
+    thresholds: &HealthThresholds,
+) -> AdvisoryEvaluation {
     let mut advisories = Vec::new();
 
     if let Some(root) = root_storage {

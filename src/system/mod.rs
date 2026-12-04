@@ -16,7 +16,9 @@ pub mod storage_scan;
 pub mod system_care;
 
 use crate::config::HealthThresholds;
-use advisories::{evaluate_advisories, AdvisoryPaths, OverallStatus, SystemAdvisory};
+use advisories::{
+    evaluate_advisories_with_thresholds, AdvisoryPaths, OverallStatus, SystemAdvisory,
+};
 use cpu::{CpuCollector, CpuSnapshot};
 use health::{evaluate_device_health, DeviceHealthReport};
 use host::{collect_host_summary, HostSummary};
@@ -74,6 +76,10 @@ impl DashboardCollector {
     }
 
     pub fn collect(&mut self) -> DashboardSnapshot {
+        self.collect_with_thresholds(&HealthThresholds::default())
+    }
+
+    pub fn collect_with_thresholds(&mut self, thresholds: &HealthThresholds) -> DashboardSnapshot {
         let host = collect_host_summary();
         let cpu = self.cpu.sample(&mut self.sys);
         let memory = collect_memory(&mut self.sys);
@@ -81,7 +87,13 @@ impl DashboardCollector {
         let network = self.network.sample();
         let kernel_tasks = read_kernel_task_count();
 
-        let eval = evaluate_advisories(&cpu, &memory, root_storage.as_ref(), &self.advisory_paths);
+        let eval = evaluate_advisories_with_thresholds(
+            &cpu,
+            &memory,
+            root_storage.as_ref(),
+            &self.advisory_paths,
+            thresholds,
+        );
 
         DashboardSnapshot {
             sampled_time_hms: current_time_hms(),

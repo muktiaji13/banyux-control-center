@@ -2,14 +2,21 @@
 // Copyright (C) 2026 Mukutist
 
 use banyux_control_center::app::is_running_as_root;
-use banyux_control_center::config::AppConfig;
+use banyux_control_center::config::{
+    load_config_from_dir, AppConfig, ConfigLoadStatus, RefreshIntervals, ThemePreference,
+};
 use banyux_control_center::system::host::collect_host_summary;
-use banyux_control_center::ui::icons::{load_icon_texture, IconName, IconTone};
+use banyux_control_center::ui::icons::{
+    icon_image, load_icon_texture, load_icon_texture_for_theme, set_icon_tone, IconName, IconTone,
+};
 use banyux_control_center::ui::pages::{
-    backup_recovery, device_health, network_monitor, settings, startup_manager, storage_analyzer,
+    backup_recovery, device_health, network_monitor, startup_manager, storage_analyzer,
     system_care, task_manager,
 };
 use banyux_control_center::ui::sidebar::SidebarView;
+use banyux_control_center::ui::theme::{
+    apply_theme_preference, current_resolved_theme, register_theme_listener, ResolvedTheme,
+};
 use banyux_control_center::ui::window::BanyuxShell;
 use banyux_control_center::ui::PageId;
 use gtk4::glib;
@@ -39,36 +46,86 @@ fn main() {
     verify_system_care_categories_inspector_confirmation_and_audit();
     verify_backup_recovery_page_modals_conflict_policies_and_lifecycle();
     verify_stage8_1_selective_sources_ui_duplicates_overlaps_invalids_modals_and_720p_layout();
+    verify_stage9_settings_persistence_live_intervals_themes_and_720p_layout();
     verify_dashboard_and_page_scoped_timers();
-    println!("gtk_lifecycle: all Stage 0–8.1 GTK4 UI, virtualization, and lifecycle checks ok");
+    println!("gtk_lifecycle: all Stage 0–9 GTK4 UI, virtualization, settings, theme, and lifecycle checks ok");
 }
 
 fn verify_stylesheet_and_icons() {
-    let provider = gtk4::CssProvider::new();
-    let errors = Rc::new(Cell::new(0usize));
-    let errors_clone = errors.clone();
-    provider.connect_parsing_error(move |_, _, err| {
-        eprintln!("GTK CSS parse error: {err}");
-        errors_clone.set(errors_clone.get() + 1);
-    });
-    #[allow(deprecated)]
-    provider.load_from_data(include_str!("../resources/style.css"));
-    assert_eq!(errors.get(), 0);
+    for (name, css_src) in [
+        ("style.css", include_str!("../resources/style.css")),
+        (
+            "style_light.css",
+            include_str!("../resources/style_light.css"),
+        ),
+    ] {
+        let provider = gtk4::CssProvider::new();
+        let errors = Rc::new(Cell::new(0usize));
+        let errors_clone = errors.clone();
+        provider.connect_parsing_error(move |_, _, err| {
+            eprintln!("GTK CSS parse error in {name}: {err}");
+            errors_clone.set(errors_clone.get() + 1);
+        });
+        #[allow(deprecated)]
+        provider.load_from_data(css_src);
+        assert_eq!(errors.get(), 0, "{name} must parse with 0 GTK4 CSS errors");
+    }
 
-    for icon in IconName::ALL {
-        for tone in [
-            IconTone::Primary,
-            IconTone::Muted,
-            IconTone::OnSurface,
-            IconTone::OnPrimaryContainer,
-            IconTone::OnSuccessContainer,
-            IconTone::Warning,
-            IconTone::Danger,
-        ] {
-            let tex = load_icon_texture(icon, tone);
-            assert!(tex.width() > 0 && tex.height() > 0);
+    // I2: Light CSS must never hardcode `#FFFFFF` on `button.btn-primary label`, which hides disabled primary buttons!
+    let light_css = include_str!("../resources/style_light.css");
+    assert!(
+        !light_css.contains("button.btn-primary label {\n    color: #FFFFFF;"),
+        "I2: button.btn-primary label must inherit color so disabled primary buttons stay readable in Light mode"
+    );
+    assert!(
+        light_css.contains("button.btn-primary label {\n    color: inherit;"),
+        "I2: button.btn-primary label must use color: inherit"
+    );
+    assert!(
+        light_css.contains("button.sa-open-btn:disabled")
+            && light_css.contains("button.st-step-btn:disabled"),
+        "Light CSS must style disabled sa-open-btn and st-step-btn buttons distinctly"
+    );
+
+    for theme in [ResolvedTheme::Dark, ResolvedTheme::Light] {
+        for icon in IconName::ALL {
+            for tone in [
+                IconTone::Primary,
+                IconTone::Muted,
+                IconTone::OnSurface,
+                IconTone::OnPrimaryContainer,
+                IconTone::OnSuccessContainer,
+                IconTone::Warning,
+                IconTone::Danger,
+            ] {
+                let tex = load_icon_texture_for_theme(icon, tone, theme);
+                assert!(tex.width() > 0 && tex.height() > 0);
+            }
         }
     }
+    let default_tex = load_icon_texture(IconName::BanyuxLogo, IconTone::Primary);
+    assert!(default_tex.width() > 0 && default_tex.height() > 0);
+
+    // Dynamic icon tone + name mutation must survive Dark -> Light -> Dark theme switches!
+    apply_theme_preference(ThemePreference::Dark);
+    let dyn_img = icon_image(IconName::VerifiedUser, IconTone::OnSuccessContainer, 24);
+    set_icon_tone(&dyn_img, IconName::Warning, IconTone::Warning);
+    apply_theme_preference(ThemePreference::Light);
+    let expected_light_warn =
+        load_icon_texture_for_theme(IconName::Warning, IconTone::Warning, ResolvedTheme::Light);
+    assert_eq!(
+        dyn_img.paintable().as_ref(),
+        Some(expected_light_warn.upcast_ref::<gtk4::gdk::Paintable>()),
+        "Live theme switch to Light must retain mutated IconName::Warning + IconTone::Warning"
+    );
+    apply_theme_preference(ThemePreference::Dark);
+    let expected_dark_warn =
+        load_icon_texture_for_theme(IconName::Warning, IconTone::Warning, ResolvedTheme::Dark);
+    assert_eq!(
+        dyn_img.paintable().as_ref(),
+        Some(expected_dark_warn.upcast_ref::<gtk4::gdk::Paintable>()),
+        "Live theme switch back to Dark must retain mutated IconName::Warning + IconTone::Warning"
+    );
 }
 
 fn verify_sidebar_and_placeholders() {
@@ -79,8 +136,9 @@ fn verify_sidebar_and_placeholders() {
     sidebar.set_active(PageId::Settings);
     sidebar.set_active(PageId::Dashboard);
 
-    let placeholders = [settings::build_page()];
-    assert_eq!(placeholders.len(), 1);
+    assert_eq!(PageId::CORE_MODULES.len(), 8);
+    assert_eq!(PageId::ALL_NAV.len(), 9);
+    assert!(!PageId::Settings.is_core_module());
 }
 
 fn verify_device_health_page_in_place_updates() {
@@ -1759,8 +1817,18 @@ fn verify_dashboard_and_page_scoped_timers() {
 
     shell.set_network_live_monitoring(true);
     assert_eq!(shell.active_timer_count(), 2);
-    // M1: Changing interval while already live replaces only periodic timer (1 timer, no duplicate 250ms warmup burst)
+    // I3: Changing interval within the 250ms warmup window replaces ONLY `periodic` without cancelling `warmup`!
     shell.set_network_interval_secs(5);
+    assert_eq!(
+        shell.active_timer_count(),
+        2,
+        "I3: live interval reschedule during 250ms warmup must preserve pending warmup timer"
+    );
+    let net_warm_deadline = Instant::now() + Duration::from_millis(320);
+    while Instant::now() < net_warm_deadline {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(15));
+    }
     assert_eq!(shell.active_timer_count(), 1);
 
     // Switching to Settings stops all NetworkMonitor timers and exits the network worker
@@ -1814,7 +1882,7 @@ fn verify_dashboard_and_page_scoped_timers() {
     assert!(!shell.is_system_care_worker_spawned());
     assert!(!shell.is_backup_recovery_worker_spawned());
 
-    // Dropping BanyuxShell after visiting all Stage 0–8 modules without explicit shutdown() must release GtkStack
+    // Dropping BanyuxShell after visiting all Stage 0–9 pages without explicit shutdown() must release GtkStack
     let leak_probe_shell = BanyuxShell::new(AppConfig::default());
     leak_probe_shell.navigate_to(PageId::TaskManager);
     leak_probe_shell.navigate_to(PageId::StorageAnalyzer);
@@ -1822,6 +1890,7 @@ fn verify_dashboard_and_page_scoped_timers() {
     leak_probe_shell.navigate_to(PageId::StartupManager);
     leak_probe_shell.navigate_to(PageId::SystemCare);
     leak_probe_shell.navigate_to(PageId::BackupRecovery);
+    leak_probe_shell.navigate_to(PageId::Settings);
     let weak_stack = leak_probe_shell.debug_weak_stack();
     drop(leak_probe_shell);
     while ctx.iteration(false) {}
@@ -2524,4 +2593,398 @@ fn verify_stage8_1_selective_sources_ui_duplicates_overlaps_invalids_modals_and_
         add_ms < 50.0,
         "Adding & rendering 32 sources into warm slot pool at 1280x720 took {add_ms:.2} ms (must be < 50 ms)"
     );
+}
+
+fn verify_stage9_settings_persistence_live_intervals_themes_and_720p_layout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ctx = glib::MainContext::default();
+    let sb = std::env::temp_dir().join(format!("banyux_ui_s9_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sb);
+    let cfg_dir = sb.join("banyux-control-center");
+
+    // Scenario 1: Launch with default configuration (missing file -> clean defaults, 0 files created on startup)
+    let init_report = load_config_from_dir(&cfg_dir);
+    assert_eq!(init_report.status, ConfigLoadStatus::DefaultMissingFile);
+    assert!(
+        !cfg_dir.exists(),
+        "Startup load must never create config files implicitly"
+    );
+
+    let shell = BanyuxShell::new_with_load_report(init_report, Some(cfg_dir.clone()));
+    assert_eq!(shell.live_config(), AppConfig::default());
+    assert_eq!(shell.saved_config(), AppConfig::default());
+    assert_eq!(current_resolved_theme(), ResolvedTheme::Dark);
+
+    // Scenario 9: Navigating to Settings stops all polling timers (0 timers on Settings)
+    shell.navigate_to(PageId::Settings);
+    assert_eq!(shell.active_page(), PageId::Settings);
+    assert_eq!(shell.active_timer_count(), 0);
+
+    let st_page = shell
+        .settings_page()
+        .expect("SettingsPage constructed lazily");
+    assert!(!st_page.is_dirty());
+    assert!(!st_page.is_save_enabled());
+    assert!(!st_page.is_discard_enabled());
+    assert!(!st_page.is_startup_notice_visible());
+    assert!(st_page.config_path_text().contains("settings.conf"));
+
+    // Scenario 2: Bidirectional NetworkMonitor (5s) <-> SettingsPage sync + Discard Changes reverting runtime state
+    shell.navigate_to(PageId::NetworkMonitor);
+    shell.set_network_interval_secs(5);
+    assert_eq!(shell.live_config().refresh.network_monitor_secs, 5);
+    assert!(
+        !cfg_dir.join("settings.conf").exists(),
+        "Changing NetworkMonitor interval selector must remain runtime-only until Save & Apply"
+    );
+    shell.navigate_to(PageId::Settings);
+    assert_eq!(st_page.draft_config().refresh.network_monitor_secs, 5);
+    assert!(st_page.is_dirty());
+    assert!(st_page.is_discard_enabled());
+    assert!(st_page.is_save_enabled());
+
+    st_page.trigger_discard_for_test();
+    assert!(!st_page.is_dirty());
+    assert_eq!(st_page.draft_config().refresh.network_monitor_secs, 2);
+    assert_eq!(shell.live_config().refresh.network_monitor_secs, 2);
+    assert_eq!(
+        shell
+            .network_monitor_page()
+            .expect("NetworkMonitorPage built")
+            .interval_secs(),
+        2,
+        "Discard Changes must revert runtime NetworkMonitorPage interval back to saved 2s"
+    );
+
+    // Scenario 2 + 3 + 7: Change intervals & theme, Save & Apply, verify atomic persistence on disk
+    st_page.set_dashboard_interval_for_test(10);
+    st_page.set_device_health_interval_for_test(8);
+    st_page.set_task_manager_interval_for_test(12);
+    st_page.set_network_interval_for_test(5);
+    st_page.select_theme_for_test(ThemePreference::Light);
+    assert_eq!(
+        current_resolved_theme(),
+        ResolvedTheme::Light,
+        "Selecting Light theme previews immediately"
+    );
+    assert!(st_page.is_dirty());
+
+    st_page.trigger_save_for_test();
+    assert!(!st_page.is_dirty());
+    assert!(!st_page.is_save_enabled());
+    assert_eq!(st_page.status_badge_text(), "Saved");
+    assert!(cfg_dir.join("settings.conf").is_file());
+    assert_eq!(shell.saved_config().refresh.dashboard_secs, 10);
+    assert_eq!(shell.saved_config().refresh.device_health_secs, 8);
+    assert_eq!(shell.saved_config().refresh.task_manager_secs, 12);
+    assert_eq!(shell.saved_config().refresh.network_monitor_secs, 5);
+    assert_eq!(shell.saved_config().theme, ThemePreference::Light);
+    assert_eq!(
+        shell
+            .network_monitor_page()
+            .expect("NetworkMonitorPage built")
+            .interval_secs(),
+        5,
+        "Saving 5s in Settings must synchronize NetworkMonitorPage interval pill"
+    );
+
+    // Scenario 8: Active-page refresh rescheduling without duplicate timers or warmup bursts
+    shell.navigate_to(PageId::Dashboard);
+    assert_eq!(shell.active_timer_count(), 2);
+    let warm_deadline = Instant::now() + Duration::from_millis(320);
+    while Instant::now() < warm_deadline {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        shell.active_timer_count(),
+        1,
+        "Settled Dashboard has 1 periodic timer"
+    );
+    st_page.set_dashboard_interval_for_test(6);
+    st_page.trigger_save_for_test();
+    assert_eq!(
+        shell.active_timer_count(),
+        1,
+        "Rescheduling settled active Dashboard replaces periodic timer cleanly with 0 warmup burst"
+    );
+    assert_eq!(shell.live_config().refresh.dashboard_secs, 6);
+
+    // M5: Also verify active-page periodic rescheduling on settled DeviceHealth and TaskManager
+    shell.navigate_to(PageId::DeviceHealth);
+    let dh_settle = Instant::now() + Duration::from_millis(320);
+    while Instant::now() < dh_settle {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(shell.active_timer_count(), 1);
+    st_page.set_device_health_interval_for_test(9);
+    st_page.trigger_save_for_test();
+    assert_eq!(shell.active_timer_count(), 1);
+    assert_eq!(shell.live_config().refresh.device_health_secs, 9);
+
+    shell.navigate_to(PageId::TaskManager);
+    let tm_settle = Instant::now() + Duration::from_millis(320);
+    while Instant::now() < tm_settle {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(shell.active_timer_count(), 1);
+    st_page.set_task_manager_interval_for_test(11);
+    st_page.trigger_save_for_test();
+    assert_eq!(shell.active_timer_count(), 1);
+    assert_eq!(shell.live_config().refresh.task_manager_secs, 11);
+
+    shell.shutdown();
+    drop(st_page);
+    drop(shell);
+    while ctx.iteration(false) {}
+
+    // Scenario 4: Simulated application restart reloads persisted settings cleanly
+    apply_theme_preference(ThemePreference::Dark); // reset global display to prove startup load applies Light!
+    let restart_report = load_config_from_dir(&cfg_dir);
+    assert_eq!(restart_report.status, ConfigLoadStatus::LoadedClean);
+    let shell_restarted = BanyuxShell::new_with_load_report(restart_report, Some(cfg_dir.clone()));
+    assert_eq!(current_resolved_theme(), ResolvedTheme::Light);
+    assert_eq!(shell_restarted.live_config().refresh.dashboard_secs, 6);
+    assert_eq!(shell_restarted.live_config().refresh.device_health_secs, 9);
+    assert_eq!(shell_restarted.live_config().refresh.task_manager_secs, 11);
+    assert_eq!(
+        shell_restarted.live_config().refresh.network_monitor_secs,
+        5
+    );
+    assert_eq!(shell_restarted.live_config().theme, ThemePreference::Light);
+
+    // I1: Failed `Reset to Defaults` (read-only dir) must fail atomically without flipping live theme or wiping draft!
+    shell_restarted.navigate_to(PageId::Settings);
+    let st_restarted = shell_restarted.settings_page().unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        st_restarted.set_dashboard_interval_for_test(14);
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        st_restarted.trigger_reset_defaults_for_test();
+        assert_eq!(st_restarted.status_badge_text(), "Save Error");
+        assert_eq!(
+            current_resolved_theme(),
+            ResolvedTheme::Light,
+            "I1: failed Reset to Defaults must not prematurely switch live theme to Dark"
+        );
+        assert_eq!(
+            st_restarted.draft_config().refresh.dashboard_secs,
+            14,
+            "I1: failed Reset to Defaults must preserve user's unsaved draft"
+        );
+        assert_eq!(shell_restarted.live_config().refresh.dashboard_secs, 6);
+        assert!(st_restarted.is_discard_enabled());
+        assert!(st_restarted.is_save_enabled());
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Reset to Defaults restores Dark + 4s/4s/5s/2s and persists immediately when writable
+    st_restarted.trigger_reset_defaults_for_test();
+    assert_eq!(st_restarted.status_badge_text(), "Defaults Restored");
+    assert_eq!(shell_restarted.saved_config(), AppConfig::default());
+    assert_eq!(current_resolved_theme(), ResolvedTheme::Dark);
+    shell_restarted.shutdown();
+    drop(st_restarted);
+    drop(shell_restarted);
+    while ctx.iteration(false) {}
+
+    // Scenario 5 + 10: Malformed configuration -> safe defaults + visible notice + 1280x720 height fit + .bak on save
+    std::fs::write(
+        cfg_dir.join("settings.conf"),
+        b"\x00\xFFcorrupt_binary_payload\n",
+    )
+    .unwrap();
+    let corrupt_report = load_config_from_dir(&cfg_dir);
+    assert_eq!(corrupt_report.status, ConfigLoadStatus::RecoveredDefaults);
+    let shell_corrupt = BanyuxShell::new_with_load_report(corrupt_report, Some(cfg_dir.clone()));
+    let win_720 = gtk4::Window::builder()
+        .default_width(1280)
+        .default_height(720)
+        .child(shell_corrupt.widget())
+        .build();
+    win_720.present();
+    shell_corrupt.navigate_to(PageId::Settings);
+    for _ in 0..10 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    let st_corrupt = shell_corrupt.settings_page().unwrap();
+    assert!(st_corrupt.is_startup_notice_visible());
+    assert!(
+        st_corrupt.is_save_enabled(),
+        "Recovery state allows immediate Save & Apply to write clean config and .bak"
+    );
+    assert!(
+        win_720.height() <= 720,
+        "SettingsPage with recovery banner must fit within 1280x720 without vertical overflow (got {})",
+        win_720.height()
+    );
+
+    // Scenario 7 + 10: Live theme switching across Dark -> Light -> System -> Dark while 1280x720 window & all 9 routes are visited
+    for pref in [
+        ThemePreference::Light,
+        ThemePreference::System,
+        ThemePreference::Dark,
+    ] {
+        st_corrupt.select_theme_for_test(pref);
+        for _ in 0..4 {
+            if !ctx.iteration(false) {
+                break;
+            }
+        }
+    }
+    for route in PageId::ALL_NAV {
+        shell_corrupt.navigate_to(route);
+        for _ in 0..4 {
+            if !ctx.iteration(false) {
+                break;
+            }
+        }
+        if !matches!(
+            route,
+            PageId::Dashboard | PageId::DeviceHealth | PageId::TaskManager | PageId::NetworkMonitor
+        ) {
+            assert_eq!(
+                shell_corrupt.active_timer_count(),
+                0,
+                "Event-driven route {route:?} must maintain 0 periodic timers"
+            );
+        }
+    }
+    let sm_wait = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < sm_wait && shell_corrupt.is_startup_worker_spawned() {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let sc_wait = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < sc_wait && shell_corrupt.is_system_care_worker_spawned() {
+        while ctx.iteration(false) {}
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Saving from corrupt recovery writes settings.conf.bak before replacing settings.conf
+    shell_corrupt.navigate_to(PageId::Settings);
+    st_corrupt.trigger_save_for_test();
+    assert!(cfg_dir.join("settings.conf.bak").is_file());
+    assert!(!st_corrupt.is_startup_notice_visible());
+
+    // Read-only directory save failure keeps runtime stable and shows Save Error without modifying saved_config
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        st_corrupt.set_dashboard_interval_for_test(14);
+        st_corrupt.trigger_save_for_test();
+        assert_eq!(st_corrupt.status_badge_text(), "Save Error");
+        assert!(st_corrupt.is_save_enabled());
+        assert_eq!(
+            shell_corrupt.saved_config().refresh.dashboard_secs,
+            4,
+            "Failed disk save must not mutate saved_config or active runtime intervals"
+        );
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    win_720.close();
+    shell_corrupt.shutdown();
+    drop(st_corrupt);
+    drop(shell_corrupt);
+    while ctx.iteration(false) {}
+
+    // Scenario 6: Invalid config values (0, 999, 9) + programmatic 0s intervals sanitized safely without panicking
+    std::fs::write(
+        cfg_dir.join("settings.conf"),
+        "schema_version = 1\ntheme = light\ndashboard_secs = 0\ndevice_health_secs = 999\ntask_manager_secs = 7\nnetwork_monitor_secs = 9\n",
+    )
+    .unwrap();
+    let partial_report = load_config_from_dir(&cfg_dir);
+    assert_eq!(partial_report.status, ConfigLoadStatus::LoadedWithWarnings);
+    assert_eq!(partial_report.config.theme, ThemePreference::Light);
+    assert_eq!(partial_report.config.refresh.task_manager_secs, 7);
+    assert_eq!(partial_report.config.refresh.dashboard_secs, 4);
+    assert_eq!(partial_report.config.refresh.device_health_secs, 4);
+    assert_eq!(partial_report.config.refresh.network_monitor_secs, 2);
+
+    let zero_prog_shell = BanyuxShell::new(AppConfig {
+        theme: ThemePreference::Dark,
+        refresh: RefreshIntervals {
+            dashboard_secs: 0,
+            device_health_secs: 0,
+            task_manager_secs: 0,
+            network_monitor_secs: 0,
+        },
+        thresholds: Default::default(),
+    });
+    assert_eq!(zero_prog_shell.live_config().refresh.dashboard_secs, 4);
+    assert_eq!(
+        zero_prog_shell.live_config().refresh.network_monitor_secs,
+        2
+    );
+    zero_prog_shell.shutdown();
+    drop(zero_prog_shell);
+    apply_theme_preference(ThemePreference::Dark);
+
+    // M2 + M3 + M5: Startup warnings without .bak retain Recovery Notice on Discard, set status tooltip, & ThemeListenerGuard cleans up
+    let symlink_target = sb.join("outside.conf");
+    std::fs::write(&symlink_target, b"schema_version = 1\n").unwrap();
+    let _ = std::fs::remove_file(cfg_dir.join("settings.conf"));
+    std::os::unix::fs::symlink(&symlink_target, cfg_dir.join("settings.conf")).unwrap();
+    let sym_report = load_config_from_dir(&cfg_dir);
+    assert_eq!(sym_report.status, ConfigLoadStatus::RecoveredDefaults);
+    assert!(!sym_report.preserve_existing_on_next_save);
+    let shell_sym = BanyuxShell::new_with_load_report(sym_report, Some(cfg_dir.clone()));
+    shell_sym.navigate_to(PageId::Settings);
+    let st_sym = shell_sym.settings_page().unwrap();
+    assert_eq!(st_sym.status_badge_text(), "Recovery Notice");
+    assert!(st_sym.status_message_tooltip_for_test().is_some());
+    st_sym.set_dashboard_interval_for_test(9);
+    assert_eq!(st_sym.status_badge_text(), "Unsaved");
+    st_sym.trigger_discard_for_test();
+    assert_eq!(
+        st_sym.status_badge_text(),
+        "Recovery Notice",
+        "M2: discarding draft edits when startup_warnings exist must restore Recovery Notice badge"
+    );
+    let listener_hits = Rc::new(Cell::new(0usize));
+    let lh_c = listener_hits.clone();
+    let tg = register_theme_listener(Rc::new(move |_| lh_c.set(lh_c.get() + 1)));
+    apply_theme_preference(ThemePreference::Light);
+    assert_eq!(listener_hits.get(), 1);
+    drop(tg);
+    apply_theme_preference(ThemePreference::Dark);
+    assert_eq!(
+        listener_hits.get(),
+        1,
+        "Dropped ThemeListenerGuard must stop receiving callbacks"
+    );
+    shell_sym.shutdown();
+    drop(st_sym);
+    drop(shell_sym);
+    let _ = std::fs::remove_file(cfg_dir.join("settings.conf"));
+
+    // Static production zero-unwrap / zero-expect audit across all 11 Stage 9 source files
+    for rel in [
+        "src/config.rs",
+        "src/app.rs",
+        "src/ui/mod.rs",
+        "src/ui/theme.rs",
+        "src/ui/icons.rs",
+        "src/ui/pages/settings.rs",
+        "src/ui/pages/network_monitor.rs",
+        "src/ui/window.rs",
+        "src/system/mod.rs",
+        "src/system/advisories.rs",
+        "src/utils/format.rs",
+    ] {
+        let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let src = std::fs::read_to_string(&full).expect("read Stage 9 source");
+        let prod_part = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        assert!(
+            !prod_part.contains(".unwrap(") && !prod_part.contains(".expect("),
+            "Production code in {rel} must contain zero .unwrap() or .expect() calls"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&sb);
 }

@@ -5,6 +5,7 @@ pub mod components;
 pub mod icons;
 pub mod pages;
 pub mod sidebar;
+pub mod theme;
 pub mod window;
 
 use crate::ui::icons::IconName;
@@ -130,5 +131,63 @@ mod tests {
             assert!(!rendered.contains("currentColor"));
             assert!(rendered.contains("#38BDF8"));
         }
+    }
+
+    #[test]
+    fn theme_resolution_and_light_icon_hex_palette_behave_deterministically() {
+        use crate::ui::icons::render_svg_markup_for_theme;
+        use crate::ui::theme::{
+            resolve_theme_from_system_values, resolve_theme_from_system_values_with_hint,
+            ResolvedTheme,
+        };
+
+        assert_eq!(
+            resolve_theme_from_system_values(Some("prefer-dark"), Some("Yaru"), None),
+            ResolvedTheme::Dark
+        );
+        assert_eq!(
+            resolve_theme_from_system_values_with_hint(
+                Some("default"),
+                Some("Adwaita"),
+                None,
+                Some(true)
+            ),
+            ResolvedTheme::Dark,
+            "M4: non-GNOME desktop dark hint from GtkSettings/portal is honored when schema keys are default"
+        );
+        assert_eq!(
+            resolve_theme_from_system_values(Some("prefer-light"), Some("Yaru-dark"), None),
+            ResolvedTheme::Light
+        );
+        assert_eq!(
+            resolve_theme_from_system_values(Some("default"), Some("Yaru-dark"), None),
+            ResolvedTheme::Dark
+        );
+        assert_eq!(
+            resolve_theme_from_system_values(Some("default"), Some("Yaru"), Some("Adwaita:dark")),
+            ResolvedTheme::Dark
+        );
+        assert_eq!(
+            resolve_theme_from_system_values(Some("default"), Some("Yaru"), None),
+            ResolvedTheme::Light
+        );
+        assert_eq!(
+            resolve_theme_from_system_values(None, None, None),
+            ResolvedTheme::Dark,
+            "missing desktop schema defaults safely to BANYUX Dark"
+        );
+
+        let dark_refresh = render_svg_markup_for_theme(
+            IconName::Refresh,
+            IconTone::OnSurface,
+            ResolvedTheme::Dark,
+        );
+        let light_refresh = render_svg_markup_for_theme(
+            IconName::Refresh,
+            IconTone::OnSurface,
+            ResolvedTheme::Light,
+        );
+        assert!(dark_refresh.contains("#F9FAFB"));
+        assert!(light_refresh.contains("#0F172A"));
     }
 }

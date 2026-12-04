@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
-use crate::config::{AppConfig, HealthThresholds, APP_NAME, CPU_WARMUP_MS};
+use crate::config::{
+    config_file_path, normalize_network_interval_secs, resolve_config_dir, save_config,
+    save_config_to_dir, AppConfig, ConfigLoadReport, ConfigLoadStatus, APP_NAME, CPU_WARMUP_MS,
+};
 use crate::system::backup_recovery::{
     BackupJobCompletion, BackupProgressPhase, BackupRecoveryWorker, BackupWorkerEvent,
     RestoreConflictPolicy,
@@ -20,21 +23,22 @@ use crate::ui::pages::{
     dashboard::DashboardPage,
     device_health::DeviceHealthPage,
     network_monitor::NetworkMonitorPage,
-    settings,
+    settings::{SettingsPage, SettingsPageCallbacks},
     startup_manager::StartupManagerPage,
     storage_analyzer::StorageAnalyzerPage,
     system_care::SystemCarePage,
     task_manager::TaskManagerPage,
 };
 use crate::ui::sidebar::SidebarView;
-use crate::ui::{load_css_provider, PageId};
+use crate::ui::theme::{apply_theme_preference, current_resolved_theme, register_theme_listener};
+use crate::ui::PageId;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
-use std::sync::Once;
 use std::time::Duration;
 
 #[derive(Default)]
@@ -51,6 +55,13 @@ impl ActiveTimers {
         if let Some(id) = self.periodic.take() {
             id.remove();
         }
+    }
+
+    fn replace_periodic(&mut self, id: glib::SourceId) {
+        if let Some(old) = self.periodic.take() {
+            old.remove();
+        }
+        self.periodic = Some(id);
     }
 
     fn count(&self) -> usize {
@@ -71,7 +82,10 @@ struct NetControlState {
 
 struct LazyPageRegistry {
     host: HostSummary,
-    thresholds: HealthThresholds,
+    config: Rc<RefCell<AppConfig>>,
+    disk_saved_config: Rc<RefCell<AppConfig>>,
+    startup_report: Rc<RefCell<ConfigLoadReport>>,
+    config_dir_override: Option<PathBuf>,
     collector: Rc<RefCell<DashboardCollector>>,
     proc_worker: Rc<ProcessRefreshWorker>,
     storage_worker: Rc<StorageScanWorker>,
@@ -82,6 +96,7 @@ struct LazyPageRegistry {
     net_ctrl: Rc<RefCell<NetControlState>>,
     timers_weak: Weak<RefCell<ActiveTimers>>,
     stack_weak: glib::WeakRef<gtk4::Stack>,
+    dashboard: Rc<RefCell<Option<DashboardPage>>>,
     device_health: Rc<RefCell<Option<DeviceHealthPage>>>,
     task_manager: Rc<RefCell<Option<TaskManagerPage>>>,
     storage_analyzer: Rc<RefCell<Option<StorageAnalyzerPage>>>,
@@ -89,6 +104,7 @@ struct LazyPageRegistry {
     startup_manager: Rc<RefCell<Option<StartupManagerPage>>>,
     system_care: Rc<RefCell<Option<SystemCarePage>>>,
     backup_recovery: Rc<RefCell<Option<BackupRecoveryPage>>>,
+    settings: Rc<RefCell<Option<SettingsPage>>>,
     containers: HashMap<PageId, gtk4::Box>,
     built: HashMap<PageId, bool>,
 }
@@ -107,10 +123,10 @@ impl LazyPageRegistry {
             PageId::DeviceHealth => {
                 let col = self.collector.clone();
                 let dh_weak = Rc::downgrade(&self.device_health);
-                let thresholds = self.thresholds;
+                let cfg_weak = Rc::downgrade(&self.config);
                 let on_refresh: Rc<dyn Fn()> = Rc::new(move || {
-                    if let Some(dh_rc) = dh_weak.upgrade() {
-                        refresh_device_health_once(&col, &dh_rc, &thresholds);
+                    if let (Some(dh_rc), Some(cfg_rc)) = (dh_weak.upgrade(), cfg_weak.upgrade()) {
+                        refresh_device_health_once(&col, &dh_rc, &cfg_rc);
                     }
                 });
                 let dh_page = DeviceHealthPage::new(&self.host, on_refresh);
@@ -184,7 +200,7 @@ impl LazyPageRegistry {
                 });
 
                 let sa_page = StorageAnalyzerPage::new(
-                    self.thresholds,
+                    self.config.borrow().thresholds,
                     on_refresh_vols,
                     on_start_scan,
                     on_cancel_scan,
@@ -268,17 +284,29 @@ impl LazyPageRegistry {
                 let wk_iv = Rc::downgrade(&self.net_worker);
                 let nm_iv = Rc::downgrade(&self.network_monitor);
                 let ctrl_iv = Rc::downgrade(&self.net_ctrl);
+                let cfg_iv = Rc::downgrade(&self.config);
+                let st_iv = Rc::downgrade(&self.settings);
                 let timers_iv = self.timers_weak.clone();
                 let stack_iv = self.stack_weak.clone();
                 let on_change_iv: Rc<dyn Fn(u32)> = Rc::new(move |secs| {
+                    let clamped = normalize_network_interval_secs(secs);
                     let Some(ctrl_rc) = ctrl_iv.upgrade() else {
                         return;
                     };
                     let is_live = {
                         let mut c = ctrl_rc.borrow_mut();
-                        c.interval_secs = secs;
+                        c.interval_secs = clamped;
                         c.live_enabled
                     };
+                    if let Some(cfg_rc) = cfg_iv.upgrade() {
+                        cfg_rc.borrow_mut().refresh.network_monitor_secs = clamped;
+                    }
+                    if let Some(st_rc) = st_iv.upgrade() {
+                        let maybe_st = st_rc.borrow().clone();
+                        if let Some(st_page) = maybe_st {
+                            st_page.sync_external_network_interval(clamped);
+                        }
+                    }
                     let on_net_page = stack_iv
                         .upgrade()
                         .and_then(|s| s.visible_child_name())
@@ -288,7 +316,7 @@ impl LazyPageRegistry {
                         if let (Some(timers_rc), Some(worker), Some(nm_rc)) =
                             (timers_iv.upgrade(), wk_iv.upgrade(), nm_iv.upgrade())
                         {
-                            reschedule_network_monitoring(&timers_rc, &worker, &nm_rc, secs);
+                            reschedule_network_monitoring(&timers_rc, &worker, &nm_rc, clamped);
                         }
                     }
                 });
@@ -575,10 +603,200 @@ impl LazyPageRegistry {
                 slot_box.append(br_page.widget());
                 *self.backup_recovery.borrow_mut() = Some(br_page);
             }
-            PageId::Settings => slot_box.append(&settings::build_page()),
+            PageId::Settings => {
+                let cfg_path_display = self
+                    .config_dir_override
+                    .as_deref()
+                    .map(config_file_path)
+                    .or_else(|| resolve_config_dir().map(|d| config_file_path(&d)))
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "~/.config/banyux-control-center/settings.conf".to_string());
+
+                let on_preview_theme = Rc::new(apply_theme_preference);
+
+                let cfg_save = Rc::downgrade(&self.config);
+                let saved_save = Rc::downgrade(&self.disk_saved_config);
+                let report_save = Rc::downgrade(&self.startup_report);
+                let dir_override_save = self.config_dir_override.clone();
+                let timers_save = self.timers_weak.clone();
+                let stack_save = self.stack_weak.clone();
+                let col_save = Rc::downgrade(&self.collector);
+                let proc_save = Rc::downgrade(&self.proc_worker);
+                let net_wk_save = Rc::downgrade(&self.net_worker);
+                let net_ctrl_save = Rc::downgrade(&self.net_ctrl);
+                let dash_save = Rc::downgrade(&self.dashboard);
+                let dh_save = Rc::downgrade(&self.device_health);
+                let tm_save = Rc::downgrade(&self.task_manager);
+                let nm_save = Rc::downgrade(&self.network_monitor);
+
+                let runtime_ctx_save = RuntimeApplyWeakCtx {
+                    config: cfg_save,
+                    timers: timers_save,
+                    stack: stack_save,
+                    collector: col_save,
+                    proc_worker: proc_save,
+                    net_worker: net_wk_save,
+                    net_ctrl: net_ctrl_save,
+                    dashboard: dash_save,
+                    device_health: dh_save,
+                    task_manager: tm_save,
+                    network_monitor: nm_save,
+                };
+                let runtime_ctx_discard = runtime_ctx_save.clone();
+
+                let on_apply_and_save: Rc<dyn Fn(AppConfig, bool) -> Result<PathBuf, String>> =
+                    Rc::new(move |validated, preserve_bak| {
+                        let save_res = match &dir_override_save {
+                            Some(dir) => save_config_to_dir(&validated, dir, preserve_bak),
+                            None => save_config(&validated, preserve_bak),
+                        };
+                        let saved_path = save_res.map_err(|e| e.to_string())?;
+
+                        if let Some(saved_rc) = saved_save.upgrade() {
+                            *saved_rc.borrow_mut() = validated.clone();
+                        }
+                        if let Some(rep_rc) = report_save.upgrade() {
+                            let mut rep = rep_rc.borrow_mut();
+                            rep.config = validated.clone();
+                            rep.status = ConfigLoadStatus::LoadedClean;
+                            rep.warnings.clear();
+                            rep.preserve_existing_on_next_save = false;
+                        }
+                        apply_runtime_config_weak(&runtime_ctx_save, &validated);
+                        Ok(saved_path)
+                    });
+
+                let on_discard_to_saved: Rc<dyn Fn(AppConfig)> = Rc::new(move |saved_cfg| {
+                    apply_runtime_config_weak(&runtime_ctx_discard, &saved_cfg);
+                });
+
+                let st_page = SettingsPage::new(
+                    self.startup_report.borrow().clone(),
+                    self.disk_saved_config.borrow().clone(),
+                    self.config.borrow().clone(),
+                    cfg_path_display,
+                    current_resolved_theme(),
+                    SettingsPageCallbacks {
+                        on_preview_theme,
+                        on_apply_and_save,
+                        on_discard_to_saved,
+                    },
+                );
+                slot_box.append(st_page.widget());
+                *self.settings.borrow_mut() = Some(st_page);
+            }
         }
 
         self.built.insert(page, true);
+    }
+}
+
+#[derive(Clone)]
+struct RuntimeApplyWeakCtx {
+    config: Weak<RefCell<AppConfig>>,
+    timers: Weak<RefCell<ActiveTimers>>,
+    stack: glib::WeakRef<gtk4::Stack>,
+    collector: Weak<RefCell<DashboardCollector>>,
+    proc_worker: Weak<ProcessRefreshWorker>,
+    net_worker: Weak<NetworkMonitorWorker>,
+    net_ctrl: Weak<RefCell<NetControlState>>,
+    dashboard: Weak<RefCell<Option<DashboardPage>>>,
+    device_health: Weak<RefCell<Option<DeviceHealthPage>>>,
+    task_manager: Weak<RefCell<Option<TaskManagerPage>>>,
+    network_monitor: Weak<RefCell<Option<NetworkMonitorPage>>>,
+}
+
+fn apply_runtime_config_weak(ctx: &RuntimeApplyWeakCtx, next_raw: &AppConfig) {
+    let (next, _) = next_raw.sanitized();
+    apply_theme_preference(next.theme);
+
+    let Some(cfg_rc) = ctx.config.upgrade() else {
+        return;
+    };
+    let prev = {
+        let mut g = cfg_rc.borrow_mut();
+        let old = g.clone();
+        *g = next.clone();
+        old
+    };
+
+    let mut net_is_live = false;
+    if let Some(ctrl_rc) = ctx.net_ctrl.upgrade() {
+        let mut c = ctrl_rc.borrow_mut();
+        c.interval_secs = next.refresh.network_monitor_secs;
+        net_is_live = c.live_enabled;
+    }
+    if let Some(nm_rc) = ctx.network_monitor.upgrade() {
+        if let Some(page) = nm_rc.borrow().as_ref() {
+            page.sync_interval_secs_ui(next.refresh.network_monitor_secs);
+        }
+    }
+
+    let active_page = ctx
+        .stack
+        .upgrade()
+        .and_then(|s| s.visible_child_name())
+        .and_then(|n| PageId::from_stack_name(&n));
+    let Some(timers_rc) = ctx.timers.upgrade() else {
+        return;
+    };
+
+    match active_page {
+        Some(PageId::Dashboard)
+            if prev.refresh.dashboard_secs != next.refresh.dashboard_secs
+                || prev.thresholds != next.thresholds =>
+        {
+            if let (Some(col), Some(dash)) = (ctx.collector.upgrade(), ctx.dashboard.upgrade()) {
+                reschedule_dashboard_periodic(
+                    &timers_rc,
+                    &col,
+                    &dash,
+                    &cfg_rc,
+                    next.refresh.dashboard_secs,
+                );
+            }
+        }
+        Some(PageId::DeviceHealth)
+            if prev.refresh.device_health_secs != next.refresh.device_health_secs
+                || prev.thresholds != next.thresholds =>
+        {
+            if let (Some(col), Some(dh)) = (ctx.collector.upgrade(), ctx.device_health.upgrade()) {
+                reschedule_device_health_periodic(
+                    &timers_rc,
+                    &col,
+                    &dh,
+                    &cfg_rc,
+                    next.refresh.device_health_secs,
+                );
+            }
+        }
+        Some(PageId::TaskManager)
+            if prev.refresh.task_manager_secs != next.refresh.task_manager_secs =>
+        {
+            if let (Some(wk), Some(tm)) = (ctx.proc_worker.upgrade(), ctx.task_manager.upgrade()) {
+                reschedule_task_manager_periodic(
+                    &timers_rc,
+                    &wk,
+                    &tm,
+                    next.refresh.task_manager_secs,
+                );
+            }
+        }
+        Some(PageId::NetworkMonitor)
+            if net_is_live
+                && prev.refresh.network_monitor_secs != next.refresh.network_monitor_secs =>
+        {
+            if let (Some(wk), Some(nm)) = (ctx.net_worker.upgrade(), ctx.network_monitor.upgrade())
+            {
+                reschedule_network_monitoring(
+                    &timers_rc,
+                    &wk,
+                    &nm,
+                    next.refresh.network_monitor_secs,
+                );
+            }
+        }
+        _ => {}
     }
 }
 
@@ -587,6 +805,8 @@ pub struct BanyuxShell {
     root: gtk4::Box,
     stack: gtk4::Stack,
     sidebar: SidebarView,
+    config: Rc<RefCell<AppConfig>>,
+    disk_saved_config: Rc<RefCell<AppConfig>>,
     timers: Rc<RefCell<ActiveTimers>>,
     proc_worker: Rc<ProcessRefreshWorker>,
     storage_worker: Rc<StorageScanWorker>,
@@ -600,14 +820,42 @@ pub struct BanyuxShell {
     startup_manager_slot: Rc<RefCell<Option<StartupManagerPage>>>,
     system_care_slot: Rc<RefCell<Option<SystemCarePage>>>,
     backup_recovery_slot: Rc<RefCell<Option<BackupRecoveryPage>>>,
+    settings_slot: Rc<RefCell<Option<SettingsPage>>>,
 }
 
 impl BanyuxShell {
     pub fn new(config: AppConfig) -> Self {
+        let (clean_cfg, _) = config.sanitized();
+        let report = ConfigLoadReport {
+            config: clean_cfg,
+            status: ConfigLoadStatus::LoadedClean,
+            warnings: Vec::new(),
+            preserve_existing_on_next_save: false,
+        };
+        Self::new_with_load_report(report, None)
+    }
+
+    pub fn new_with_load_report(
+        mut report: ConfigLoadReport,
+        config_dir_override: Option<PathBuf>,
+    ) -> Self {
+        let (clean_cfg, extra_notes) = report.config.sanitized();
+        report.config = clean_cfg.clone();
+        if !extra_notes.is_empty() && report.warnings.is_empty() {
+            report.warnings = extra_notes;
+            if report.status == ConfigLoadStatus::LoadedClean {
+                report.status = ConfigLoadStatus::LoadedWithWarnings;
+            }
+        }
+
+        apply_theme_preference(clean_cfg.theme);
+
         let host = collect_host_summary();
         let collector = Rc::new(RefCell::new(DashboardCollector::new()));
         let timers = Rc::new(RefCell::new(ActiveTimers::default()));
-        let thresholds = config.thresholds;
+        let config_rc = Rc::new(RefCell::new(clean_cfg.clone()));
+        let disk_saved_rc = Rc::new(RefCell::new(clean_cfg.clone()));
+        let startup_report_rc = Rc::new(RefCell::new(report));
 
         let stack = gtk4::Stack::new();
         stack.set_vhomogeneous(false);
@@ -643,9 +891,26 @@ impl BanyuxShell {
         let system_care_slot: Rc<RefCell<Option<SystemCarePage>>> = Rc::new(RefCell::new(None));
         let backup_recovery_slot: Rc<RefCell<Option<BackupRecoveryPage>>> =
             Rc::new(RefCell::new(None));
+        let settings_slot: Rc<RefCell<Option<SettingsPage>>> = Rc::new(RefCell::new(None));
         let net_ctrl = Rc::new(RefCell::new(NetControlState {
             live_enabled: true,
-            interval_secs: config.refresh.network_monitor_secs.max(1),
+            interval_secs: clean_cfg.refresh.network_monitor_secs.max(1),
+        }));
+
+        let nm_for_theme = Rc::downgrade(&network_monitor_slot);
+        let st_for_theme = Rc::downgrade(&settings_slot);
+        let theme_guard = register_theme_listener(Rc::new(move |resolved| {
+            if let Some(nm_rc) = nm_for_theme.upgrade() {
+                if let Some(nm_page) = nm_rc.borrow().as_ref() {
+                    nm_page.queue_chart_redraw();
+                }
+            }
+            if let Some(st_rc) = st_for_theme.upgrade() {
+                let maybe_st = st_rc.borrow().clone();
+                if let Some(st_page) = maybe_st {
+                    st_page.sync_resolved_theme_badge(resolved);
+                }
+            }
         }));
 
         // Non-blocking Task Manager worker marshaling snapshots onto GTK main thread
@@ -732,9 +997,12 @@ impl BanyuxShell {
 
         let collector_dash_manual = collector.clone();
         let dash_manual = Rc::downgrade(&dashboard_slot);
+        let cfg_dash_manual = Rc::downgrade(&config_rc);
         let on_dash_manual_refresh: Rc<dyn Fn()> = Rc::new(move || {
-            if let Some(dash_rc) = dash_manual.upgrade() {
-                refresh_dashboard_once(&collector_dash_manual, &dash_rc);
+            if let (Some(dash_rc), Some(cfg_rc)) =
+                (dash_manual.upgrade(), cfg_dash_manual.upgrade())
+            {
+                refresh_dashboard_once(&collector_dash_manual, &dash_rc, &cfg_rc);
             }
         });
 
@@ -763,7 +1031,10 @@ impl BanyuxShell {
 
         let registry = Rc::new(RefCell::new(LazyPageRegistry {
             host,
-            thresholds,
+            config: config_rc.clone(),
+            disk_saved_config: disk_saved_rc.clone(),
+            startup_report: startup_report_rc,
+            config_dir_override,
             collector: collector.clone(),
             proc_worker: proc_worker.clone(),
             storage_worker: storage_worker.clone(),
@@ -774,6 +1045,7 @@ impl BanyuxShell {
             net_ctrl: net_ctrl.clone(),
             timers_weak: Rc::downgrade(&timers),
             stack_weak: stack.downgrade(),
+            dashboard: dashboard_slot.clone(),
             device_health: device_health_slot.clone(),
             task_manager: task_manager_slot.clone(),
             storage_analyzer: storage_analyzer_slot.clone(),
@@ -781,6 +1053,7 @@ impl BanyuxShell {
             startup_manager: startup_manager_slot.clone(),
             system_care: system_care_slot.clone(),
             backup_recovery: backup_recovery_slot.clone(),
+            settings: settings_slot.clone(),
             containers,
             built,
         }));
@@ -802,6 +1075,7 @@ impl BanyuxShell {
         let sidebar_for_notify = sidebar.clone();
         let timers_weak = Rc::downgrade(&timers);
         let reg_for_notify = registry;
+        let config_for_notify = config_rc.clone();
         let collector_for_notify = collector.clone();
         let worker_for_notify = proc_worker.clone();
         let storage_worker_for_notify = storage_worker.clone();
@@ -818,18 +1092,17 @@ impl BanyuxShell {
         let sm_for_notify = startup_manager_slot.clone();
         let sc_for_notify = system_care_slot.clone();
         let br_for_notify = backup_recovery_slot.clone();
-        let dashboard_interval = config.refresh.dashboard_secs.max(1);
-        let device_health_interval = config.refresh.device_health_secs.max(1);
-        let task_manager_interval = config.refresh.task_manager_secs.max(1);
+        let init_dashboard_interval = clean_cfg.refresh.dashboard_secs.max(1);
 
         stack.connect_visible_child_name_notify(move |stk| {
-            let _keep_drain_registration = (
+            let _keep_registrations = (
                 &drain_id,
                 &sa_drain_id,
                 &nm_drain_id,
                 &sm_drain_id,
                 &sc_drain_id,
                 &br_drain_id,
+                &theme_guard,
             );
             let Some(timers_rc) = timers_weak.upgrade() else {
                 return;
@@ -886,25 +1159,27 @@ impl BanyuxShell {
                 }
             }
 
+            let cur_refresh = config_for_notify.borrow().refresh;
             match active {
                 PageId::Dashboard => activate_dashboard_monitoring(
                     &timers_rc,
                     &collector_for_notify,
                     &dash_for_notify,
-                    dashboard_interval,
+                    &config_for_notify,
+                    cur_refresh.dashboard_secs.max(1),
                 ),
                 PageId::DeviceHealth => activate_device_health_monitoring(
                     &timers_rc,
                     &collector_for_notify,
                     &dh_for_notify,
-                    device_health_interval,
-                    thresholds,
+                    &config_for_notify,
+                    cur_refresh.device_health_secs.max(1),
                 ),
                 PageId::TaskManager => activate_task_manager_monitoring(
                     &timers_rc,
                     &worker_for_notify,
                     &tm_for_notify,
-                    task_manager_interval,
+                    cur_refresh.task_manager_secs.max(1),
                 ),
                 PageId::StorageAnalyzer => {
                     // Refresh volume overview via lightweight statvfs only; never auto-start a filesystem scan.
@@ -913,7 +1188,7 @@ impl BanyuxShell {
                 PageId::NetworkMonitor => {
                     let (live, iv) = {
                         let c = net_ctrl_for_notify.borrow();
-                        (c.live_enabled, c.interval_secs)
+                        (c.live_enabled, c.interval_secs.max(1))
                     };
                     if live {
                         activate_network_monitoring(
@@ -964,13 +1239,21 @@ impl BanyuxShell {
 
         stack.set_visible_child_name(PageId::Dashboard.stack_name());
         if timers.borrow().count() == 0 {
-            activate_dashboard_monitoring(&timers, &collector, &dashboard_slot, dashboard_interval);
+            activate_dashboard_monitoring(
+                &timers,
+                &collector,
+                &dashboard_slot,
+                &config_rc,
+                init_dashboard_interval,
+            );
         }
 
         Self {
             root,
             stack,
             sidebar,
+            config: config_rc,
+            disk_saved_config: disk_saved_rc,
             timers,
             proc_worker,
             storage_worker,
@@ -984,11 +1267,28 @@ impl BanyuxShell {
             startup_manager_slot,
             system_care_slot,
             backup_recovery_slot,
+            settings_slot,
         }
     }
 
     pub fn widget(&self) -> &gtk4::Box {
         &self.root
+    }
+
+    pub fn live_config(&self) -> AppConfig {
+        self.config.borrow().clone()
+    }
+
+    pub fn saved_config(&self) -> AppConfig {
+        self.disk_saved_config.borrow().clone()
+    }
+
+    pub fn settings_page(&self) -> Option<SettingsPage> {
+        self.settings_slot.borrow().clone()
+    }
+
+    pub fn network_monitor_page(&self) -> Option<NetworkMonitorPage> {
+        self.network_monitor_slot.borrow().clone()
     }
 
     pub fn navigate_to(&self, page: PageId) {
@@ -1110,18 +1410,19 @@ impl BanyuxShell {
     }
 
     pub fn set_network_interval_secs(&self, secs: u32) {
-        let clamped = match secs {
-            1 => 1,
-            5 => 5,
-            _ => 2,
-        };
+        let clamped = normalize_network_interval_secs(secs);
         let is_live = {
             let mut c = self.net_ctrl.borrow_mut();
             c.interval_secs = clamped;
             c.live_enabled
         };
+        self.config.borrow_mut().refresh.network_monitor_secs = clamped;
         if let Some(page) = self.network_monitor_slot.borrow().as_ref() {
             page.sync_interval_secs_ui(clamped);
+        }
+        let maybe_st = self.settings_slot.borrow().clone();
+        if let Some(st_page) = maybe_st {
+            st_page.sync_external_network_interval(clamped);
         }
         if self.active_page() == PageId::NetworkMonitor && is_live {
             reschedule_network_monitoring(
@@ -1589,8 +1890,10 @@ fn dispatch_pending_worker_snapshots() {
 fn refresh_dashboard_once(
     collector: &Rc<RefCell<DashboardCollector>>,
     dashboard: &Rc<RefCell<Option<DashboardPage>>>,
+    config: &Rc<RefCell<AppConfig>>,
 ) {
-    let snap = collector.borrow_mut().collect();
+    let thresholds = config.borrow().thresholds;
+    let snap = collector.borrow_mut().collect_with_thresholds(&thresholds);
     if let Some(page) = dashboard.borrow_mut().as_mut() {
         page.apply_snapshot(&snap);
     }
@@ -1599,9 +1902,10 @@ fn refresh_dashboard_once(
 fn refresh_device_health_once(
     collector: &Rc<RefCell<DashboardCollector>>,
     device_health: &Rc<RefCell<Option<DeviceHealthPage>>>,
-    thresholds: &HealthThresholds,
+    config: &Rc<RefCell<AppConfig>>,
 ) {
-    let snap = collector.borrow_mut().collect_device_health(thresholds);
+    let thresholds = config.borrow().thresholds;
+    let snap = collector.borrow_mut().collect_device_health(&thresholds);
     if let Some(page) = device_health.borrow().as_ref() {
         page.apply_snapshot(&snap);
     }
@@ -1612,6 +1916,7 @@ fn schedule_page_timers(
     interval_secs: u32,
     tick: Rc<dyn Fn()>,
 ) {
+    let iv = interval_secs.max(1);
     timers.borrow_mut().stop_all();
     tick();
 
@@ -1624,7 +1929,7 @@ fn schedule_page_timers(
         tick_warmup();
     });
 
-    let periodic_id = glib::timeout_add_seconds_local(interval_secs, move || {
+    let periodic_id = glib::timeout_add_seconds_local(iv, move || {
         tick();
         glib::ControlFlow::Continue
     });
@@ -1638,41 +1943,84 @@ fn activate_dashboard_monitoring(
     timers: &Rc<RefCell<ActiveTimers>>,
     collector: &Rc<RefCell<DashboardCollector>>,
     dashboard: &Rc<RefCell<Option<DashboardPage>>>,
+    config: &Rc<RefCell<AppConfig>>,
     interval_secs: u32,
 ) {
     collector.borrow_mut().reset_baselines();
     let col = collector.clone();
     let dash = Rc::downgrade(dashboard);
+    let cfg = Rc::downgrade(config);
     schedule_page_timers(
         timers,
         interval_secs,
         Rc::new(move || {
-            if let Some(dash_rc) = dash.upgrade() {
-                refresh_dashboard_once(&col, &dash_rc);
+            if let (Some(dash_rc), Some(cfg_rc)) = (dash.upgrade(), cfg.upgrade()) {
+                refresh_dashboard_once(&col, &dash_rc, &cfg_rc);
             }
         }),
     );
+}
+
+fn reschedule_dashboard_periodic(
+    timers: &Rc<RefCell<ActiveTimers>>,
+    collector: &Rc<RefCell<DashboardCollector>>,
+    dashboard: &Rc<RefCell<Option<DashboardPage>>>,
+    config: &Rc<RefCell<AppConfig>>,
+    interval_secs: u32,
+) {
+    let iv = interval_secs.max(1);
+    let col = collector.clone();
+    let dash = Rc::downgrade(dashboard);
+    let cfg = Rc::downgrade(config);
+    let periodic_id = glib::timeout_add_seconds_local(iv, move || {
+        if let (Some(dash_rc), Some(cfg_rc)) = (dash.upgrade(), cfg.upgrade()) {
+            refresh_dashboard_once(&col, &dash_rc, &cfg_rc);
+        }
+        glib::ControlFlow::Continue
+    });
+    timers.borrow_mut().replace_periodic(periodic_id);
 }
 
 fn activate_device_health_monitoring(
     timers: &Rc<RefCell<ActiveTimers>>,
     collector: &Rc<RefCell<DashboardCollector>>,
     device_health: &Rc<RefCell<Option<DeviceHealthPage>>>,
+    config: &Rc<RefCell<AppConfig>>,
     interval_secs: u32,
-    thresholds: HealthThresholds,
 ) {
     collector.borrow_mut().reset_baselines();
     let col = collector.clone();
     let dh = Rc::downgrade(device_health);
+    let cfg = Rc::downgrade(config);
     schedule_page_timers(
         timers,
         interval_secs,
         Rc::new(move || {
-            if let Some(dh_rc) = dh.upgrade() {
-                refresh_device_health_once(&col, &dh_rc, &thresholds);
+            if let (Some(dh_rc), Some(cfg_rc)) = (dh.upgrade(), cfg.upgrade()) {
+                refresh_device_health_once(&col, &dh_rc, &cfg_rc);
             }
         }),
     );
+}
+
+fn reschedule_device_health_periodic(
+    timers: &Rc<RefCell<ActiveTimers>>,
+    collector: &Rc<RefCell<DashboardCollector>>,
+    device_health: &Rc<RefCell<Option<DeviceHealthPage>>>,
+    config: &Rc<RefCell<AppConfig>>,
+    interval_secs: u32,
+) {
+    let iv = interval_secs.max(1);
+    let col = collector.clone();
+    let dh = Rc::downgrade(device_health);
+    let cfg = Rc::downgrade(config);
+    let periodic_id = glib::timeout_add_seconds_local(iv, move || {
+        if let (Some(dh_rc), Some(cfg_rc)) = (dh.upgrade(), cfg.upgrade()) {
+            refresh_device_health_once(&col, &dh_rc, &cfg_rc);
+        }
+        glib::ControlFlow::Continue
+    });
+    timers.borrow_mut().replace_periodic(periodic_id);
 }
 
 fn activate_task_manager_monitoring(
@@ -1703,6 +2051,37 @@ fn activate_task_manager_monitoring(
             worker_rc.request_refresh(epoch);
         }),
     );
+}
+
+fn reschedule_task_manager_periodic(
+    timers: &Rc<RefCell<ActiveTimers>>,
+    worker: &Rc<ProcessRefreshWorker>,
+    task_manager: &Rc<RefCell<Option<TaskManagerPage>>>,
+    interval_secs: u32,
+) {
+    let iv = interval_secs.max(1);
+    let mut epoch = worker.active_epoch();
+    if epoch == 0 {
+        epoch = worker.activate_new_epoch();
+    }
+    let wk = Rc::downgrade(worker);
+    let tm = Rc::downgrade(task_manager);
+    let periodic_id = glib::timeout_add_seconds_local(iv, move || {
+        let Some(worker_rc) = wk.upgrade() else {
+            return glib::ControlFlow::Continue;
+        };
+        if worker_rc.active_epoch() != epoch {
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(tm_rc) = tm.upgrade() {
+            if let Some(page) = tm_rc.borrow().as_ref() {
+                page.set_refreshing(true);
+            }
+        }
+        worker_rc.request_refresh(epoch);
+        glib::ControlFlow::Continue
+    });
+    timers.borrow_mut().replace_periodic(periodic_id);
 }
 
 fn activate_network_monitoring(
@@ -1738,6 +2117,7 @@ fn schedule_network_for_epoch(
     interval_secs: u32,
     with_warmup: bool,
 ) {
+    let iv = interval_secs.max(1);
     let wk = Rc::downgrade(worker);
     let nm = Rc::downgrade(network_monitor);
     let tick: Rc<dyn Fn()> = Rc::new(move || {
@@ -1756,41 +2136,35 @@ fn schedule_network_for_epoch(
     });
 
     if with_warmup {
-        schedule_page_timers(timers, interval_secs, tick);
+        schedule_page_timers(timers, iv, tick);
     } else {
-        timers.borrow_mut().stop_all();
-        let periodic_id = glib::timeout_add_seconds_local(interval_secs, move || {
+        let periodic_id = glib::timeout_add_seconds_local(iv, move || {
             tick();
             glib::ControlFlow::Continue
         });
-        timers.borrow_mut().periodic = Some(periodic_id);
+        timers.borrow_mut().replace_periodic(periodic_id);
     }
-}
-
-static CSS_INSTALLED: Once = Once::new();
-
-fn ensure_display_stylesheet() {
-    CSS_INSTALLED.call_once(|| {
-        if let Some(settings) = gtk4::Settings::default() {
-            settings.set_gtk_application_prefer_dark_theme(true);
-        }
-        if let Some(display) = gdk::Display::default() {
-            let provider = load_css_provider();
-            gtk4::style_context_add_provider_for_display(
-                &display,
-                &provider,
-                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
-    });
 }
 
 pub fn build_application_window(
     app: &gtk4::Application,
     config: AppConfig,
 ) -> gtk4::ApplicationWindow {
-    ensure_display_stylesheet();
-    let shell = BanyuxShell::new(config);
+    let (clean_cfg, _) = config.sanitized();
+    let report = ConfigLoadReport {
+        config: clean_cfg,
+        status: ConfigLoadStatus::LoadedClean,
+        warnings: Vec::new(),
+        preserve_existing_on_next_save: false,
+    };
+    build_application_window_with_report(app, report)
+}
+
+pub fn build_application_window_with_report(
+    app: &gtk4::Application,
+    report: ConfigLoadReport,
+) -> gtk4::ApplicationWindow {
+    let shell = BanyuxShell::new_with_load_report(report, None);
 
     let (def_w, def_h) = gdk::Display::default()
         .and_then(|d| d.monitors().item(0))
