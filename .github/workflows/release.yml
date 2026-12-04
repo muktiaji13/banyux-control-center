@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Automated GitHub Release pipeline for BANYUX Control Center (org.banyux.ControlCenter)
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]*'
+
+# Least-privilege default: grant read-only by default, elevate only in publish job
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-verify:
+    name: Verify, Test & Package (Ubuntu 24.04 amd64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Git tag matches Cargo.toml version
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          CARGO_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          EXPECTED_TAG="v${CARGO_VER}"
+          if [[ "${TAG_NAME}" != "${EXPECTED_TAG}" && "${TAG_NAME}" != "${EXPECTED_TAG}-"* ]]; then
+            echo "Error: Git tag '${TAG_NAME}' does not match Cargo.toml version '${CARGO_VER}' (expected '${EXPECTED_TAG}')." >&2
+            exit 1
+          fi
+          echo "APP_VERSION=${CARGO_VER}" >> "${GITHUB_ENV}"
+
+      - name: Install Ubuntu 24.04 build, GTK4, packaging, and Xvfb dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libgtk-4-dev \
+            librsvg2-common \
+            librsvg2-bin \
+            desktop-file-utils \
+            dpkg-dev \
+            xvfb \
+            dbus-x11 \
+            x11-utils \
+            python3-pil
+
+      - name: Install stable Rust toolchain (rustc >= 1.85, rustfmt, clippy)
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Check formatting (cargo fmt)
+        run: cargo fmt -- --check
+
+      - name: Run strict Clippy lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run unit and telemetry integration tests
+        run: |
+          cargo test --locked --lib
+          cargo test --locked --bins
+          cargo test --locked --test telemetry_integration
+
+      - name: Run GTK4 lifecycle and desktop identity tests under Xvfb
+        run: xvfb-run -a -s "-screen 0 1280x800x24" cargo test --locked --test gtk_lifecycle
+
+      - name: Build path-remapped optimized release binary
+        run: |
+          RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=. --remap-path-prefix=${HOME}=~" \
+            cargo build --release --locked
+
+      - name: Run end-to-end installer and release packaging tests
+        run: |
+          cargo test --locked --test installer_workflow
+          cargo test --locked --test release_packaging
+
+      - name: Build release assets (.deb, .tar.gz, INSTALL.md, SHA256SUMS)
+        run: |
+          ./scripts/build-release-assets.sh \
+            --out-dir target/release-assets \
+            --binary target/release/banyux-control-center
+
+      - name: Validate .deb metadata, checksums, and real Ubuntu 24.04 apt install
+        run: |
+          DEB_FILE="target/release-assets/banyux-control-center_${APP_VERSION}_amd64.deb"
+          TAR_FILE="target/release-assets/banyux-control-center-linux-amd64.tar.gz"
+          test -f "${DEB_FILE}"
+          test -f "${TAR_FILE}"
+          test -f "target/release-assets/INSTALL.md"
+          test -f "target/release-assets/SHA256SUMS"
+
+          dpkg-deb --info "${DEB_FILE}"
+          dpkg-deb --contents "${DEB_FILE}"
+          (cd target/release-assets && sha256sum -c SHA256SUMS)
+
+          sudo apt-get install -y "./${DEB_FILE}"
+          test -x /usr/bin/banyux-control-center
+          desktop-file-validate /usr/share/applications/org.banyux.ControlCenter.desktop
+          sudo apt-get remove -y banyux-control-center
+
+      - name: Upload verified release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: banyux-release-assets-amd64
+          path: |
+            target/release-assets/banyux-control-center_${{ env.APP_VERSION }}_amd64.deb
+            target/release-assets/banyux-control-center-linux-amd64.tar.gz
+            target/release-assets/SHA256SUMS
+            target/release-assets/INSTALL.md
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release notes
+        uses: actions/checkout@v4
+
+      - name: Download verified release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: banyux-release-assets-amd64
+          path: dist-assets
+
+      - name: Re-verify SHA256SUMS before publishing
+        run: |
+          ls -lh dist-assets/
+          (cd dist-assets && sha256sum -c SHA256SUMS)
+
+      - name: Create or update GitHub Release with verified assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          NOTES_FILE="packaging/release/RELEASE_NOTES_${TAG_NAME}.md"
+          EXTRA_FLAGS=()
+          if [[ "${TAG_NAME}" == *-* ]]; then
+            EXTRA_FLAGS+=("--prerelease")
+          fi
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" \
+              dist-assets/*.deb \
+              dist-assets/*.tar.gz \
+              dist-assets/SHA256SUMS \
+              dist-assets/INSTALL.md \
+              --clobber
+          elif [[ -f "${NOTES_FILE}" ]]; then
+            gh release create "${TAG_NAME}" \
+              dist-assets/*.deb \
+              dist-assets/*.tar.gz \
+              dist-assets/SHA256SUMS \
+              dist-assets/INSTALL.md \
+              --verify-tag \
+              --title "BANYUX Control Center ${TAG_NAME}" \
+              --notes-file "${NOTES_FILE}" \
+              "${EXTRA_FLAGS[@]}"
+          else
+            gh release create "${TAG_NAME}" \
+              dist-assets/*.deb \
+              dist-assets/*.tar.gz \
+              dist-assets/SHA256SUMS \
+              dist-assets/INSTALL.md \
+              --verify-tag \
+              --title "BANYUX Control Center ${TAG_NAME}" \
+              --generate-notes \
+              "${EXTRA_FLAGS[@]}"
+          fi

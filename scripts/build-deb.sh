@@ -2,57 +2,175 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Mukutist
 #
-# Builds a native Debian/Ubuntu .deb package (banyux-control-center_0.1.0-1_amd64.deb)
-# bundling the release binary, 8 PNG hicolor icons, scalable SVG, and .desktop launcher.
+# Builds a native Debian/Ubuntu .deb package (banyux-control-center_0.1.0_amd64.deb)
+# bundling the stripped release binary, 8 PNG hicolor icons, scalable SVG, and .desktop launcher.
+# Uses dpkg-deb when available (Ubuntu/Debian CI) and falls back to a deterministic
+# spec-compliant deb(5) v2.0 builder (ar + GNU tar) on non-Debian Linux hosts.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-command -v dpkg-deb >/dev/null 2>&1 || {
-    echo "Error: 'dpkg-deb' is required to build a .deb package (install 'dpkg-dev' on Ubuntu/Debian)." >&2
+die() {
+    echo "Error: $*" >&2
     exit 1
 }
 
-VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
-DEB_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
-OUT_DIR="${1:-${REPO_ROOT}/target/debian}"
+info() {
+    echo "[BANYUX .deb] $*"
+}
+
+OUT_DIR=""
+EXPLICIT_BINARY=""
+VERSION=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --out-dir)
+            [[ $# -ge 2 ]] || die "--out-dir requires a directory argument."
+            OUT_DIR="$2"
+            shift 2
+            ;;
+        --out-dir=*)
+            OUT_DIR="${1#*=}"
+            shift
+            ;;
+        --binary)
+            [[ $# -ge 2 ]] || die "--binary requires a file path argument."
+            EXPLICIT_BINARY="$2"
+            shift 2
+            ;;
+        --binary=*)
+            EXPLICIT_BINARY="${1#*=}"
+            shift
+            ;;
+        --version)
+            [[ $# -ge 2 ]] || die "--version requires a version string."
+            VERSION="$2"
+            shift 2
+            ;;
+        --version=*)
+            VERSION="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: ./scripts/build-deb.sh [OPTIONS] [OUT_DIR]
+
+Options:
+  --out-dir <DIR>     Output directory (default: ./target/debian)
+  --binary <PATH>     Prebuilt banyux-control-center ELF binary
+  --version <VER>     Package version (default: version from Cargo.toml)
+EOF
+            exit 0
+            ;;
+        -*)
+            die "Unknown option '$1'."
+            ;;
+        *)
+            if [[ -z "${OUT_DIR}" ]]; then
+                OUT_DIR="$1"
+                shift
+            else
+                die "Unexpected positional argument '$1'."
+            fi
+            ;;
+    esac
+done
+
+if [[ -z "${VERSION}" ]]; then
+    VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
+fi
+[[ -n "${VERSION}" ]] || die "Unable to determine package version from Cargo.toml."
+
+if [[ -z "${OUT_DIR}" ]]; then
+    OUT_DIR="${REPO_ROOT}/target/debian"
+fi
 mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
-STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/banyux-deb-stage.XXXXXX")"
-trap 'rm -rf "${STAGE_DIR}"' EXIT
-
-if [[ ! -f "${REPO_ROOT}/target/release/banyux-control-center" ]]; then
+BINARY_SRC=""
+if [[ -n "${EXPLICIT_BINARY}" ]]; then
+    [[ -f "${EXPLICIT_BINARY}" ]] || die "Specified binary '${EXPLICIT_BINARY}' does not exist."
+    BINARY_SRC="${EXPLICIT_BINARY}"
+elif [[ -f "${REPO_ROOT}/target/release/banyux-control-center" ]]; then
+    BINARY_SRC="${REPO_ROOT}/target/release/banyux-control-center"
+else
+    command -v cargo >/dev/null 2>&1 || die "Release binary missing and 'cargo' is not installed."
+    info "Building optimized release binary with Cargo..."
     RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${REPO_ROOT}=. --remap-path-prefix=${HOME:-/nonexistent}=~" \
         cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
+    BINARY_SRC="${REPO_ROOT}/target/release/banyux-control-center"
 fi
+
+# Verify actual ELF machine architecture before labeling package amd64/arm64
+command -v readelf >/dev/null 2>&1 || die "'readelf' (binutils) is required to verify binary architecture."
+ELF_MACHINE="$(LC_ALL=C readelf -h "${BINARY_SRC}" | awk -F: '/Machine:/ { gsub(/^[ \t]+/, "", $2); print $2; exit }')"
+DEB_ARCH=""
+case "${ELF_MACHINE}" in
+    "Advanced Micro Devices X86-64")
+        DEB_ARCH="amd64"
+        ;;
+    "AArch64")
+        DEB_ARCH="arm64"
+        ;;
+    *)
+        die "Unsupported or unrecognized ELF Machine '${ELF_MACHINE}' in ${BINARY_SRC}."
+        ;;
+esac
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/banyux-deb-work.XXXXXX")"
+trap 'rm -rf "${WORK_DIR}"' EXIT
+
+STAGE_DIR="${WORK_DIR}/pkg"
+mkdir -p "${STAGE_DIR}"
 
 bash "${SCRIPT_DIR}/install.sh" \
     --prefix "${STAGE_DIR}/usr" \
-    --binary "${REPO_ROOT}/target/release/banyux-control-center" \
+    --binary "${BINARY_SRC}" \
     --skip-dep-check
+
+if command -v strip >/dev/null 2>&1; then
+    strip --strip-unneeded "${STAGE_DIR}/usr/bin/banyux-control-center"
+fi
+chmod 0755 "${STAGE_DIR}/usr/bin/banyux-control-center"
+
+if command -v strings >/dev/null 2>&1; then
+    if strings "${STAGE_DIR}/usr/bin/banyux-control-center" | grep -q "/home/"; then
+        die "Refusing to package binary containing hardcoded '/home/' developer paths."
+    fi
+fi
 
 install -Dm0644 "${REPO_ROOT}/packaging/debian/copyright" \
     "${STAGE_DIR}/usr/share/doc/banyux-control-center/copyright"
 
+# Ensure canonical directory permissions (0755) across staged filesystem tree
+find "${STAGE_DIR}/usr" -type d -exec chmod 0755 {} +
+
+INSTALLED_KB="$(du -sk "${STAGE_DIR}/usr" | awk '{print $1}')"
+
 mkdir -p "${STAGE_DIR}/DEBIAN"
+chmod 0755 "${STAGE_DIR}/DEBIAN"
+
 cat <<EOF > "${STAGE_DIR}/DEBIAN/control"
 Package: banyux-control-center
-Version: ${VERSION}-1
+Version: ${VERSION}
 Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
+Installed-Size: ${INSTALLED_KB}
 Maintainer: Mukutist <banyux-dev@mukutist.my.id>
 Homepage: https://mukutist.my.id
-Depends: libc6 (>= 2.34), libgtk-4-1 (>= 4.10), libcairo2, libglib2.0-0, librsvg2-common
-Recommends: xdg-desktop-portal-gtk | xdg-desktop-portal, gsettings-desktop-schemas
+Depends: libc6 (>= 2.34), libgtk-4-1 (>= 4.10), libcairo2, libglib2.0-0t64 (>= 2.76) | libglib2.0-0 (>= 2.76), libgcc-s1 (>= 4.2), librsvg2-common
+Recommends: desktop-file-utils, xdg-desktop-portal-gtk | xdg-desktop-portal, gsettings-desktop-schemas
 Description: Native GTK4 system management utility for BANYUX OS
  BANYUX Control Center consolidates system health overview, hardware
  diagnostics, process inspection, storage analysis, network monitoring,
  startup management, system care, and selective SHA-256 verified backup
  utilities into a single lightweight native GTK4 desktop application.
 EOF
+chmod 0644 "${STAGE_DIR}/DEBIAN/control"
 
 cat <<'EOF' > "${STAGE_DIR}/DEBIAN/postinst"
 #!/bin/sh
@@ -82,6 +200,78 @@ EOF
 
 chmod 0755 "${STAGE_DIR}/DEBIAN/postinst" "${STAGE_DIR}/DEBIAN/postrm"
 
-OUT_DEB="${OUT_DIR}/banyux-control-center_${VERSION}-1_${DEB_ARCH}.deb"
-dpkg-deb --root-owner-group --build "${STAGE_DIR}" "${OUT_DEB}"
-echo "[BANYUX .deb] Built package: ${OUT_DEB}"
+# Generate deterministic Debian md5sums over all staged regular files under usr/
+(
+    cd "${STAGE_DIR}"
+    LC_ALL=C find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums
+)
+chmod 0644 "${STAGE_DIR}/DEBIAN/md5sums"
+
+OUT_DEB="${OUT_DIR}/banyux-control-center_${VERSION}_${DEB_ARCH}.deb"
+rm -f "${OUT_DEB}"
+
+if command -v dpkg-deb >/dev/null 2>&1; then
+    info "Building ${OUT_DEB} via dpkg-deb..."
+    dpkg-deb --root-owner-group -Zxz --build "${STAGE_DIR}" "${OUT_DEB}" >/dev/null
+else
+    info "dpkg-deb not found on host; assembling spec-compliant deb(5) v2.0 archive (${DEB_ARCH})..."
+    command -v tar >/dev/null 2>&1 || die "'tar' is required to assemble .deb archives."
+    command -v gzip >/dev/null 2>&1 || die "'gzip' is required to assemble .deb archives."
+    command -v xz >/dev/null 2>&1 || die "'xz' is required to assemble .deb archives."
+    command -v python3 >/dev/null 2>&1 || die "'python3' is required when dpkg-deb is unavailable."
+
+    CTRL_SRC="${WORK_DIR}/control_tree"
+    DATA_SRC="${WORK_DIR}/data_tree"
+    mkdir -p "${CTRL_SRC}" "${DATA_SRC}"
+    chmod 0755 "${CTRL_SRC}" "${DATA_SRC}"
+
+    mv "${STAGE_DIR}/DEBIAN/"* "${CTRL_SRC}/"
+    mv "${STAGE_DIR}/usr" "${DATA_SRC}/usr"
+
+    printf '2.0\n' > "${WORK_DIR}/debian-binary"
+
+    GZIP=-n tar --format=gnu --owner=root:0 --group=root:0 --sort=name \
+        -C "${CTRL_SRC}" -czf "${WORK_DIR}/control.tar.gz" .
+
+    XZ_OPT="-6" tar --format=gnu --owner=root:0 --group=root:0 --sort=name \
+        -C "${DATA_SRC}" -cJf "${WORK_DIR}/data.tar.xz" .
+
+    # Write standard BSD/common 60-byte ar headers (no GNU '/' member name suffix) per deb(5)
+    python3 - "${OUT_DEB}" \
+        "${WORK_DIR}/debian-binary" \
+        "${WORK_DIR}/control.tar.gz" \
+        "${WORK_DIR}/data.tar.xz" <<'PYEOF'
+import os
+import sys
+
+out_deb = sys.argv[1]
+members = sys.argv[2:]
+mtime = int(os.environ.get("SOURCE_DATE_EPOCH", "1733313600"))
+
+with open(out_deb, "wb") as out:
+    out.write(b"!<arch>\n")
+    for path in members:
+        name = os.path.basename(path).encode("ascii")
+        if len(name) > 16:
+            raise ValueError(f"ar member name too long: {name!r}")
+        with open(path, "rb") as fh:
+            payload = fh.read()
+        header = (
+            f"{name.decode('ascii'):<16}"
+            f"{mtime:<12d}"
+            f"{0:<6d}"
+            f"{0:<6d}"
+            f"{0o100644:<8o}"
+            f"{len(payload):<10d}"
+            "`\n"
+        ).encode("ascii")
+        assert len(header) == 60
+        out.write(header)
+        out.write(payload)
+        if len(payload) % 2 == 1:
+            out.write(b"\n")
+PYEOF
+    chmod 0644 "${OUT_DEB}"
+fi
+
+info "Built package: ${OUT_DEB}"

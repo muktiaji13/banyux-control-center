@@ -1,0 +1,115 @@
+# BANYUX Control Center v0.1.0 — End-User Installation Guide
+
+This guide covers installing, verifying, launching, and uninstalling prebuilt **BANYUX Control Center** (`org.banyux.ControlCenter` v0.1.0) release packages on `x86_64` (`amd64`) Linux systems—no Rust compiler or source repository clone required.
+
+> **Important:** Always run `banyux-control-center` as your **normal desktop user** (never via `sudo` or as `root`). Only system-wide installation/removal commands use `sudo`.
+
+---
+
+## 1. Verify Downloaded Release Files (Recommended)
+
+Download `SHA256SUMS` into the same directory as your `.deb` or `.tar.gz` file and run:
+
+```bash
+# Verify whichever release file(s) you downloaded:
+sha256sum -c --ignore-missing SHA256SUMS
+
+# Or, if you downloaded all release assets (.deb, .tar.gz, and INSTALL.md):
+sha256sum -c SHA256SUMS
+```
+
+Proceed only when every downloaded file reports **`OK`**.
+
+---
+
+## 2. Install BANYUX Control Center
+
+Choose **Option A** (Debian/Ubuntu `.deb` package) or **Option B** (portable `.tar.gz` bundle).
+
+### Option A — Ubuntu 24.04 LTS / BANYUX OS / Linux Mint 22 / Debian 13+ (`.deb` Package)
+
+`apt` installs the binary, `hicolor` application icons (`16×16`–`512×512` PNG + scalable SVG), and the desktop launcher while resolving runtime libraries automatically:
+
+```bash
+sudo apt update
+sudo apt install -y ./banyux-control-center_0.1.0_amd64.deb
+```
+
+### Option B — Portable Linux Bundle (`banyux-control-center-linux-amd64.tar.gz`)
+
+Use this archive on Fedora Workstation 38+, Arch Linux, openSUSE Tumbleweed, or for unprivileged per-user installation (`~/.local`) without `sudo`:
+
+1. **Ensure runtime libraries are installed** (see Section 3 below).
+2. **Extract and run the installer:**
+   ```bash
+   tar -xzf banyux-control-center-linux-amd64.tar.gz
+   cd banyux-control-center-0.1.0-linux-amd64
+
+   # System-wide install into /usr (recommended):
+   sudo ./install.sh
+
+   # OR per-user install into ~/.local (no sudo required):
+   ./install.sh --user
+   ```
+
+---
+
+## 3. System Runtime Dependencies
+
+`banyux-control-center` dynamically links against native host GTK4 (`>= 4.10`) and GNU `glibc` (`>= 2.34`):
+
+- **Required:** `glibc >= 2.34`, `GTK4 >= 4.10` (`libgtk-4.so.1`), `GLib/GIO >= 2.76`, `Cairo`, `libgcc_s`.
+- **Strongly Recommended:** `librsvg` / `glycin` SVG GdkPixbuf loader (renders crisp vector icons in the UI; automatically installed by the `.deb` package).
+- **Optional:** `xdg-desktop-portal-gtk` (native file/folder pickers in Backup & Recovery) and `gsettings-desktop-schemas` (automatic System Default Dark/Light theme tracking).
+
+Install runtime dependencies manually only when using the `.tar.gz` archive:
+
+- **Ubuntu 24.04 LTS / BANYUX OS / Linux Mint 22 / Debian 13+:**
+  ```bash
+  sudo apt update
+  sudo apt install -y libgtk-4-1 librsvg2-common desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
+  ```
+- **Fedora Workstation (38+):**
+  ```bash
+  sudo dnf install -y gtk4 librsvg2 desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
+  ```
+- **Arch Linux:**
+  ```bash
+  sudo pacman -S --needed gtk4 librsvg desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
+  ```
+
+*(Note: Ubuntu 22.04 LTS and Debian 12 ship GTK 4.6 / 4.8, which are older than the required GTK 4.10 minimum.)*
+
+---
+
+## 4. Launch the Application
+
+- **From Desktop Menu / Search:** Press **Super** (Activities / Application Menu), search **`BANYUX`** or **`Control Center`**, and click **BANYUX Control Center**.
+- **From Terminal (as normal user):**
+  ```bash
+  banyux-control-center
+  ```
+  *(If installed with `--user` and `~/.local/bin` is not in your `PATH`, run `~/.local/bin/banyux-control-center` or launch from your desktop menu.)*
+
+---
+
+## 5. Safe Uninstallation
+
+Uninstalling removes only application binaries, icons, and the `.desktop` launcher. **Your personal backup snapshots (`banyux-backup-*`) and user configuration (`~/.config/banyux-control-center/settings.conf`) are preserved by default.**
+
+- **If installed via `.deb` (`apt`):**
+  ```bash
+  sudo apt remove -y banyux-control-center
+  ```
+- **If installed system-wide (`/usr`) via `.tar.gz`:**
+  ```bash
+  cd banyux-control-center-0.1.0-linux-amd64
+  sudo ./uninstall.sh
+  ```
+- **If installed per-user (`~/.local`) via `.tar.gz`:**
+  ```bash
+  cd banyux-control-center-0.1.0-linux-amd64
+  ./uninstall.sh --user
+  ```
+- **Optional — also delete saved application settings (`settings.conf`):**
+  Append `--purge-config` to `uninstall.sh` (or run `rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/banyux-control-center"`). Personal backup snapshots are never deleted.

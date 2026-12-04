@@ -30,12 +30,12 @@ Installs into `~/.local/bin`, `~/.local/share/icons/hicolor`, and `~/.local/shar
 Build once on Ubuntu 24.04 LTS / Debian 13, then install on any compatible machine with automatic `apt` dependency resolution:
 
 ```bash
-# 1. Build the .deb package (outputs target/debian/banyux-control-center_0.1.0-1_amd64.deb)
+# 1. Build the .deb package (outputs target/debian/banyux-control-center_0.1.0_amd64.deb)
 ./scripts/build-deb.sh
 
 # 2. Install on the target Ubuntu 24.04 LTS / BANYUX OS / Mint 22 / Debian 13 machine
 sudo apt update
-sudo apt install -y ./target/debian/banyux-control-center_0.1.0-1_amd64.deb
+sudo apt install -y ./target/debian/banyux-control-center_0.1.0_amd64.deb
 ```
 
 ---

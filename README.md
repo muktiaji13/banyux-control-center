@@ -61,7 +61,7 @@ sudo ./scripts/install.sh
 
 # Option C: Build & install a native Ubuntu/Debian .deb package
 ./scripts/build-deb.sh
-sudo apt install -y ./target/debian/banyux-control-center_0.1.0-1_amd64.deb
+sudo apt install -y ./target/debian/banyux-control-center_0.1.0_amd64.deb
 ```
 
 Once installed, launch **BANYUX Control Center** directly from GNOME Application Search / Ubuntu's Application Menu, or run `banyux-control-center` as a standard desktop user (do **not** launch as `root`).
