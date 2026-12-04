@@ -9,6 +9,7 @@
 #   4. INSTALL.md
 
 set -euo pipefail
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -83,17 +84,24 @@ RELEASE_INSTALL_MD="${REPO_ROOT}/packaging/release/INSTALL.md"
 [[ -f "${REPO_ROOT}/LICENSE" ]] || die "Missing LICENSE file."
 [[ -f "${REPO_ROOT}/README.md" ]] || die "Missing README.md file."
 
+build_remapped_release() {
+    local home_dir="${HOME:-/nonexistent}"
+    local cargo_home="${CARGO_HOME:-${home_dir}/.cargo}"
+    local rustup_home="${RUSTUP_HOME:-${home_dir}/.rustup}"
+    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_home}=~/.cargo --remap-path-prefix=${rustup_home}=~/.rustup --remap-path-prefix=${REPO_ROOT}=." \
+        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
+}
+
 BINARY_SRC=""
 if [[ -n "${EXPLICIT_BINARY}" ]]; then
     [[ -f "${EXPLICIT_BINARY}" ]] || die "Specified binary '${EXPLICIT_BINARY}' does not exist."
     BINARY_SRC="${EXPLICIT_BINARY}"
-elif [[ "${FORCE_BUILD}" -eq 1 || ! -f "${REPO_ROOT}/target/release/banyux-control-center" ]]; then
-    command -v cargo >/dev/null 2>&1 || die "'cargo' is required to build the release binary."
-    info "Building path-remapped release binary with Cargo..."
-    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${REPO_ROOT}=. --remap-path-prefix=${HOME:-/nonexistent}=~" \
-        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
+elif [[ "${FORCE_BUILD}" -eq 0 && -f "${REPO_ROOT}/target/release/banyux-control-center" ]] && ! strings "${REPO_ROOT}/target/release/banyux-control-center" 2>/dev/null | grep -q "/home/"; then
     BINARY_SRC="${REPO_ROOT}/target/release/banyux-control-center"
 else
+    command -v cargo >/dev/null 2>&1 || die "'cargo' is required to build the path-remapped release binary."
+    info "Building path-remapped release binary with Cargo..."
+    build_remapped_release
     BINARY_SRC="${REPO_ROOT}/target/release/banyux-control-center"
 fi
 
@@ -176,13 +184,14 @@ install -m 0644 \
     "${BUNDLE_ROOT}/resources/desktop/org.banyux.ControlCenter.desktop"
 
 cp -R "${REPO_ROOT}/resources/icons/hicolor" "${BUNDLE_ROOT}/resources/icons/hicolor"
-find "${BUNDLE_ROOT}/resources" -type d -exec chmod 0755 {} +
 find "${BUNDLE_ROOT}/resources" -type f -exec chmod 0644 {} +
 
 install -m 0644 "${RELEASE_INSTALL_MD}" "${BUNDLE_ROOT}/INSTALL.md"
 install -m 0644 "${REPO_ROOT}/README.md" "${BUNDLE_ROOT}/README.md"
 install -m 0644 "${REPO_ROOT}/LICENSE" "${BUNDLE_ROOT}/LICENSE"
-chmod 0755 "${BUNDLE_ROOT}" "${BUNDLE_ROOT}/scripts"
+
+# Normalize all bundle directories to 00755 (clears any inherited setgid bit)
+find "${BUNDLE_ROOT}" -type d -exec chmod 00755 {} +
 
 GZIP=-n tar --format=gnu --owner=root:0 --group=root:0 --sort=name \
     -C "${WORK_DIR}" -czf "${OUT_DIR}/${TAR_FILENAME}" "${BUNDLE_DIR_NAME}"

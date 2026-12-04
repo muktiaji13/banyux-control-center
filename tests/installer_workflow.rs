@@ -285,8 +285,27 @@ assert matches == ["org.banyux.ControlCenter.desktop"], f"Duplicate launchers fo
     // 7, 8 & 9. Launch through the desktop entry Exec command under Xvfb, verify X11 WM_CLASS/title/icon & config persistence
     if Command::new("xvfb-run").arg("--help").output().is_ok() {
         let exec_cmd = parse_desktop_key(&desktop_txt, "Exec").unwrap().to_string();
-        let launch_check = Command::new("xvfb-run")
+        let has_dbus_bus =
+            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+        let can_wrap_dbus = !has_dbus_bus
+            && Command::new("dbus-run-session")
+                .arg("--version")
+                .output()
+                .is_ok();
+
+        let mut launch_cmd = if can_wrap_dbus {
+            let mut c = Command::new("dbus-run-session");
+            c.args(["--", "xvfb-run"]);
+            c
+        } else {
+            Command::new("xvfb-run")
+        };
+        let launch_check = launch_cmd
             .args(["-a", "-s", "-screen 0 1280x800x24", "python3", "-c"])
+            .env("GDK_BACKEND", "x11")
+            .env("GSK_RENDERER", "cairo")
+            .env("GTK_A11Y", "none")
+            .env("NO_AT_BRIDGE", "1")
             .env("XDG_DATA_HOME", prefix.join("share"))
             .env(
                 "XDG_DATA_DIRS",

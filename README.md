@@ -50,16 +50,14 @@ sudo apt install -y build-essential pkg-config libgtk-4-dev cargo rustc
 Install **BANYUX Control Center** as a native Linux desktop application (binary, `16×16`–`512×512` PNG + scalable SVG `hicolor` icons, and `org.banyux.ControlCenter.desktop` launcher):
 
 ```bash
-# Build optimized release binary (as your normal user)
-cargo build --release --locked
+# Build path-remapped optimized release binary (or let scripts/install.sh --build run it)
+./scripts/install.sh --user --build    # Per-user install into ~/.local (no sudo required)
 
-# Option A: System-wide install into /usr (recommended)
+# Or build as your normal user and install system-wide into /usr (recommended)
+RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$(pwd)=." cargo build --release --locked
 sudo ./scripts/install.sh
 
-# Option B: Per-user install into ~/.local (no sudo required)
-./scripts/install.sh --user
-
-# Option C: Build & install a native Ubuntu/Debian .deb package
+# Or build & install a native Ubuntu/Debian .deb package
 ./scripts/build-deb.sh
 sudo apt install -y ./target/debian/banyux-control-center_0.1.0_amd64.deb
 ```

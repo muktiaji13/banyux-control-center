@@ -8,6 +8,7 @@
 # spec-compliant deb(5) v2.0 builder (ar + GNU tar) on non-Debian Linux hosts.
 
 set -euo pipefail
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -90,17 +91,24 @@ fi
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
+build_remapped_release() {
+    local home_dir="${HOME:-/nonexistent}"
+    local cargo_home="${CARGO_HOME:-${home_dir}/.cargo}"
+    local rustup_home="${RUSTUP_HOME:-${home_dir}/.rustup}"
+    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_home}=~/.cargo --remap-path-prefix=${rustup_home}=~/.rustup --remap-path-prefix=${REPO_ROOT}=." \
+        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
+}
+
 BINARY_SRC=""
 if [[ -n "${EXPLICIT_BINARY}" ]]; then
     [[ -f "${EXPLICIT_BINARY}" ]] || die "Specified binary '${EXPLICIT_BINARY}' does not exist."
     BINARY_SRC="${EXPLICIT_BINARY}"
-elif [[ -f "${REPO_ROOT}/target/release/banyux-control-center" ]]; then
+elif [[ -f "${REPO_ROOT}/target/release/banyux-control-center" ]] && ! strings "${REPO_ROOT}/target/release/banyux-control-center" 2>/dev/null | grep -q "/home/"; then
     BINARY_SRC="${REPO_ROOT}/target/release/banyux-control-center"
 else
-    command -v cargo >/dev/null 2>&1 || die "Release binary missing and 'cargo' is not installed."
-    info "Building optimized release binary with Cargo..."
-    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${REPO_ROOT}=. --remap-path-prefix=${HOME:-/nonexistent}=~" \
-        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
+    command -v cargo >/dev/null 2>&1 || die "Path-remapped release binary missing and 'cargo' is not installed."
+    info "Building path-remapped release binary with Cargo..."
+    build_remapped_release
     BINARY_SRC="${REPO_ROOT}/target/release/banyux-control-center"
 fi
 
@@ -125,11 +133,19 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 
 STAGE_DIR="${WORK_DIR}/pkg"
 mkdir -p "${STAGE_DIR}"
+chmod 00755 "${STAGE_DIR}"
 
 bash "${SCRIPT_DIR}/install.sh" \
     --prefix "${STAGE_DIR}/usr" \
     --binary "${BINARY_SRC}" \
-    --skip-dep-check
+    --skip-dep-check \
+    --no-cache-update
+
+# Defensively ensure zero generated desktop/icon cache files exist in package payload
+rm -f \
+    "${STAGE_DIR}/usr/share/applications/mimeinfo.cache" \
+    "${STAGE_DIR}/usr/share/applications/intent.cache" \
+    "${STAGE_DIR}/usr/share/icons/hicolor/icon-theme.cache"
 
 if command -v strip >/dev/null 2>&1; then
     strip --strip-unneeded "${STAGE_DIR}/usr/bin/banyux-control-center"
@@ -145,13 +161,13 @@ fi
 install -Dm0644 "${REPO_ROOT}/packaging/debian/copyright" \
     "${STAGE_DIR}/usr/share/doc/banyux-control-center/copyright"
 
-# Ensure canonical directory permissions (0755) across staged filesystem tree
-find "${STAGE_DIR}/usr" -type d -exec chmod 0755 {} +
+# Normalize all staged directories (including STAGE_DIR root) to 00755, clearing any inherited setgid bit
+find "${STAGE_DIR}" -type d -exec chmod 00755 {} +
 
 INSTALLED_KB="$(du -sk "${STAGE_DIR}/usr" | awk '{print $1}')"
 
 mkdir -p "${STAGE_DIR}/DEBIAN"
-chmod 0755 "${STAGE_DIR}/DEBIAN"
+chmod 00755 "${STAGE_DIR}" "${STAGE_DIR}/DEBIAN"
 
 cat <<EOF > "${STAGE_DIR}/DEBIAN/control"
 Package: banyux-control-center
@@ -189,12 +205,16 @@ EOF
 cat <<'EOF' > "${STAGE_DIR}/DEBIAN/postrm"
 #!/bin/sh
 set -e
-if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f /usr/share/icons/hicolor/index.theme ]; then
-    gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || true
-fi
-if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database -q /usr/share/applications || true
-fi
+case "$1" in
+    remove|disappear|abort-install|abort-upgrade)
+        if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -f /usr/share/icons/hicolor/index.theme ]; then
+            gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor || true
+        fi
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database -q /usr/share/applications || true
+        fi
+        ;;
+esac
 exit 0
 EOF
 
@@ -223,10 +243,11 @@ else
     CTRL_SRC="${WORK_DIR}/control_tree"
     DATA_SRC="${WORK_DIR}/data_tree"
     mkdir -p "${CTRL_SRC}" "${DATA_SRC}"
-    chmod 0755 "${CTRL_SRC}" "${DATA_SRC}"
+    chmod 00755 "${CTRL_SRC}" "${DATA_SRC}"
 
     mv "${STAGE_DIR}/DEBIAN/"* "${CTRL_SRC}/"
     mv "${STAGE_DIR}/usr" "${DATA_SRC}/usr"
+    find "${CTRL_SRC}" "${DATA_SRC}" -type d -exec chmod 00755 {} +
 
     printf '2.0\n' > "${WORK_DIR}/debian-binary"
 

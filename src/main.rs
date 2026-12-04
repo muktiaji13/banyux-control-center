@@ -61,6 +61,9 @@ mod tests {
         assert!(control.contains("Package: banyux-control-center"));
         assert!(control.contains("Maintainer: Mukutist <banyux-dev@mukutist.my.id>"));
         assert!(control.contains("Homepage: https://mukutist.my.id"));
+        assert!(control.contains(
+            "Recommends: desktop-file-utils, xdg-desktop-portal-gtk | xdg-desktop-portal, gsettings-desktop-schemas"
+        ));
 
         let copyright = include_str!("../packaging/debian/copyright");
         assert!(copyright.contains("Copyright: 2026 Mukutist"));

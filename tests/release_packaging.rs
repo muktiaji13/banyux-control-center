@@ -11,16 +11,38 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn find_prebuilt_binary() -> PathBuf {
+fn find_clean_release_binary() -> Option<PathBuf> {
     let release = repo_root().join("target/release/banyux-control-center");
-    if release.is_file() {
-        return release;
+    if !release.is_file() {
+        return None;
     }
-    let debug = repo_root().join("target/debug/banyux-control-center");
-    if debug.is_file() {
-        return debug;
+    if let Ok(out) = Command::new("strings").arg(&release).output() {
+        if out.status.success() && !String::from_utf8_lossy(&out.stdout).contains("/home/") {
+            return Some(release);
+        }
     }
-    PathBuf::from(env!("CARGO_BIN_EXE_banyux-control-center"))
+    None
+}
+
+fn assert_safe_tar_member_line(line: &str, archive_label: &str) {
+    assert!(
+        line.contains(" root/root ") || line.contains(" 0/0 "),
+        "All {archive_label} tar entries must be owned by root/root (0/0), got: {line}"
+    );
+    let mode = line.split_whitespace().next().unwrap_or("");
+    let chars: Vec<char> = mode.chars().collect();
+    assert!(
+        chars.len() >= 10,
+        "Unexpected tar permission column in {archive_label}: {line}"
+    );
+    // Group write (index 5), other write (index 8), and setuid/setgid ('s'/'S' at 3 or 6) must never be set
+    assert!(
+        chars[5] == '-'
+            && chars[8] == '-'
+            && !matches!(chars[3], 's' | 'S')
+            && !matches!(chars[6], 's' | 'S'),
+        "Unsafe group/world-writable or setuid/setgid mode in {archive_label}: {line}"
+    );
 }
 
 #[test]
@@ -55,15 +77,18 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
     let out_dir = sandbox.join("assets");
     fs::create_dir_all(&out_dir).unwrap();
 
-    let bin_src = find_prebuilt_binary();
-
     // 1. Build all release assets into isolated directory
-    let build_out = Command::new("bash")
+    let mut build_cmd = Command::new("bash");
+    build_cmd
         .arg(&release_script)
         .arg("--out-dir")
-        .arg(&out_dir)
-        .arg("--binary")
-        .arg(&bin_src)
+        .arg(&out_dir);
+    if let Some(clean_bin) = find_clean_release_binary() {
+        build_cmd.arg("--binary").arg(clean_bin);
+    } else {
+        build_cmd.arg("--build");
+    }
+    let build_out = build_cmd
         .output()
         .expect("run scripts/build-release-assets.sh");
     assert!(
@@ -170,7 +195,7 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
     fs::create_dir_all(&ctrl_dir).unwrap();
     fs::create_dir_all(&data_dir).unwrap();
 
-    // Check root:root (0/0) ownership in both tar archives
+    // Check root:root (0/0) ownership and strict non-writable modes in both .deb tar archives
     for tar_member in [&members[1], &members[2]] {
         let tv = Command::new("tar")
             .arg("-tvf")
@@ -180,10 +205,7 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
         assert!(tv.status.success());
         let listing = String::from_utf8_lossy(&tv.stdout);
         for line in listing.lines() {
-            assert!(
-                line.contains(" root/root ") || line.contains(" 0/0 "),
-                "All .deb tar entries must be owned by root/root (0/0), got: {line}"
-            );
+            assert_safe_tar_member_line(line, tar_member);
         }
     }
 
@@ -257,12 +279,24 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
         .join("usr/share/icons/hicolor/scalable/apps/org.banyux.ControlCenter.svg")
         .is_file());
 
+    // Regression C1: .deb must NEVER ship generated host cache files (mimeinfo.cache, intent.cache, icon-theme.cache)
+    for forbidden_cache in [
+        "usr/share/applications/mimeinfo.cache",
+        "usr/share/applications/intent.cache",
+        "usr/share/icons/hicolor/icon-theme.cache",
+    ] {
+        assert!(
+            !data_dir.join(forbidden_cache).exists(),
+            ".deb must not ship generated cache file {forbidden_cache}"
+        );
+    }
+
     if Command::new("strings").arg("--version").output().is_ok() {
         let str_out = Command::new("strings").arg(&deb_bin).output().unwrap();
         let all_strings = String::from_utf8_lossy(&str_out.stdout);
         assert!(
-            !all_strings.contains("/home/mukti"),
-            "packaged binary must not contain developer home path"
+            !all_strings.contains("/home/"),
+            "packaged binary must not contain any '/home/' developer path"
         );
     }
 
@@ -275,10 +309,7 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
     assert!(tar_tv.status.success());
     let tar_listing = String::from_utf8_lossy(&tar_tv.stdout);
     for line in tar_listing.lines() {
-        assert!(
-            line.contains(" 0/0 ") || line.contains(" root/root "),
-            "tar.gz entries must not leak local developer username/UID, got: {line}"
-        );
+        assert_safe_tar_member_line(line, "linux-amd64.tar.gz");
     }
 
     let tar_extract_dir = sandbox.join("tar_extract");

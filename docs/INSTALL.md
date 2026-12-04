@@ -99,11 +99,11 @@ From the `banyux-control-center` directory, build an optimized, stripped, path-s
 ```bash
 cd banyux-control-center
 
-RUSTFLAGS="--remap-path-prefix=$(pwd)=. --remap-path-prefix=$HOME=~" \
+RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$(pwd)=." \
   cargo build --release --locked
 ```
 
-- Output binary: `target/release/banyux-control-center` (~`3.29 MiB` stripped `x86_64` ELF with `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+- Output binary: `target/release/banyux-control-center` (~`3.3 MiB` `x86_64` ELF with `lto = "thin"` and `codegen-units = 1`, stripped to ~`2.8 MiB` during `.deb` / `.tar.gz` packaging).
 - `--remap-path-prefix` ensures zero developer home-directory paths (`/home/<user>/...`) are embedded inside binary panic/diagnostic strings (`scripts/install.sh --build` and `scripts/build-deb.sh` apply these flags automatically).
 - All in-app stylesheets (`resources/style.css`, `resources/style_light.css`) and all 17 in-app vector icons (`resources/icons/*.svg`) are compiled directly into the binary via `include_str!`, so the binary never reads assets from a source-tree path at runtime.
 
@@ -295,5 +295,5 @@ Direct ELF inspection (`readelf -d`, `readelf -V`, `ldd`) of `target/release/ban
 
 1. **Requires `GTK4 >= 4.10` and `glibc >= 2.34`:** Older LTS releases shipping GTK 4.6–4.8 (such as Ubuntu 22.04 LTS and Debian 12) cannot run the binary without a newer GTK4 runtime because Stage 8.1 uses native `GtkFileDialog` multi-selection APIs introduced in GTK 4.10.
 2. **Linux Desktop Environment Only:** BANYUX Control Center reads Linux kernel pseudo-filesystems (`/proc`, `/sys`, `/etc/os-release`, `statvfs`) and is strictly a Linux GTK4 desktop application (Windows, macOS, and BSD are out of scope).
-3. **`.deb` Packaging Requires `dpkg-deb`:** `scripts/build-deb.sh` builds `.deb` packages on Debian/Ubuntu hosts (or any host with `dpkg` installed). On non-Debian distributions (Fedora, Arch, openSUSE), use `sudo ./scripts/install.sh` or `./scripts/install.sh --user`.
+3. **`.deb` Packaging & Installation:** `scripts/build-deb.sh` uses `dpkg-deb` natively on Debian/Ubuntu hosts and falls back to a deterministic `deb(5)` v2.0 `ar + tar` builder on non-Debian Linux hosts, while installing `.deb` packages requires `apt`/`dpkg` on Debian/Ubuntu derivatives (on Fedora, Arch, or openSUSE, install directly with `sudo ./scripts/install.sh` or `./scripts/install.sh --user`).
 4. **No Privileged Root Daemon (`pkexec`):** By design, all operations run strictly within the current user's privileges (`System Care` cleans current-user caches/Trash/aged `/tmp` items; `Task Manager` sends `SIGTERM` to user-owned processes; `Startup Manager` manages `~/.config/autostart` and `systemctl --user`). System-wide `/etc` services and `apt` caches are inspected or reported safely as read-only advisories.

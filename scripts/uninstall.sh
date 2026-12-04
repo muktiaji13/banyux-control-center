@@ -6,6 +6,7 @@
 # Removes only installer-owned application files; preserves user config & backups.
 
 set -euo pipefail
+umask 022
 
 APP_ID="org.banyux.ControlCenter"
 APP_NAME="BANYUX Control Center"
@@ -86,7 +87,9 @@ elif [[ -z "${PREFIX}" ]]; then
 fi
 
 [[ "${PREFIX}" == /* ]] || die "Prefix '${PREFIX}' must be an absolute path."
-PREFIX="${PREFIX%/}"
+while [[ "${PREFIX}" != "/" && "${PREFIX}" == */ ]]; do
+    PREFIX="${PREFIX%/}"
+done
 [[ -n "${PREFIX}" && "${PREFIX}" != "/" ]] || die "Refusing bare '/' as prefix."
 case "/${PREFIX}/" in
     *"/../"*|*"/./"*)

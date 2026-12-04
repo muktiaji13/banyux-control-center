@@ -5,6 +5,7 @@
 # Native Linux Installer for BANYUX Control Center (org.banyux.ControlCenter)
 
 set -euo pipefail
+umask 022
 
 APP_ID="org.banyux.ControlCenter"
 APP_NAME="BANYUX Control Center"
@@ -14,6 +15,14 @@ ICON_SIZES=(16 24 32 48 64 128 256 512)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+TMP_DESKTOP_DIR=""
+cleanup_tmp() {
+    if [[ -n "${TMP_DESKTOP_DIR}" && -d "${TMP_DESKTOP_DIR}" ]]; then
+        rm -rf "${TMP_DESKTOP_DIR}"
+    fi
+}
+trap cleanup_tmp EXIT
+
 usage() {
     cat <<'EOF'
 Usage: ./scripts/install.sh [OPTIONS]
@@ -21,12 +30,13 @@ Usage: ./scripts/install.sh [OPTIONS]
 Installs BANYUX Control Center (binary, hicolor icons, and desktop launcher).
 
 Options:
-  --user              Install for current user under ~/.local (no sudo needed)
-  --prefix <DIR>      Install under explicit prefix (default: /usr when root)
-  --binary <PATH>     Use a specific prebuilt banyux-control-center binary
-  --build             Force 'cargo build --release --locked' before installing
-  --skip-dep-check    Skip runtime shared-library verification (staging only)
-  -h, --help          Show this help message
+  --user               Install for current user under ~/.local (no sudo needed)
+  --prefix <DIR>       Install under explicit prefix (default: /usr when root)
+  --binary <PATH>      Use a specific prebuilt banyux-control-center binary
+  --build              Force 'cargo build --release --locked' before installing
+  --skip-dep-check     Skip runtime shared-library verification (staging only)
+  --no-cache-update    Skip desktop/icon cache generation (package staging only)
+  -h, --help           Show this help message
 EOF
 }
 
@@ -47,6 +57,7 @@ PREFIX=""
 USER_MODE=0
 FORCE_BUILD=0
 SKIP_DEP_CHECK=0
+NO_CACHE_UPDATE=0
 EXPLICIT_BINARY=""
 
 while [[ $# -gt 0 ]]; do
@@ -81,6 +92,10 @@ while [[ $# -gt 0 ]]; do
             SKIP_DEP_CHECK=1
             shift
             ;;
+        --no-cache-update)
+            NO_CACHE_UPDATE=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -108,7 +123,9 @@ fi
 
 # Validate safe absolute prefix without '..' traversal, bare '/', or unsafe control chars
 [[ "${PREFIX}" == /* ]] || die "Installation prefix '${PREFIX}' must be an absolute path."
-PREFIX="${PREFIX%/}"
+while [[ "${PREFIX}" != "/" && "${PREFIX}" == */ ]]; do
+    PREFIX="${PREFIX%/}"
+done
 [[ -n "${PREFIX}" && "${PREFIX}" != "/" ]] || die "Refusing to use bare '/' as installation prefix."
 case "/${PREFIX}/" in
     *"/../"*|*"/./"*)
@@ -128,6 +145,14 @@ for sz in "${ICON_SIZES[@]}"; do
     [[ -f "${HICOLOR_SRC}/${sz}x${sz}/apps/${APP_ID}.png" ]] || die "Missing ${sz}x${sz} PNG icon asset in ${HICOLOR_SRC}"
 done
 
+build_remapped_release() {
+    local home_dir="${HOME:-/nonexistent}"
+    local cargo_home="${CARGO_HOME:-${home_dir}/.cargo}"
+    local rustup_home="${RUSTUP_HOME:-${home_dir}/.rustup}"
+    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_home}=~/.cargo --remap-path-prefix=${rustup_home}=~/.rustup --remap-path-prefix=${REPO_ROOT}=." \
+        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
+}
+
 # Resolve or build release binary
 BINARY_SRC=""
 if [[ -n "${EXPLICIT_BINARY}" ]]; then
@@ -136,8 +161,7 @@ if [[ -n "${EXPLICIT_BINARY}" ]]; then
 elif [[ "${FORCE_BUILD}" -eq 1 ]]; then
     command -v cargo >/dev/null 2>&1 || die "'cargo' is not installed. Install Rust (rustc >= 1.85) or provide a prebuilt release binary."
     info "Building optimized release binary with Cargo..."
-    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${REPO_ROOT}=. --remap-path-prefix=${HOME:-/nonexistent}=~" \
-        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
+    build_remapped_release
     BINARY_SRC="${REPO_ROOT}/target/release/${BIN_NAME}"
 elif [[ -f "${REPO_ROOT}/${BIN_NAME}" && -x "${REPO_ROOT}/${BIN_NAME}" ]]; then
     BINARY_SRC="${REPO_ROOT}/${BIN_NAME}"
@@ -146,8 +170,7 @@ elif [[ -f "${REPO_ROOT}/target/release/${BIN_NAME}" ]]; then
 else
     if command -v cargo >/dev/null 2>&1 && [[ -f "${REPO_ROOT}/Cargo.toml" ]]; then
         info "No prebuilt release binary found; building with 'cargo build --release --locked'..."
-        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${REPO_ROOT}=. --remap-path-prefix=${HOME:-/nonexistent}=~" \
-            cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
+        build_remapped_release
         BINARY_SRC="${REPO_ROOT}/target/release/${BIN_NAME}"
     else
         die "Release binary not found at '${REPO_ROOT}/target/release/${BIN_NAME}' and Cargo is unavailable."
@@ -156,24 +179,33 @@ fi
 
 [[ -f "${BINARY_SRC}" ]] || die "Resolved binary '${BINARY_SRC}' does not exist."
 
-# Check runtime shared-library dependencies unless staging
+# Check runtime shared-library dependencies and symbol relocations unless staging
 if [[ "${SKIP_DEP_CHECK}" -eq 0 ]]; then
     if command -v ldd >/dev/null 2>&1; then
-        LDD_OUT="$(ldd "${BINARY_SRC}" 2>&1 || true)"
-        if echo "${LDD_OUT}" | grep -q "not found"; then
-            echo "${LDD_OUT}" | grep "not found" >&2
+        LDD_OUT="$(LC_ALL=C ldd -r "${BINARY_SRC}" 2>&1 || true)"
+        if echo "${LDD_OUT}" | grep -q "=> not found"; then
+            echo "${LDD_OUT}" | grep "=> not found" >&2
             die "Missing required GTK4/system shared libraries. On Ubuntu 24.04 / Debian 13 / Mint 22 run:
   sudo apt update && sudo apt install -y libgtk-4-1 librsvg2-common xdg-desktop-portal-gtk gsettings-desktop-schemas"
         fi
-        if echo "${LDD_OUT}" | grep -q "version .* not found"; then
-            echo "${LDD_OUT}" | grep "version .* not found" >&2
+        if echo "${LDD_OUT}" | grep -qE "(version .* not found|undefined symbol:)"; then
+            echo "${LDD_OUT}" | grep -E "(version .* not found|undefined symbol:)" | head -n 10 >&2
             die "Incompatible system library ABI (requires glibc >= 2.34 and GTK4 >= 4.10)."
         fi
     fi
 
     # Check for SVG loader plugin (librsvg2-common / glycin)
     HAS_SVG_LOADER=0
-    if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q "librsvg-2.so"; then
+    LDCONFIG_BIN=""
+    if command -v ldconfig >/dev/null 2>&1; then
+        LDCONFIG_BIN="$(command -v ldconfig)"
+    elif [[ -x /usr/sbin/ldconfig ]]; then
+        LDCONFIG_BIN="/usr/sbin/ldconfig"
+    elif [[ -x /sbin/ldconfig ]]; then
+        LDCONFIG_BIN="/sbin/ldconfig"
+    fi
+
+    if [[ -n "${LDCONFIG_BIN}" ]] && "${LDCONFIG_BIN}" -p 2>/dev/null | grep -q "librsvg-2.so"; then
         HAS_SVG_LOADER=1
     elif [[ -d /usr/lib/glycin-loaders ]] || [[ -d /usr/libexec/glycin-loaders ]]; then
         HAS_SVG_LOADER=1
@@ -208,6 +240,7 @@ install_atomic() {
         die "Refusing to overwrite symlink '${dst}'."
     fi
     local tmp_dst="${dst}.banyux-tmp.$$"
+    rm -f "${tmp_dst}"
     install -m "${mode}" "${src}" "${tmp_dst}"
     mv -f "${tmp_dst}" "${dst}"
 }
@@ -245,7 +278,7 @@ TMP_DESKTOP="${TMP_DESKTOP_DIR}/${APP_ID}.desktop"
 
 # Quote Exec= argument per FreeDesktop Desktop Entry Spec when path contains spaces or reserved chars
 EXEC_FIELD="${INSTALLED_BIN_PATH//%/%%}"
-if [[ "${EXEC_FIELD}" =~ [[:space:]\&\;\|\<\>\(\)\~\*\?\#\'] ]]; then
+if [[ "${EXEC_FIELD}" =~ [[:space:]\&\;\|\<\>\(\)\~\*\?\#\'\=] ]]; then
     EXEC_FIELD="\"${EXEC_FIELD}\""
 fi
 
@@ -258,20 +291,22 @@ chmod 0644 "${TMP_DESKTOP}"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
     if ! desktop-file-validate "${TMP_DESKTOP}"; then
-        rm -rf "${TMP_DESKTOP_DIR}"
         die "Generated desktop entry failed desktop-file-validate check."
     fi
 fi
 install_atomic 0644 "${TMP_DESKTOP}" "${DESKTOP_DST}"
 rm -rf "${TMP_DESKTOP_DIR}"
+TMP_DESKTOP_DIR=""
 info "Installed desktop launcher to ${DESKTOP_DST}."
 
-# Refresh icon and desktop caches when standard index files/tools are available
-if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -f "${ICON_BASE}/index.theme" ]]; then
-    gtk-update-icon-cache -q -f -t "${ICON_BASE}" 2>/dev/null || true
-fi
-if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database -q "${APP_DIR}" 2>/dev/null || true
+# Refresh icon and desktop caches unless staging a package tree
+if [[ "${NO_CACHE_UPDATE}" -eq 0 ]]; then
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -f "${ICON_BASE}/index.theme" ]]; then
+        gtk-update-icon-cache -q -f -t "${ICON_BASE}" 2>/dev/null || true
+    fi
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q "${APP_DIR}" 2>/dev/null || true
+    fi
 fi
 
 info "Successfully installed ${APP_NAME} (${APP_ID}) under ${PREFIX}."
