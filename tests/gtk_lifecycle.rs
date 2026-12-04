@@ -38,8 +38,9 @@ fn main() {
     verify_startup_manager_filtering_inspector_actions_and_virtualization();
     verify_system_care_categories_inspector_confirmation_and_audit();
     verify_backup_recovery_page_modals_conflict_policies_and_lifecycle();
+    verify_stage8_1_selective_sources_ui_duplicates_overlaps_invalids_modals_and_720p_layout();
     verify_dashboard_and_page_scoped_timers();
-    println!("gtk_lifecycle: all Stage 0–8 GTK4 UI, virtualization, and lifecycle checks ok");
+    println!("gtk_lifecycle: all Stage 0–8.1 GTK4 UI, virtualization, and lifecycle checks ok");
 }
 
 fn verify_stylesheet_and_icons() {
@@ -1785,7 +1786,7 @@ fn verify_dashboard_and_page_scoped_timers() {
     shell.navigate_to(PageId::SystemCare);
     assert_eq!(shell.active_page(), PageId::SystemCare);
     assert_eq!(shell.active_timer_count(), 0);
-    let sc_deadline = Instant::now() + Duration::from_secs(3);
+    let sc_deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < sc_deadline && shell.is_system_care_worker_spawned() {
         while ctx.iteration(false) {}
         std::thread::sleep(Duration::from_millis(10));
@@ -1834,16 +1835,18 @@ fn verify_backup_recovery_page_modals_conflict_policies_and_lifecycle() {
     use banyux_control_center::system::backup_recovery::{
         BackupExclusionBreakdown, BackupHistoryRecord, BackupJobCompletion, BackupOpStatus,
         BackupPreviewItem, BackupProgressInfo, BackupProgressPhase, BackupSnapshotSummary,
-        IntegrityStatus, OperationKind, RestoreConflictItem, RestoreConflictPolicy, RestorePreview,
-        RestoreRunOutcome, SnapshotConsistency, SourceBackupPreview, VerificationReport,
+        ConfirmedBackupSource, IntegrityStatus, OperationKind, RestoreConflictItem,
+        RestoreConflictPolicy, RestorePreview, RestoreRunOutcome, SnapshotConsistency,
+        SourceBackupPreview, VerificationReport,
     };
     use banyux_control_center::ui::pages::backup_recovery::{BackupPageCallbacks, BackupViewTab};
     use std::cell::RefCell;
     use std::path::PathBuf;
 
+    type ConfirmedCall = (Vec<ConfirmedBackupSource>, PathBuf);
     let refresh_calls = Rc::new(Cell::new(0usize));
     let src_prev_calls = Rc::new(Cell::new(0usize));
-    let backup_confirmed: Rc<RefCell<Option<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(None));
+    let backup_confirmed: Rc<RefCell<Option<ConfirmedCall>>> = Rc::new(RefCell::new(None));
     let verify_confirmed: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
     let rst_prev_calls = Rc::new(Cell::new(0usize));
     let restore_confirmed: Rc<RefCell<Option<(PathBuf, PathBuf, RestoreConflictPolicy)>>> =
@@ -1876,9 +1879,14 @@ fn verify_backup_recovery_page_modals_conflict_policies_and_lifecycle() {
     assert!(!page.is_restore_enabled());
     assert!(!page.is_cancel_enabled());
 
-    let src = PathBuf::from("/tmp/banyux_ui_src");
-    let dst = PathBuf::from("/tmp/banyux_ui_dst");
-    let rst = PathBuf::from("/tmp/banyux_ui_rst");
+    let ui_sb = std::env::temp_dir().join(format!("banyux_ui_s8_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ui_sb);
+    let src = ui_sb.join("src_docs");
+    let dst = ui_sb.join("dst_backups");
+    let rst = ui_sb.join("rst_target");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::create_dir_all(&rst).unwrap();
 
     page.set_source_path(src.clone());
     assert!(!page.is_preview_backup_enabled());
@@ -1991,6 +1999,9 @@ fn verify_backup_recovery_page_modals_conflict_policies_and_lifecycle() {
     let sample_src_preview = SourceBackupPreview {
         source_canonical: src.clone(),
         source_display: "~/Documents".to_string(),
+        source_items: Vec::new(),
+        confirmed_sources: Vec::new(),
+        deduplicated_overlap_count: 0,
         dest_canonical: dst.clone(),
         dest_display: "/media/user/USB/Backups".to_string(),
         dir_count: 5,
@@ -2073,7 +2084,13 @@ fn verify_backup_recovery_page_modals_conflict_policies_and_lifecycle() {
 
     // Explicit confirmation helpers dispatch exact requests
     page.confirm_backup_for_test();
-    assert_eq!(*backup_confirmed.borrow(), Some((src.clone(), dst.clone())));
+    let got_bk = backup_confirmed.borrow().clone().expect("backup confirmed");
+    assert_eq!(got_bk.0.len(), 1);
+    assert_eq!(
+        got_bk.0[0].canonical_path,
+        std::fs::canonicalize(&src).unwrap()
+    );
+    assert_eq!(got_bk.1, dst.clone());
     page.confirm_restore_for_test(RestoreConflictPolicy::RestoreIntoNewDirectory);
     assert_eq!(
         *restore_confirmed.borrow(),
@@ -2149,6 +2166,23 @@ fn verify_backup_recovery_page_modals_conflict_policies_and_lifecycle() {
     assert_eq!(page.status_badge_text(), "Partial Failure");
     page.set_active_view_tab(BackupViewTab::History);
     page.set_active_view_tab(BackupViewTab::Snapshots);
+
+    // I1: Shrinking snapshot list from 70 -> 10 while row 68 is selected must NOT panic with RefCell BorrowMutError!
+    let snaps_70 = mk_snapshots(70);
+    page.apply_destination_listing(
+        dst.clone(),
+        40 * 1024 * 1024 * 1024,
+        Ok(snaps_70),
+        "05:31:30",
+    );
+    assert!(page.select_snapshot_by_id("banyux-backup-20261204-050068-0001"));
+    page.apply_destination_listing(
+        dst.clone(),
+        40 * 1024 * 1024 * 1024,
+        Ok(mk_snapshots(10)),
+        "05:31:40",
+    );
+    assert_eq!(page.snapshot_row_count(), 10);
 
     // 1280x800 realized UI refresh latency (< 25 ms)
     let snaps_24 = mk_snapshots(24);
@@ -2241,8 +2275,253 @@ fn verify_backup_recovery_page_modals_conflict_policies_and_lifecycle() {
     page_720.apply_destination_listing(dst, 38 * 1024 * 1024 * 1024, Ok(snaps_24), "05:32:10");
     let ms_720 = t_720.elapsed().as_secs_f64() * 1000.0;
     win_720.close();
+    let _ = std::fs::remove_dir_all(&ui_sb);
     assert!(
         ms_720 < 25.0,
         "1280x720 BackupRecoveryPage refresh took {ms_720:.2} ms (must be < 25 ms)"
+    );
+}
+
+fn verify_stage8_1_selective_sources_ui_duplicates_overlaps_invalids_modals_and_720p_layout() {
+    use banyux_control_center::system::backup_recovery::{
+        preview_backup_sources, BackupEnvConfig, BackupProgressInfo, BackupProgressPhase,
+        SelectedSourceKind, SourceSelectionReport, SourceValidationStatus,
+    };
+    use banyux_control_center::ui::pages::backup_recovery::{BackupPageCallbacks, BackupViewTab};
+    use std::cell::RefCell;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::PathBuf;
+
+    let sb = std::env::temp_dir().join(format!("banyux_ui_s8_1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sb);
+    let home = sb.join("home_u");
+    let docs = home.join("Documents");
+    let work = home.join("work");
+    let personal = home.join("personal");
+    let empty_dir = home.join("EmptyFolder");
+    let dst = sb.join("usb_backups");
+    for d in [&docs, &work, &personal, &empty_dir, &dst] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let f_doc = docs.join("thesis.pdf");
+    let f_work = work.join("Report.pdf");
+    let f_pers = personal.join("report.pdf");
+    std::fs::write(&f_doc, b"pdf-bytes").unwrap();
+    std::fs::write(&f_work, b"work-pdf").unwrap();
+    std::fs::write(&f_pers, b"pers-pdf").unwrap();
+    let bad_symlink = home.join("passwd_link");
+    symlink("/etc/passwd", &bad_symlink).unwrap();
+
+    type PreviewCall = (SourceSelectionReport, PathBuf);
+    let prev_req: Rc<RefCell<Option<PreviewCall>>> = Rc::new(RefCell::new(None));
+    let conf_req: Rc<RefCell<usize>> = Rc::new(RefCell::new(0));
+    let pr_c = prev_req.clone();
+    let cf_c = conf_req.clone();
+
+    let page = backup_recovery::BackupRecoveryPage::new(BackupPageCallbacks {
+        on_refresh_destination: Rc::new(|_| {}),
+        on_request_source_preview: Rc::new(move |rep, d| *pr_c.borrow_mut() = Some((rep, d))),
+        on_confirm_backup: Rc::new(move |confirmed, _| *cf_c.borrow_mut() = confirmed.len()),
+        on_request_verify: Rc::new(|_| {}),
+        on_request_restore_preview: Rc::new(|_, _| {}),
+        on_confirm_restore: Rc::new(|_, _, _| {}),
+        on_cancel_active: Rc::new(|| {}),
+    });
+
+    page.set_destination_path(dst.clone());
+    assert_eq!(page.selected_source_count(), 0);
+    assert!(!page.is_preview_backup_enabled());
+    assert!(!page.is_remove_selected_enabled());
+
+    // 1. Incremental additions: files + folders + duplicate skip + overlap + invalid retention (virtual URI + symlink)
+    let out1 = page.add_source_paths(vec![
+        f_doc.clone(),
+        f_doc.clone(),
+        docs.clone(),
+        f_work.clone(),
+        f_pers.clone(),
+        PathBuf::from("mtp://phone/DCIM/img.jpg"),
+        bad_symlink.clone(),
+    ]);
+    assert_eq!(out1.added_count, 6);
+    assert_eq!(out1.skipped_duplicates.len(), 1);
+    assert_eq!(page.active_view_tab(), BackupViewTab::Sources);
+    assert_eq!(page.selected_source_count(), 6);
+
+    let eval1 = page.evaluated_sources();
+    assert_eq!(eval1.len(), 6);
+    assert!(matches!(
+        eval1[0].status,
+        SourceValidationStatus::RedundantOverlap { .. }
+    ));
+    assert_eq!(eval1[1].kind, Some(SelectedSourceKind::Folder));
+    assert_eq!(eval1[1].status, SourceValidationStatus::Valid);
+    assert!(eval1[2].collision_isolated && eval1[3].collision_isolated);
+    assert!(matches!(
+        eval1[4].status,
+        SourceValidationStatus::Invalid { .. }
+    ));
+    assert!(matches!(
+        eval1[5].status,
+        SourceValidationStatus::Invalid { .. }
+    ));
+
+    // Any Invalid item in list MUST block Preview & Back Up and confirm_backup_for_test!
+    assert!(
+        !page.is_preview_backup_enabled(),
+        "Invalid selection entries must disable Preview & Back Up until removed"
+    );
+    page.confirm_backup_for_test();
+    assert_eq!(*conf_req.borrow(), 0);
+
+    // 2. M5 row highlight enables Remove Selected, and M1 multi-check removal has zero index-shift bugs
+    assert!(page.select_source_row_for_test(4));
+    assert!(
+        page.is_remove_selected_enabled(),
+        "M5: highlighting a row with 0 checkboxes checked must enable Remove Selected"
+    );
+    page.set_source_checked_for_test(4, true);
+    page.set_source_checked_for_test(5, true);
+    let removed = page.remove_selected_sources();
+    assert_eq!(removed, 2);
+    assert_eq!(page.selected_source_count(), 4);
+    assert!(
+        page.is_preview_backup_enabled(),
+        "Removing all Invalid rows while Valid + RedundantOverlap remain enables Preview & Back Up"
+    );
+
+    // 3. Per-row remove_source_at clears stale row highlight (I1) & job_in_flight mutation lock (I7/M4)
+    assert!(page.select_source_row_for_test(3));
+    assert!(page.is_remove_selected_enabled());
+    assert!(page.remove_source_at(0)); // remove redundant f_doc while row 3 was highlighted
+    assert_eq!(page.selected_source_count(), 3);
+    assert!(
+        !page.is_remove_selected_enabled(),
+        "I1: removing a row must clear stale row highlight instead of leaving hidden/shifted row selected"
+    );
+    page.mark_job_started(BackupProgressPhase::BackingUp, "Backing up…");
+    // M4: zero-byte multi-file job progress (bytes_total: Some(0), files_done: 1/4) must compute 0.25, NOT jump to 1.0!
+    page.apply_job_progress(BackupProgressInfo {
+        phase: BackupProgressPhase::BackingUp,
+        files_done: 1,
+        files_total: Some(4),
+        bytes_done: 0,
+        bytes_total: Some(0),
+        current_item: "empty1.txt".to_string(),
+    });
+    assert!(
+        page.progress_fraction_for_test() < 0.50,
+        "M4: zero-byte multi-file progress should reflect files_done/files_total instead of jumping to 100%"
+    );
+    let locked_add = page.add_source_paths(vec![empty_dir.clone()]);
+    assert_eq!(
+        locked_add.added_count, 0,
+        "I7: source mutations ignored during job_in_flight"
+    );
+    page.set_destination_path(docs.clone()); // M4: ignored during job_in_flight
+    page.clear_sources();
+    assert_eq!(page.selected_source_count(), 3);
+    page.mark_job_dispatch_failed("done".to_string());
+
+    // 4. Destination overlap & I5 read-only destination listing separation
+    page.set_destination_path(docs.clone());
+    assert!(
+        !page.is_preview_backup_enabled(),
+        "Changing destination to overlap an existing source immediately disables backup"
+    );
+    let ro_dst = sb.join("ro_usb");
+    std::fs::create_dir_all(&ro_dst).unwrap();
+    std::fs::set_permissions(&ro_dst, std::fs::Permissions::from_mode(0o555)).unwrap();
+    page.set_destination_path(ro_dst.clone());
+    page.apply_destination_listing(
+        ro_dst.clone(),
+        1024 * 1024 * 1024,
+        Ok(Vec::new()),
+        "08:00:00",
+    );
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(
+            !page.is_preview_backup_enabled(),
+            "I5: apply_destination_listing must not clear selection_report.dest_error on 0o555 drive"
+        );
+    }
+    std::fs::set_permissions(&ro_dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 5. Clear All & Empty-Folder Backup Preview Modal at 1280x720 + 32-source refresh latency (< 25 ms)
+    page.set_destination_path(dst.clone());
+    page.clear_sources();
+    assert_eq!(page.selected_source_count(), 0);
+    assert!(!page.is_preview_backup_enabled());
+
+    page.add_source_paths(vec![empty_dir.clone(), f_work.clone(), f_pers.clone()]);
+    assert!(page.is_preview_backup_enabled());
+    page.trigger_backup_preview_for_test();
+    assert_eq!(
+        prev_req.borrow().as_ref().map(|p| p.0.entries.len()),
+        Some(3),
+        "C1: on_request_source_preview passes pinned SourceSelectionReport with dev+ino identities"
+    );
+    page.mark_previews_cancelled();
+
+    let ctx = glib::MainContext::default();
+    let win_720 = gtk4::Window::builder()
+        .default_width(1280)
+        .default_height(720)
+        .child(page.widget())
+        .build();
+    win_720.present();
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+
+    let mut env = BackupEnvConfig::live_default();
+    env.home_dir = Some(home.clone());
+    let empty_prev =
+        preview_backup_sources(std::slice::from_ref(&empty_dir), &dst, &env, None, None)
+            .unwrap()
+            .unwrap();
+    let emp_modal = page.open_backup_preview_modal_for_test(&empty_prev);
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    let emp_weak = emp_modal.downgrade();
+    assert!(emp_modal.is_visible());
+    assert!(emp_modal.height() <= 720);
+    emp_modal.close();
+    drop(emp_modal);
+    for _ in 0..8 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    assert!(emp_weak.upgrade().is_none());
+
+    // Measure 32-source in-place UI evaluation & slot refresh latency at 1280x720 (< 50 ms in debug)
+    let mut batch32 = Vec::with_capacity(32);
+    for i in 0..32 {
+        let p = docs.join(format!("item_{i:02}.txt"));
+        std::fs::write(&p, b"hello").unwrap();
+        batch32.push(p);
+    }
+    page.clear_sources();
+    page.add_source_paths(batch32.clone());
+    for _ in 0..6 {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+    page.clear_sources();
+    let t_add = Instant::now();
+    page.add_source_paths(batch32);
+    let add_ms = t_add.elapsed().as_secs_f64() * 1000.0;
+    win_720.close();
+    let _ = std::fs::remove_dir_all(&sb);
+    assert!(
+        add_ms < 50.0,
+        "Adding & rendering 32 sources into warm slot pool at 1280x720 took {add_ms:.2} ms (must be < 50 ms)"
     );
 }

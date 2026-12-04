@@ -2,10 +2,12 @@
 // Copyright (C) 2026 Mukutist
 
 use crate::system::backup_recovery::{
-    push_history_record, sanitize_display_text, BackupEnvConfig, BackupHistoryRecord,
-    BackupJobCompletion, BackupOpStatus, BackupProgressInfo, BackupProgressPhase,
-    BackupSnapshotSummary, IntegrityStatus, RestoreConflictPolicy, RestorePreview,
-    SnapshotConsistency, SourceBackupPreview,
+    evaluate_source_selection, merge_incremental_source_paths, push_history_record,
+    sanitize_display_text, BackupEnvConfig, BackupHistoryRecord, BackupJobCompletion,
+    BackupOpStatus, BackupProgressInfo, BackupProgressPhase, BackupSnapshotSummary,
+    ConfirmedBackupSource, EvaluatedSourceEntry, IntegrityStatus, RestoreConflictPolicy,
+    RestorePreview, SelectedSourceKind, SnapshotConsistency, SourceAddOutcome, SourceBackupPreview,
+    SourceSelectionReport, SourceValidationStatus,
 };
 use crate::ui::components::page_header::PageHeader;
 use crate::ui::components::status_badge::{BadgeTone, StatusBadge};
@@ -19,18 +21,50 @@ use std::rc::{Rc, Weak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupViewTab {
+    Sources,
     Snapshots,
     History,
 }
 
 pub struct BackupPageCallbacks {
     pub on_refresh_destination: Rc<dyn Fn(PathBuf)>,
-    pub on_request_source_preview: Rc<dyn Fn(PathBuf, PathBuf)>,
-    pub on_confirm_backup: Rc<dyn Fn(PathBuf, PathBuf)>,
+    pub on_request_source_preview: Rc<dyn Fn(SourceSelectionReport, PathBuf)>,
+    pub on_confirm_backup: Rc<dyn Fn(Vec<ConfirmedBackupSource>, PathBuf)>,
     pub on_request_verify: Rc<dyn Fn(PathBuf)>,
     pub on_request_restore_preview: Rc<dyn Fn(PathBuf, PathBuf)>,
     pub on_confirm_restore: Rc<dyn Fn(PathBuf, PathBuf, RestoreConflictPolicy)>,
     pub on_cancel_active: Rc<dyn Fn()>,
+}
+
+#[derive(Clone)]
+struct SelectedSourceItem {
+    raw_path: PathBuf,
+    checked: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RenderedSourceRow {
+    checked: bool,
+    interactive: bool,
+    title: String,
+    subtitle: String,
+    type_txt: &'static str,
+    size_txt: String,
+    badge_tone: BadgeTone,
+    badge_text: &'static str,
+}
+
+struct SourceRowSlot {
+    list_row: gtk4::ListBoxRow,
+    slot_index: Rc<Cell<usize>>,
+    check_btn: gtk4::CheckButton,
+    title_lbl: gtk4::Label,
+    sub_lbl: gtk4::Label,
+    type_lbl: gtk4::Label,
+    size_lbl: gtk4::Label,
+    badge: StatusBadge,
+    remove_btn: gtk4::Button,
+    rendered: RefCell<Option<RenderedSourceRow>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -89,11 +123,12 @@ struct InspectorWidgets {
 
 struct MutableState {
     env: BackupEnvConfig,
-    source_path: Option<PathBuf>,
+    source_items: Vec<SelectedSourceItem>,
+    selection_report: SourceSelectionReport,
     last_source_preview: Option<SourceBackupPreview>,
     dest_path: Option<PathBuf>,
     dest_avail_bytes: Option<u64>,
-    dest_error: Option<String>,
+    dest_list_error: Option<String>,
     orphan_staging_count: u64,
     discard_verified_cache_on_next_list: bool,
     restore_target_path: Option<PathBuf>,
@@ -110,6 +145,7 @@ struct MutableState {
     progress_fraction: f64,
     progress_pulse: bool,
     latest_diagnostics: Vec<String>,
+    dialog_cancellable: gtk4::gio::Cancellable,
 }
 
 struct BackupRecoveryInner {
@@ -125,8 +161,10 @@ struct BackupRecoveryInner {
     op_val_lbl: gtk4::Label,
     op_sub_lbl: gtk4::Label,
     // Selector + Progress Bar Card
-    src_path_lbl: gtk4::Label,
-    choose_src_btn: gtk4::Button,
+    add_files_btn: gtk4::Button,
+    add_folders_btn: gtk4::Button,
+    remove_selected_btn: gtk4::Button,
+    clear_sources_btn: gtk4::Button,
     dst_path_lbl: gtk4::Label,
     choose_dst_btn: gtk4::Button,
     status_badge: StatusBadge,
@@ -134,10 +172,15 @@ struct BackupRecoveryInner {
     status_text_lbl: gtk4::Label,
     preview_backup_btn: gtk4::Button,
     cancel_btn: gtk4::Button,
-    // Left Panel: Segmented Snapshots / History Views
+    // Left Panel: 3 Segmented Tabs (Selected Sources / Snapshots / History)
+    tab_sources_btn: gtk4::Button,
     tab_snapshots_btn: gtk4::Button,
     tab_history_btn: gtk4::Button,
     view_stack: gtk4::Stack,
+    src_content_stack: gtk4::Stack,
+    src_empty_lbl: gtk4::Label,
+    src_list_box: gtk4::ListBox,
+    src_slots: RefCell<Vec<SourceRowSlot>>,
     snap_content_stack: gtk4::Stack,
     snap_empty_lbl: gtk4::Label,
     snap_list_box: gtk4::ListBox,
@@ -174,20 +217,30 @@ impl BackupRecoveryPage {
         let hdr_cb = hdr_slot.clone();
         let header = PageHeader::new_with_refresh(
             "Backup & Recovery",
-            "Back up user folders with SHA-256 manifests, verify snapshot integrity, and restore safely",
+            "Select individual files and folders, verify SHA-256 manifests, and restore safely",
             move || {
                 if let Some(weak) = hdr_cb.borrow().as_ref() {
                     if let Some(rc) = weak.upgrade() {
-                        let (dest_opt, busy) = {
+                        let (dest_opt, busy, cancel_prev) = {
                             let mut st = rc.state.borrow_mut();
                             let busy = st.job_in_flight;
                             let dest_opt = st.dest_path.clone();
-                            if !busy && dest_opt.is_some() {
-                                st.discard_verified_cache_on_next_list = true;
+                            let mut was_prev = false;
+                            if !busy {
+                                recompute_selection_report(&mut st);
+                                was_prev = cancel_in_flight_preview_ui(&mut st);
+                                sync_selection_status_banner(&mut st, None);
+                                if dest_opt.is_some() {
+                                    st.discard_verified_cache_on_next_list = true;
+                                }
                             }
-                            (dest_opt, busy)
+                            (dest_opt, busy, was_prev)
                         };
                         if !busy {
+                            refresh_all_ui(&rc);
+                            if cancel_prev {
+                                (rc.callbacks.on_cancel_active)();
+                            }
                             if let Some(dest) = dest_opt {
                                 rc.header.set_refreshing(true);
                                 (rc.callbacks.on_refresh_destination)(dest);
@@ -205,7 +258,7 @@ impl BackupRecoveryPage {
         cards_row.set_hexpand(true);
 
         let (c1, src_val_lbl, src_sub_lbl) = build_summary_card(
-            "Selected Source",
+            "Selected Sources",
             IconName::HardDrive,
             IconTone::Primary,
             Some("tone-primary"),
@@ -233,18 +286,47 @@ impl BackupRecoveryPage {
         ctrl_card.add_css_class("br-control-card");
         ctrl_card.set_hexpand(true);
 
+        // Keep `set_homogeneous(false)` so the 4 source action buttons take natural width without 1280x720 overflow
         let selectors_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-        selectors_row.set_homogeneous(true);
+        selectors_row.set_homogeneous(false);
         selectors_row.set_hexpand(true);
 
-        let (src_sel_box, src_path_lbl, choose_src_btn) =
-            build_folder_selector_box("Source:", "No source folder selected", "Choose Source…");
+        let src_actions_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        src_actions_box.set_valign(gtk4::Align::Center);
+        let src_cap = gtk4::Label::new(Some("Sources:"));
+        src_cap.add_css_class("label-md-muted");
+        src_cap.set_valign(gtk4::Align::Center);
+
+        let add_files_btn = gtk4::Button::with_label("Add Files…");
+        add_files_btn.add_css_class("sc-audit-btn");
+        add_files_btn.set_valign(gtk4::Align::Center);
+
+        let add_folders_btn = gtk4::Button::with_label("Add Folders…");
+        add_folders_btn.add_css_class("sc-audit-btn");
+        add_folders_btn.set_valign(gtk4::Align::Center);
+
+        let remove_selected_btn = gtk4::Button::with_label("Remove Selected");
+        remove_selected_btn.add_css_class("sc-audit-btn");
+        remove_selected_btn.set_valign(gtk4::Align::Center);
+        remove_selected_btn.set_sensitive(false);
+
+        let clear_sources_btn = gtk4::Button::with_label("Clear All");
+        clear_sources_btn.add_css_class("sc-audit-btn");
+        clear_sources_btn.set_valign(gtk4::Align::Center);
+        clear_sources_btn.set_sensitive(false);
+
+        src_actions_box.append(&src_cap);
+        src_actions_box.append(&add_files_btn);
+        src_actions_box.append(&add_folders_btn);
+        src_actions_box.append(&remove_selected_btn);
+        src_actions_box.append(&clear_sources_btn);
+
         let (dst_sel_box, dst_path_lbl, choose_dst_btn) = build_folder_selector_box(
             "Destination:",
             "No destination folder selected",
             "Choose Destination…",
         );
-        selectors_row.append(&src_sel_box);
+        selectors_row.append(&src_actions_box);
         selectors_row.append(&dst_sel_box);
         ctrl_card.append(&selectors_row);
 
@@ -260,7 +342,7 @@ impl BackupRecoveryPage {
         progress_bar.set_pulse_step(0.16);
 
         let status_text_lbl = gtk4::Label::new(Some(
-            "Select a user source folder and a destination folder to preview and create a SHA-256 verified backup.",
+            "Add files and/or folders, then choose a destination folder to preview and create a SHA-256 verified backup.",
         ));
         status_text_lbl.add_css_class("mono-xs-muted");
         status_text_lbl.add_css_class("tabular-nums");
@@ -292,29 +374,33 @@ impl BackupRecoveryPage {
         workspace.set_hexpand(true);
         workspace.set_vexpand(true);
 
-        // Left Panel: Segmented Snapshots / Operation History
+        // Left Panel: 3 Segmented Tabs (Selected Sources / Snapshots / History)
         let left_panel = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         left_panel.add_css_class("surface-panel");
         left_panel.set_hexpand(true);
         left_panel.set_vexpand(true);
 
-        let seg_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let seg_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         seg_bar.add_css_class("panel-header");
 
-        let tab_snapshots_btn = gtk4::Button::with_label("Snapshots in Destination (0)");
-        tab_snapshots_btn.add_css_class("sm-filter-pill");
-        tab_snapshots_btn.add_css_class("active");
+        let tab_sources_btn = gtk4::Button::with_label("Selected Sources (0)");
+        tab_sources_btn.add_css_class("sm-filter-pill");
+        tab_sources_btn.add_css_class("active");
 
-        let tab_history_btn = gtk4::Button::with_label("Operation History (0)");
+        let tab_snapshots_btn = gtk4::Button::with_label("Snapshots (0)");
+        tab_snapshots_btn.add_css_class("sm-filter-pill");
+
+        let tab_history_btn = gtk4::Button::with_label("History (0)");
         tab_history_btn.add_css_class("sm-filter-pill");
 
-        let seg_note = gtk4::Label::new(Some("User-folder snapshots • Non-destructive restore"));
+        let seg_note = gtk4::Label::new(Some("Files & folders • Non-destructive restore"));
         seg_note.add_css_class("mono-xs-muted");
         seg_note.set_hexpand(true);
         seg_note.set_halign(gtk4::Align::Fill);
         seg_note.set_xalign(1.0);
         seg_note.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
+        seg_bar.append(&tab_sources_btn);
         seg_bar.append(&tab_snapshots_btn);
         seg_bar.append(&tab_history_btn);
         seg_bar.append(&seg_note);
@@ -326,7 +412,60 @@ impl BackupRecoveryPage {
         view_stack.set_hexpand(true);
         view_stack.set_vexpand(true);
 
-        // Tab A: Snapshots in Destination
+        // Tab 1: Selected Sources
+        let src_tab_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        src_tab_box.set_hexpand(true);
+        src_tab_box.set_vexpand(true);
+
+        let src_tbl_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        src_tbl_hdr.add_css_class("tm-table-header");
+        src_tbl_hdr.append(&make_col_hdr("Source Name & Path", true, -1, 0.0));
+        src_tbl_hdr.append(&make_col_hdr("Type", false, 58, 0.5));
+        src_tbl_hdr.append(&make_col_hdr("Est. Size", false, 84, 1.0));
+        src_tbl_hdr.append(&make_col_hdr("Validation", false, 102, 0.5));
+        src_tbl_hdr.append(&make_col_hdr("Action", false, 64, 0.5));
+        src_tab_box.append(&src_tbl_hdr);
+
+        let src_content_stack = gtk4::Stack::new();
+        src_content_stack.set_vhomogeneous(false);
+        src_content_stack.set_hhomogeneous(false);
+        src_content_stack.set_hexpand(true);
+        src_content_stack.set_vexpand(true);
+
+        let src_empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        src_empty_box.set_valign(gtk4::Align::Center);
+        src_empty_box.set_halign(gtk4::Align::Center);
+        src_empty_box.set_margin_top(20);
+        src_empty_box.set_margin_bottom(20);
+        src_empty_box.set_margin_start(16);
+        src_empty_box.set_margin_end(16);
+        let src_empty_lbl = gtk4::Label::new(Some(
+            "No files or folders selected yet.\nUse 'Add Files…' and 'Add Folders…' above to combine individual files and directories in a single backup job.",
+        ));
+        src_empty_lbl.add_css_class("body-sm-muted");
+        src_empty_lbl.set_justify(gtk4::Justification::Center);
+        src_empty_lbl.set_wrap(true);
+        src_empty_box.append(&src_empty_lbl);
+        src_content_stack.add_named(&src_empty_box, Some("empty"));
+
+        let src_list_box = gtk4::ListBox::new();
+        src_list_box.set_selection_mode(gtk4::SelectionMode::Single);
+        src_list_box.add_css_class("sc-category-list");
+        let src_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .min_content_height(165)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&src_list_box)
+            .build();
+        src_content_stack.add_named(&src_scroll, Some("list"));
+        src_content_stack.set_visible_child_name("empty");
+        src_tab_box.append(&src_content_stack);
+
+        view_stack.add_named(&src_tab_box, Some("sources"));
+
+        // Tab 2: Snapshots in Destination
         let snap_tab_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         snap_tab_box.set_hexpand(true);
         snap_tab_box.set_vexpand(true);
@@ -378,7 +517,7 @@ impl BackupRecoveryPage {
 
         view_stack.add_named(&snap_tab_box, Some("snapshots"));
 
-        // Tab B: Session Operation History
+        // Tab 3: Session Operation History
         let hist_tab_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         hist_tab_box.set_hexpand(true);
         hist_tab_box.set_vexpand(true);
@@ -425,7 +564,7 @@ impl BackupRecoveryPage {
         hist_tab_box.append(&hist_content_stack);
 
         view_stack.add_named(&hist_tab_box, Some("history"));
-        view_stack.set_visible_child_name("snapshots");
+        view_stack.set_visible_child_name("sources");
         left_panel.append(&view_stack);
 
         // Persistent Bottom Diagnostics Strip
@@ -433,7 +572,7 @@ impl BackupRecoveryPage {
         bottom_strip.add_css_class("sc-audit-strip");
 
         let bottom_summary_lbl = gtk4::Label::new(Some(
-            "Safety policy: read-only on source • symlinks skipped • SHA-256 verified before restore",
+            "Safety policy: read-only on sources • symlinks blocked/skipped • SHA-256 verified before restore",
         ));
         bottom_summary_lbl.add_css_class("mono-xs-muted");
         bottom_summary_lbl.add_css_class("tabular-nums");
@@ -467,8 +606,10 @@ impl BackupRecoveryPage {
             snap_sub_lbl,
             op_val_lbl,
             op_sub_lbl,
-            src_path_lbl,
-            choose_src_btn,
+            add_files_btn,
+            add_folders_btn,
+            remove_selected_btn,
+            clear_sources_btn,
             dst_path_lbl,
             choose_dst_btn,
             status_badge,
@@ -476,9 +617,14 @@ impl BackupRecoveryPage {
             status_text_lbl,
             preview_backup_btn,
             cancel_btn,
+            tab_sources_btn,
             tab_snapshots_btn,
             tab_history_btn,
             view_stack,
+            src_content_stack,
+            src_empty_lbl,
+            src_list_box,
+            src_slots: RefCell::new(Vec::new()),
             snap_content_stack,
             snap_empty_lbl,
             snap_list_box,
@@ -492,29 +638,31 @@ impl BackupRecoveryPage {
             inspector,
             state: RefCell::new(MutableState {
                 env: BackupEnvConfig::live_default(),
-                source_path: None,
+                source_items: Vec::new(),
+                selection_report: SourceSelectionReport::default(),
                 last_source_preview: None,
                 dest_path: None,
                 dest_avail_bytes: None,
-                dest_error: None,
+                dest_list_error: None,
                 orphan_staging_count: 0,
                 discard_verified_cache_on_next_list: false,
                 restore_target_path: None,
                 snapshots: Vec::new(),
                 selected_bundle_path: None,
                 history: Vec::new(),
-                active_tab: BackupViewTab::Snapshots,
+                active_tab: BackupViewTab::Sources,
                 preview_in_flight: false,
                 job_in_flight: false,
                 cancelling: false,
                 status_tone: BadgeTone::Muted,
                 status_badge_txt: "Idle".to_string(),
                 status_detail_txt:
-                    "Select a user source folder and a destination folder to preview and create a SHA-256 verified backup."
+                    "Add files and/or folders, then choose a destination folder to preview and create a SHA-256 verified backup."
                         .to_string(),
                 progress_fraction: 0.0,
                 progress_pulse: false,
                 latest_diagnostics: Vec::new(),
+                dialog_cancellable: gtk4::gio::Cancellable::new(),
             }),
             callbacks,
         });
@@ -530,12 +678,38 @@ impl BackupRecoveryPage {
         &self.root
     }
 
+    pub fn cancel_open_dialogs(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        st.dialog_cancellable.cancel();
+        st.dialog_cancellable = gtk4::gio::Cancellable::new();
+    }
+
+    pub fn add_source_paths(&self, paths: Vec<PathBuf>) -> SourceAddOutcome {
+        add_source_paths_inner(&self.inner, paths)
+    }
+
     pub fn set_source_path(&self, path: PathBuf) {
         let cancel_stale_preview = {
             let mut st = self.inner.state.borrow_mut();
-            st.source_path = Some(path);
+            if st.job_in_flight {
+                return;
+            }
+            st.source_items.clear();
+            let mut raw = Vec::new();
+            let env_clone = st.env.clone();
+            let _ = merge_incremental_source_paths(&mut raw, vec![path], &env_clone);
+            for p in raw {
+                st.source_items.push(SelectedSourceItem {
+                    raw_path: p,
+                    checked: false,
+                });
+            }
             st.last_source_preview = None;
-            cancel_in_flight_preview_ui(&mut st)
+            st.active_tab = BackupViewTab::Sources;
+            recompute_selection_report(&mut st);
+            let was_prev = cancel_in_flight_preview_ui(&mut st);
+            sync_selection_status_banner(&mut st, None);
+            was_prev
         };
         refresh_all_ui(&self.inner);
         if cancel_stale_preview {
@@ -543,28 +717,95 @@ impl BackupRecoveryPage {
         }
     }
 
-    pub fn set_destination_path(&self, path: PathBuf) {
-        let (cancel_stale_preview, should_refresh) = {
+    pub fn remove_selected_sources(&self) -> usize {
+        remove_selected_sources_inner(&self.inner)
+    }
+
+    pub fn remove_source_at(&self, index: usize) -> bool {
+        remove_source_at_inner(&self.inner, index)
+    }
+
+    pub fn clear_sources(&self) {
+        clear_sources_inner(&self.inner);
+    }
+
+    pub fn set_source_checked_for_test(&self, index: usize, checked: bool) {
+        {
             let mut st = self.inner.state.borrow_mut();
+            if st.job_in_flight {
+                return;
+            }
+            if let Some(item) = st.source_items.get_mut(index) {
+                item.checked = checked;
+            }
+        }
+        refresh_tabs_and_lists(&self.inner);
+        refresh_status_and_sensitivity(&self.inner);
+    }
+
+    pub fn select_source_row_for_test(&self, index: usize) -> bool {
+        let ok = {
+            let slots = self.inner.src_slots.borrow();
+            if let Some(slot) = slots.get(index) {
+                if slot.list_row.is_visible() {
+                    self.inner.src_list_box.select_row(Some(&slot.list_row));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        refresh_status_and_sensitivity(&self.inner);
+        ok
+    }
+
+    pub fn selected_source_count(&self) -> usize {
+        self.inner.state.borrow().source_items.len()
+    }
+
+    pub fn evaluated_sources(&self) -> Vec<EvaluatedSourceEntry> {
+        self.inner.state.borrow().selection_report.entries.clone()
+    }
+
+    pub fn active_view_tab(&self) -> BackupViewTab {
+        self.inner.state.borrow().active_tab
+    }
+
+    pub fn is_remove_selected_enabled(&self) -> bool {
+        self.inner.remove_selected_btn.is_sensitive()
+    }
+
+    pub fn set_destination_path(&self, path: PathBuf) {
+        let cancel_stale_preview = {
+            let mut st = self.inner.state.borrow_mut();
+            if st.job_in_flight {
+                return;
+            }
             st.dest_path = Some(path.clone());
-            st.dest_error = None;
+            st.dest_list_error = None;
             st.orphan_staging_count = 0;
+            st.last_source_preview = None;
+            recompute_selection_report(&mut st);
             let was_prev = cancel_in_flight_preview_ui(&mut st);
-            (was_prev, !st.job_in_flight)
+            sync_selection_status_banner(&mut st, None);
+            was_prev
         };
         refresh_all_ui(&self.inner);
         if cancel_stale_preview {
             (self.inner.callbacks.on_cancel_active)();
         }
-        if should_refresh {
-            self.inner.header.set_refreshing(true);
-            (self.inner.callbacks.on_refresh_destination)(path);
-        }
+        self.inner.header.set_refreshing(true);
+        (self.inner.callbacks.on_refresh_destination)(path);
     }
 
     pub fn set_restore_target_path(&self, path: PathBuf) {
         let cancel_stale_preview = {
             let mut st = self.inner.state.borrow_mut();
+            if st.job_in_flight {
+                return;
+            }
             st.restore_target_path = Some(path);
             cancel_in_flight_preview_ui(&mut st)
         };
@@ -616,12 +857,11 @@ impl BackupRecoveryPage {
             let mut st = self.inner.state.borrow_mut();
             if st.dest_path.as_ref() != Some(&dest_path) {
                 st.dest_path = Some(dest_path);
+                recompute_selection_report(&mut st);
             }
             let discard_cache = std::mem::take(&mut st.discard_verified_cache_on_next_list);
             match result {
                 Ok(list) => {
-                    // Preserve Verified status across automatic refreshes, keyed by exact `bundle_path`
-                    // (cleared when the user explicitly clicks Refresh in the page header).
                     let prev_verified: std::collections::HashMap<
                         PathBuf,
                         (IntegrityStatus, String, Vec<String>),
@@ -661,13 +901,17 @@ impl BackupRecoveryPage {
                         .or_else(|| merged.first().map(|s| s.bundle_path.clone()));
 
                     st.dest_avail_bytes = Some(avail_bytes);
-                    st.dest_error = None;
+                    // Keep `dest_list_error` separate from `selection_report.dest_error` (I5)
+                    st.dest_list_error = None;
+                    if st.source_items.is_empty() && !merged.is_empty() {
+                        st.active_tab = BackupViewTab::Snapshots;
+                    }
                     st.selected_bundle_path = keep_sel;
                     st.snapshots = merged;
                 }
                 Err(err) => {
                     st.dest_avail_bytes = None;
-                    st.dest_error = Some(err.clone());
+                    st.dest_list_error = Some(err.clone());
                     st.orphan_staging_count = 0;
                     st.snapshots.clear();
                     st.selected_bundle_path = None;
@@ -771,6 +1015,8 @@ impl BackupRecoveryPage {
     pub fn mark_job_started(&self, phase: BackupProgressPhase, message: &str) {
         {
             let mut st = self.inner.state.borrow_mut();
+            st.dialog_cancellable.cancel();
+            st.dialog_cancellable = gtk4::gio::Cancellable::new();
             st.preview_in_flight = false;
             st.job_in_flight = true;
             st.cancelling = false;
@@ -831,6 +1077,14 @@ impl BackupRecoveryPage {
                     st.progress_fraction =
                         (progress.bytes_done as f64 / bt as f64).clamp(0.02, 0.99);
                     st.progress_pulse = false;
+                } else if let Some(ft) = progress.files_total {
+                    if ft > 0 {
+                        st.progress_fraction =
+                            (progress.files_done as f64 / ft as f64).clamp(0.02, 0.99);
+                    } else {
+                        st.progress_fraction = 1.0;
+                    }
+                    st.progress_pulse = false;
                 } else {
                     st.progress_fraction = 1.0;
                     st.progress_pulse = false;
@@ -846,6 +1100,10 @@ impl BackupRecoveryPage {
             }
         }
         refresh_status_and_sensitivity(&self.inner);
+    }
+
+    pub fn progress_fraction_for_test(&self) -> f64 {
+        self.inner.state.borrow().progress_fraction
     }
 
     pub fn mark_cancelling(&self) {
@@ -916,6 +1174,7 @@ impl BackupRecoveryPage {
             if let Some(b_out) = &completion.backup {
                 if let Some(bp) = &b_out.bundle_path {
                     st.selected_bundle_path = Some(bp.clone());
+                    st.active_tab = BackupViewTab::Snapshots;
                 }
                 need_dest_refresh = st.dest_path.clone();
             }
@@ -936,6 +1195,7 @@ impl BackupRecoveryPage {
             st.active_tab = tab;
         }
         refresh_tabs_and_lists(&self.inner);
+        refresh_status_and_sensitivity(&self.inner);
     }
 
     pub fn snapshot_row_count(&self) -> usize {
@@ -1064,12 +1324,23 @@ impl BackupRecoveryPage {
     }
 
     pub fn confirm_backup_for_test(&self) {
-        let pair = {
+        let payload = {
             let st = self.inner.state.borrow();
-            st.source_path.clone().zip(st.dest_path.clone())
+            if st.job_in_flight
+                || st.selection_report.valid_count == 0
+                || st.selection_report.invalid_count > 0
+                || st.selection_report.dest_error.is_some()
+                || st.dest_list_error.is_some()
+            {
+                None
+            } else {
+                st.dest_path
+                    .clone()
+                    .map(|dst| (st.selection_report.confirmed_sources.clone(), dst))
+            }
         };
-        if let Some((src, dst)) = pair {
-            (self.inner.callbacks.on_confirm_backup)(src, dst);
+        if let Some((confirmed, dst)) = payload {
+            (self.inner.callbacks.on_confirm_backup)(confirmed, dst);
         }
     }
 
@@ -1082,6 +1353,230 @@ impl BackupRecoveryPage {
         if let Some((bundle, target)) = pair {
             (self.inner.callbacks.on_confirm_restore)(bundle, target, policy);
         }
+    }
+}
+
+fn recompute_selection_report(st: &mut MutableState) {
+    let raw_paths: Vec<PathBuf> = st.source_items.iter().map(|i| i.raw_path.clone()).collect();
+    st.selection_report = evaluate_source_selection(&raw_paths, st.dest_path.as_deref(), &st.env);
+}
+
+fn sync_selection_status_banner(st: &mut MutableState, add_outcome: Option<&SourceAddOutcome>) {
+    if st.job_in_flight || st.preview_in_flight || st.cancelling {
+        return;
+    }
+
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(out) = add_outcome {
+        if !out.skipped_duplicates.is_empty() {
+            notes.push(format!(
+                "Skipped {} duplicate item(s) already in selection.",
+                out.skipped_duplicates.len()
+            ));
+        }
+        if out.capped_excess_count > 0 {
+            notes.push(format!(
+                "Selection capped at 256 top-level items (skipped {} excess); use 'Add Folders…' for bulk directories.",
+                out.capped_excess_count
+            ));
+        }
+    }
+
+    let rep = &st.selection_report;
+    if let Some(derr) = &rep.dest_error {
+        st.status_tone = BadgeTone::Danger;
+        st.status_badge_txt = "Destination Blocked".to_string();
+        st.status_detail_txt = derr.clone();
+        st.latest_diagnostics = vec![derr.clone()];
+        return;
+    }
+
+    if rep.invalid_count > 0 {
+        let first_err = rep
+            .entries
+            .iter()
+            .find_map(|e| match &e.status {
+                SourceValidationStatus::Invalid { reason } => Some(reason.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "Invalid source path selected.".to_string());
+        st.status_tone = BadgeTone::Danger;
+        st.status_badge_txt = format!("{} Invalid", rep.invalid_count);
+        st.status_detail_txt = format!(
+            "Remove {} invalid source(s) before starting backup: {first_err}",
+            rep.invalid_count
+        );
+        st.latest_diagnostics = vec![first_err];
+        return;
+    }
+
+    if st.source_items.is_empty() {
+        st.status_tone = BadgeTone::Muted;
+        st.status_badge_txt = "Idle".to_string();
+        st.status_detail_txt = if notes.is_empty() {
+            "Add files and/or folders, then choose a destination folder to preview and create a SHA-256 verified backup."
+                .to_string()
+        } else {
+            notes.join(" ")
+        };
+        st.progress_fraction = 0.0;
+        return;
+    }
+
+    if rep.overlap_count > 0 {
+        st.status_tone = BadgeTone::Warning;
+        st.status_badge_txt = "Overlap Dedup".to_string();
+        notes.insert(
+            0,
+            format!(
+                "{} valid source(s) ready • {} overlapping item(s) covered by a selected parent folder (backed up once).",
+                rep.valid_count, rep.overlap_count
+            ),
+        );
+        st.status_detail_txt = notes.join(" ");
+    } else {
+        st.status_tone = if st.dest_path.is_some() {
+            BadgeTone::Success
+        } else {
+            BadgeTone::Info
+        };
+        st.status_badge_txt = if st.dest_path.is_some() {
+            "Ready".to_string()
+        } else {
+            "Select Dest".to_string()
+        };
+        let dest_tail = if st.dest_path.is_some() {
+            "Click Preview & Back Up… to inspect payload."
+        } else {
+            "Choose a destination folder to continue."
+        };
+        notes.insert(
+            0,
+            format!(
+                "{} valid source(s) selected ({} file(s), {} folder(s)). {dest_tail}",
+                rep.valid_count, rep.valid_file_count, rep.valid_folder_count
+            ),
+        );
+        st.status_detail_txt = notes.join(" ");
+    }
+}
+
+fn add_source_paths_inner(rc: &Rc<BackupRecoveryInner>, paths: Vec<PathBuf>) -> SourceAddOutcome {
+    let (outcome, cancel_prev) = {
+        let mut st = rc.state.borrow_mut();
+        if st.job_in_flight {
+            return SourceAddOutcome::default();
+        }
+        let mut raw_vec: Vec<PathBuf> =
+            st.source_items.iter().map(|i| i.raw_path.clone()).collect();
+        let prev_len = raw_vec.len();
+        let env_clone = st.env.clone();
+        let outcome = merge_incremental_source_paths(&mut raw_vec, paths, &env_clone);
+        for new_p in raw_vec.into_iter().skip(prev_len) {
+            st.source_items.push(SelectedSourceItem {
+                raw_path: new_p,
+                checked: false,
+            });
+        }
+        st.last_source_preview = None;
+        st.active_tab = BackupViewTab::Sources;
+        recompute_selection_report(&mut st);
+        let was_prev = cancel_in_flight_preview_ui(&mut st);
+        sync_selection_status_banner(&mut st, Some(&outcome));
+        (outcome, was_prev)
+    };
+    refresh_all_ui(rc);
+    if cancel_prev {
+        (rc.callbacks.on_cancel_active)();
+    }
+    outcome
+}
+
+fn remove_selected_sources_inner(rc: &Rc<BackupRecoveryInner>) -> usize {
+    let highlighted_idx = rc
+        .src_list_box
+        .selected_row()
+        .filter(|r| r.is_visible())
+        .map(|r| r.index())
+        .filter(|&i| i >= 0)
+        .map(|i| i as usize);
+
+    let (removed, cancel_prev) = {
+        let mut st = rc.state.borrow_mut();
+        if st.job_in_flight || st.source_items.is_empty() {
+            return 0;
+        }
+        let any_checked = st.source_items.iter().any(|i| i.checked);
+        let before = st.source_items.len();
+        if any_checked {
+            st.source_items.retain(|i| !i.checked);
+        } else if let Some(h_idx) = highlighted_idx {
+            if h_idx < st.source_items.len() {
+                st.source_items.remove(h_idx);
+            }
+        }
+        let removed = before.saturating_sub(st.source_items.len());
+        if removed == 0 {
+            return 0;
+        }
+        st.last_source_preview = None;
+        recompute_selection_report(&mut st);
+        let was_prev = cancel_in_flight_preview_ui(&mut st);
+        sync_selection_status_banner(&mut st, None);
+        (removed, was_prev)
+    };
+    rc.syncing_selection.set(true);
+    rc.src_list_box.select_row(gtk4::ListBoxRow::NONE);
+    rc.syncing_selection.set(false);
+    refresh_all_ui(rc);
+    if cancel_prev {
+        (rc.callbacks.on_cancel_active)();
+    }
+    removed
+}
+
+fn remove_source_at_inner(rc: &Rc<BackupRecoveryInner>, index: usize) -> bool {
+    let cancel_prev = {
+        let mut st = rc.state.borrow_mut();
+        if st.job_in_flight || index >= st.source_items.len() {
+            return false;
+        }
+        st.source_items.remove(index);
+        st.last_source_preview = None;
+        recompute_selection_report(&mut st);
+        let was_prev = cancel_in_flight_preview_ui(&mut st);
+        sync_selection_status_banner(&mut st, None);
+        was_prev
+    };
+    rc.syncing_selection.set(true);
+    rc.src_list_box.select_row(gtk4::ListBoxRow::NONE);
+    rc.syncing_selection.set(false);
+    refresh_all_ui(rc);
+    if cancel_prev {
+        (rc.callbacks.on_cancel_active)();
+    }
+    true
+}
+
+fn clear_sources_inner(rc: &Rc<BackupRecoveryInner>) {
+    let cancel_prev = {
+        let mut st = rc.state.borrow_mut();
+        if st.job_in_flight || st.source_items.is_empty() {
+            return;
+        }
+        st.source_items.clear();
+        st.last_source_preview = None;
+        recompute_selection_report(&mut st);
+        let was_prev = cancel_in_flight_preview_ui(&mut st);
+        sync_selection_status_banner(&mut st, None);
+        was_prev
+    };
+    rc.syncing_selection.set(true);
+    rc.src_list_box.select_row(gtk4::ListBoxRow::NONE);
+    rc.syncing_selection.set(false);
+    refresh_all_ui(rc);
+    if cancel_prev {
+        (rc.callbacks.on_cancel_active)();
     }
 }
 
@@ -1298,7 +1793,6 @@ fn build_inspector_panel() -> (gtk4::Box, InspectorWidgets) {
     notes_box.append(&notes_scroll);
     card.append(&notes_box);
 
-    // Restore Target Selector inside Inspector
     let tgt_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let tgt_cap = gtk4::Label::new(Some("Restore To:"));
     tgt_cap.add_css_class("body-sm-muted");
@@ -1355,6 +1849,115 @@ fn build_inspector_panel() -> (gtk4::Box, InspectorWidgets) {
             restore_btn,
         },
     )
+}
+
+fn create_source_row_slot(
+    inner_weak: Weak<BackupRecoveryInner>,
+    initial_idx: usize,
+) -> SourceRowSlot {
+    let list_row = gtk4::ListBoxRow::new();
+    let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+
+    let slot_index = Rc::new(Cell::new(initial_idx));
+
+    let check_btn = gtk4::CheckButton::new();
+    check_btn.set_valign(gtk4::Align::Center);
+    {
+        let wk = inner_weak.clone();
+        let idx_cell = slot_index.clone();
+        check_btn.connect_toggled(move |btn| {
+            let Some(rc) = wk.upgrade() else {
+                return;
+            };
+            if rc.syncing_selection.get() {
+                return;
+            }
+            {
+                let mut st = rc.state.borrow_mut();
+                if st.job_in_flight {
+                    return;
+                }
+                if let Some(item) = st.source_items.get_mut(idx_cell.get()) {
+                    item.checked = btn.is_active();
+                }
+            }
+            refresh_status_and_sensitivity(&rc);
+        });
+    }
+
+    let left = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    left.set_hexpand(true);
+    let title_lbl = gtk4::Label::new(None);
+    title_lbl.add_css_class("body-md");
+    title_lbl.set_halign(gtk4::Align::Fill);
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+
+    let sub_lbl = gtk4::Label::new(None);
+    sub_lbl.add_css_class("mono-xs-muted");
+    sub_lbl.set_halign(gtk4::Align::Fill);
+    sub_lbl.set_xalign(0.0);
+    sub_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    left.append(&title_lbl);
+    left.append(&sub_lbl);
+
+    let type_wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    type_wrap.set_size_request(58, -1);
+    type_wrap.set_halign(gtk4::Align::Center);
+    type_wrap.set_valign(gtk4::Align::Center);
+    let type_lbl = gtk4::Label::new(Some("File"));
+    type_lbl.add_css_class("br-type-pill");
+    type_wrap.append(&type_lbl);
+
+    let size_lbl = gtk4::Label::new(None);
+    size_lbl.add_css_class("mono-xs-muted");
+    size_lbl.add_css_class("tabular-nums");
+    size_lbl.set_size_request(84, -1);
+    size_lbl.set_halign(gtk4::Align::Fill);
+    size_lbl.set_valign(gtk4::Align::Center);
+    size_lbl.set_xalign(1.0);
+
+    let badge_wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    badge_wrap.set_size_request(102, -1);
+    badge_wrap.set_halign(gtk4::Align::Center);
+    badge_wrap.set_valign(gtk4::Align::Center);
+    let badge = StatusBadge::new(BadgeTone::Success, true, "Valid");
+    badge_wrap.append(badge.widget());
+
+    let remove_btn = gtk4::Button::with_label("Remove");
+    remove_btn.add_css_class("br-row-remove-btn");
+    remove_btn.set_size_request(64, -1);
+    remove_btn.set_valign(gtk4::Align::Center);
+    {
+        let wk = inner_weak;
+        let idx_cell = slot_index.clone();
+        remove_btn.connect_clicked(move |_| {
+            if let Some(rc) = wk.upgrade() {
+                let _ = remove_source_at_inner(&rc, idx_cell.get());
+            }
+        });
+    }
+
+    hbox.append(&check_btn);
+    hbox.append(&left);
+    hbox.append(&type_wrap);
+    hbox.append(&size_lbl);
+    hbox.append(&badge_wrap);
+    hbox.append(&remove_btn);
+    list_row.set_child(Some(&hbox));
+
+    SourceRowSlot {
+        list_row,
+        slot_index,
+        check_btn,
+        title_lbl,
+        sub_lbl,
+        type_lbl,
+        size_lbl,
+        badge,
+        remove_btn,
+        rendered: RefCell::new(None),
+    }
 }
 
 fn create_snapshot_row_slot() -> SnapshotRowSlot {
@@ -1468,7 +2071,7 @@ fn set_label_if_changed(lbl: &gtk4::Label, next: &str) {
     }
 }
 
-fn refresh_all_ui(inner: &BackupRecoveryInner) {
+fn refresh_all_ui(inner: &Rc<BackupRecoveryInner>) {
     refresh_summary_cards(inner);
     refresh_tabs_and_lists(inner);
     refresh_inspector_and_sensitivity(inner);
@@ -1477,38 +2080,67 @@ fn refresh_all_ui(inner: &BackupRecoveryInner) {
 
 fn refresh_summary_cards(inner: &BackupRecoveryInner) {
     let st = inner.state.borrow();
+    let rep = &st.selection_report;
 
-    // Card 1: Selected Source
-    if let Some(src) = &st.source_path {
-        let short_name = src
-            .file_name()
-            .map(|n| sanitize_display_text(&n.to_string_lossy()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| st.env.abbreviate_path(src));
-        set_label_if_changed(&inner.src_val_lbl, &short_name);
-        let sub = if let Some(prev) = &st.last_source_preview {
-            format!(
-                "{} file(s) • {}",
-                prev.file_count,
-                format_bytes_short(prev.total_bytes)
-            )
-        } else {
-            st.env.abbreviate_path(src)
-        };
-        set_label_if_changed(&inner.src_sub_lbl, &sub);
-        set_label_if_changed(&inner.src_path_lbl, &st.env.abbreviate_path(src));
+    // Card 1: Selected Sources (zero filesystem syscalls — reads cached `selection_report`)
+    if st.source_items.is_empty() {
+        set_label_if_changed(&inner.src_val_lbl, "No Sources");
+        set_label_if_changed(&inner.src_sub_lbl, "Add files or folders to back up");
+    } else if rep.invalid_count > 0 {
+        set_label_if_changed(
+            &inner.src_val_lbl,
+            &format!("{} Invalid", rep.invalid_count),
+        );
+        set_label_if_changed(
+            &inner.src_sub_lbl,
+            &format!(
+                "{} valid • remove invalid item(s) to continue",
+                rep.valid_count
+            ),
+        );
     } else {
-        set_label_if_changed(&inner.src_val_lbl, "Not Selected");
-        set_label_if_changed(&inner.src_sub_lbl, "Choose a user folder to back up");
-        set_label_if_changed(&inner.src_path_lbl, "No source folder selected");
+        set_label_if_changed(
+            &inner.src_val_lbl,
+            &format!(
+                "{} {}",
+                rep.valid_count,
+                if rep.valid_count == 1 {
+                    "Source"
+                } else {
+                    "Sources"
+                }
+            ),
+        );
+        let size_hint = if let Some(prev) = &st.last_source_preview {
+            format_bytes_short(prev.total_bytes)
+        } else if rep.has_unscanned_folders {
+            if rep.known_file_bytes > 0 {
+                format!(
+                    "{}+ (scan on preview)",
+                    format_bytes_short(rep.known_file_bytes)
+                )
+            } else {
+                "Size scanned on preview".to_string()
+            }
+        } else {
+            format_bytes_short(rep.known_file_bytes)
+        };
+        let mut sub = format!(
+            "{}f, {}d • {}",
+            rep.valid_file_count, rep.valid_folder_count, size_hint
+        );
+        if rep.overlap_count > 0 {
+            sub.push_str(&format!(" • {} dedup", rep.overlap_count));
+        }
+        set_label_if_changed(&inner.src_sub_lbl, &sub);
     }
 
     // Card 2: Destination Space
     if let Some(dst) = &st.dest_path {
         let disp = st.env.abbreviate_path(dst);
         set_label_if_changed(&inner.dst_path_lbl, &disp);
-        if let Some(err) = &st.dest_error {
-            set_label_if_changed(&inner.dst_val_lbl, "Unavailable");
+        if let Some(err) = rep.dest_error.as_ref().or(st.dest_list_error.as_ref()) {
+            set_label_if_changed(&inner.dst_val_lbl, "Restricted");
             set_label_if_changed(&inner.dst_sub_lbl, err);
         } else if let Some(avail) = st.dest_avail_bytes {
             set_label_if_changed(
@@ -1600,46 +2232,187 @@ fn refresh_summary_cards(inner: &BackupRecoveryInner) {
         set_label_if_changed(&inner.op_sub_lbl, "Session history is empty");
         set_label_if_changed(
             &inner.bottom_summary_lbl,
-            "Safety policy: read-only on source • symlinks skipped • SHA-256 verified before restore",
+            "Safety policy: read-only on sources • symlinks blocked/skipped • SHA-256 verified before restore",
         );
     }
 }
 
-fn refresh_tabs_and_lists(inner: &BackupRecoveryInner) {
-    let (active_tab, snaps_len, hist_len, has_dest, dest_err, sel_bundle) = {
+fn refresh_tabs_and_lists(inner: &Rc<BackupRecoveryInner>) {
+    let (active_tab, sources_len, snaps_len, hist_len, has_dest, dest_err, sel_bundle, interactive) = {
         let st = inner.state.borrow();
         (
             st.active_tab,
+            st.source_items.len(),
             st.snapshots.len(),
             st.history.len(),
             st.dest_path.is_some(),
-            st.dest_error.clone(),
+            st.dest_list_error.clone(),
             st.selected_bundle_path.clone(),
+            !st.job_in_flight,
         )
     };
 
     inner
+        .tab_sources_btn
+        .set_label(&format!("Selected Sources ({sources_len})"));
+    inner
         .tab_snapshots_btn
-        .set_label(&format!("Snapshots in Destination ({snaps_len})"));
+        .set_label(&format!("Snapshots ({snaps_len})"));
     inner
         .tab_history_btn
-        .set_label(&format!("Operation History ({hist_len})"));
+        .set_label(&format!("History ({hist_len})"));
 
     match active_tab {
+        BackupViewTab::Sources => {
+            inner.tab_sources_btn.add_css_class("active");
+            inner.tab_snapshots_btn.remove_css_class("active");
+            inner.tab_history_btn.remove_css_class("active");
+            inner.view_stack.set_visible_child_name("sources");
+        }
         BackupViewTab::Snapshots => {
+            inner.tab_sources_btn.remove_css_class("active");
             inner.tab_snapshots_btn.add_css_class("active");
             inner.tab_history_btn.remove_css_class("active");
             inner.view_stack.set_visible_child_name("snapshots");
         }
         BackupViewTab::History => {
+            inner.tab_sources_btn.remove_css_class("active");
             inner.tab_snapshots_btn.remove_css_class("active");
             inner.tab_history_btn.add_css_class("active");
             inner.view_stack.set_visible_child_name("history");
         }
     }
 
-    // Update Snapshots list in-place (reusing row widgets while bounding hidden pool <= 64)
+    // 1. Update Selected Sources list in-place (drop `state` borrow BEFORE GTK widget mutations so I1/M1 never panic!)
+    if sources_len == 0 {
+        inner.syncing_selection.set(true);
+        inner.src_list_box.select_row(gtk4::ListBoxRow::NONE);
+        {
+            let mut sslots = inner.src_slots.borrow_mut();
+            while sslots.len() > 64 {
+                if let Some(extra) = sslots.pop() {
+                    inner.src_list_box.remove(&extra.list_row);
+                }
+            }
+            for s in sslots.iter() {
+                s.list_row.set_visible(false);
+            }
+        }
+        inner.syncing_selection.set(false);
+        set_label_if_changed(
+            &inner.src_empty_lbl,
+            "No files or folders selected yet.\nUse 'Add Files…' and 'Add Folders…' above to combine individual files and directories in a single backup job.",
+        );
+        inner.src_content_stack.set_visible_child_name("empty");
+    } else {
+        inner.src_content_stack.set_visible_child_name("list");
+        let rows_data: Vec<RenderedSourceRow> = {
+            let st = inner.state.borrow();
+            st.source_items
+                .iter()
+                .zip(st.selection_report.entries.iter())
+                .map(|(item, ev)| {
+                    let type_txt = match ev.kind {
+                        Some(SelectedSourceKind::File) => "File",
+                        Some(SelectedSourceKind::Folder) => "Folder",
+                        None => "Unknown",
+                    };
+                    let size_txt = match (ev.kind, ev.estimated_bytes, &ev.status) {
+                        (_, _, SourceValidationStatus::Invalid { .. }) => "—".to_string(),
+                        (Some(SelectedSourceKind::File), Some(b), _) => format_bytes_short(b),
+                        (Some(SelectedSourceKind::Folder), _, _) => "On preview".to_string(),
+                        _ => "—".to_string(),
+                    };
+                    let (badge_tone, badge_text, subtitle) = match &ev.status {
+                        SourceValidationStatus::Valid => {
+                            let arch = ev.archive_display.as_deref().unwrap_or(&ev.name_display);
+                            let sub = if ev.collision_isolated {
+                                format!(
+                                    "{}  →  payload/{arch} (collision-isolated)",
+                                    ev.path_display
+                                )
+                            } else {
+                                format!("{}  →  payload/{arch}", ev.path_display)
+                            };
+                            (BadgeTone::Success, "Valid", sub)
+                        }
+                        SourceValidationStatus::RedundantOverlap {
+                            covered_by_display, ..
+                        } => (
+                            BadgeTone::Warning,
+                            "Overlap",
+                            format!(
+                                "{}  •  Included inside '{covered_by_display}' (backed up once)",
+                                ev.path_display
+                            ),
+                        ),
+                        SourceValidationStatus::Invalid { reason } => (
+                            BadgeTone::Danger,
+                            "Invalid",
+                            format!("{}  •  {reason}", ev.path_display),
+                        ),
+                    };
+                    RenderedSourceRow {
+                        checked: item.checked,
+                        interactive,
+                        title: ev.name_display.clone(),
+                        subtitle,
+                        type_txt,
+                        size_txt,
+                        badge_tone,
+                        badge_text,
+                    }
+                })
+                .collect()
+        };
+
+        let mut sslots = inner.src_slots.borrow_mut();
+        inner.syncing_selection.set(true);
+        let keep_cap = rows_data.len().max(64);
+        while sslots.len() > keep_cap {
+            if let Some(extra) = sslots.pop() {
+                inner.src_list_box.remove(&extra.list_row);
+            }
+        }
+        while sslots.len() < rows_data.len() {
+            let idx = sslots.len();
+            let slot = create_source_row_slot(Rc::downgrade(inner), idx);
+            inner.src_list_box.append(&slot.list_row);
+            sslots.push(slot);
+        }
+
+        for (idx, slot) in sslots.iter().enumerate() {
+            slot.slot_index.set(idx);
+            if let Some(next) = rows_data.get(idx) {
+                slot.list_row.set_visible(true);
+                if slot.rendered.borrow().as_ref() != Some(next) {
+                    slot.check_btn.set_active(next.checked);
+                    slot.check_btn.set_sensitive(next.interactive);
+                    slot.remove_btn.set_sensitive(next.interactive);
+                    slot.title_lbl.set_text(&next.title);
+                    slot.sub_lbl.set_text(&next.subtitle);
+                    slot.type_lbl.set_text(next.type_txt);
+                    slot.size_lbl.set_text(&next.size_txt);
+                    slot.badge.set_state(next.badge_tone, next.badge_text);
+                    *slot.rendered.borrow_mut() = Some(next.clone());
+                }
+            } else {
+                slot.list_row.set_visible(false);
+            }
+        }
+        if let Some(sel_row) = inner.src_list_box.selected_row() {
+            let idx = sel_row.index();
+            if !sel_row.is_visible() || idx < 0 || (idx as usize) >= rows_data.len() {
+                inner.src_list_box.select_row(gtk4::ListBoxRow::NONE);
+            }
+        }
+        inner.syncing_selection.set(false);
+    }
+
+    // 2. Update Snapshots list in-place (drop `state` borrow BEFORE mutating `snap_list_box` so I1 never panics!)
     if snaps_len == 0 {
+        inner.syncing_selection.set(true);
+        inner.snap_list_box.select_row(gtk4::ListBoxRow::NONE);
         {
             let mut slots = inner.snap_slots.borrow_mut();
             while slots.len() > 64 {
@@ -1647,73 +2420,88 @@ fn refresh_tabs_and_lists(inner: &BackupRecoveryInner) {
                     inner.snap_list_box.remove(&extra.list_row);
                 }
             }
+            for s in slots.iter() {
+                s.list_row.set_visible(false);
+            }
         }
+        inner.syncing_selection.set(false);
         let empty_msg = if let Some(err) = dest_err {
             format!("Destination unavailable:\n{err}")
         } else if !has_dest {
             "No backup destination selected yet.\nChoose a destination folder (local drive or mounted USB storage) to browse existing snapshots or create a new backup."
                 .to_string()
         } else {
-            "No BANYUX backup snapshots found in this destination folder.\nChoose a source folder above and click Preview & Back Up… to create your first verified snapshot."
+            "No BANYUX backup snapshots found in this destination folder.\nAdd files or folders above and click Preview & Back Up… to create your first verified snapshot."
                 .to_string()
         };
         set_label_if_changed(&inner.snap_empty_lbl, &empty_msg);
         inner.snap_content_stack.set_visible_child_name("empty");
     } else {
         inner.snap_content_stack.set_visible_child_name("list");
-        let st = inner.state.borrow();
-        let mut slots = inner.snap_slots.borrow_mut();
+        let (snap_rows_data, selected_idx): (Vec<RenderedSnapshotRow>, Option<usize>) = {
+            let st = inner.state.borrow();
+            let mut sel_idx = None;
+            let rows = st
+                .snapshots
+                .iter()
+                .enumerate()
+                .map(|(idx, snap)| {
+                    if sel_bundle.as_deref() == Some(snap.bundle_path.as_path()) {
+                        sel_idx = Some(idx);
+                    }
+                    let (tone, badge_txt) = integrity_visuals(snap.integrity);
+                    RenderedSnapshotRow {
+                        title: format!("{}  —  {}", snap.source_name, snap.snapshot_id),
+                        subtitle: format!(
+                            "From {} • {}",
+                            snap.source_display,
+                            snap.consistency.label()
+                        ),
+                        created: snap.created_display.clone(),
+                        scope_txt: format!(
+                            "{} • {}f",
+                            format_bytes_short(snap.total_bytes),
+                            snap.file_count
+                        ),
+                        badge_tone: tone,
+                        badge_text: badge_txt,
+                    }
+                })
+                .collect();
+            (rows, sel_idx)
+        };
 
-        let keep_cap = st.snapshots.len().max(64);
+        let mut slots = inner.snap_slots.borrow_mut();
+        inner.syncing_selection.set(true);
+
+        let keep_cap = snap_rows_data.len().max(64);
         while slots.len() > keep_cap {
             if let Some(extra) = slots.pop() {
                 inner.snap_list_box.remove(&extra.list_row);
             }
         }
-        while slots.len() < st.snapshots.len() {
+        while slots.len() < snap_rows_data.len() {
             let slot = create_snapshot_row_slot();
             inner.snap_list_box.append(&slot.list_row);
             slots.push(slot);
         }
 
-        let mut selected_idx = None;
         for (idx, slot) in slots.iter().enumerate() {
-            if let Some(snap) = st.snapshots.get(idx) {
+            if let Some(next) = snap_rows_data.get(idx) {
                 slot.list_row.set_visible(true);
-                let (tone, badge_txt) = integrity_visuals(snap.integrity);
-                let next = RenderedSnapshotRow {
-                    title: format!("{}  —  {}", snap.source_name, snap.snapshot_id),
-                    subtitle: format!(
-                        "From {} • {}",
-                        snap.source_display,
-                        snap.consistency.label()
-                    ),
-                    created: snap.created_display.clone(),
-                    scope_txt: format!(
-                        "{} • {}f",
-                        format_bytes_short(snap.total_bytes),
-                        snap.file_count
-                    ),
-                    badge_tone: tone,
-                    badge_text: badge_txt,
-                };
-                if slot.rendered.borrow().as_ref() != Some(&next) {
+                if slot.rendered.borrow().as_ref() != Some(next) {
                     slot.title_lbl.set_text(&next.title);
                     slot.sub_lbl.set_text(&next.subtitle);
                     slot.created_lbl.set_text(&next.created);
                     slot.scope_lbl.set_text(&next.scope_txt);
                     slot.badge.set_state(next.badge_tone, next.badge_text);
-                    *slot.rendered.borrow_mut() = Some(next);
-                }
-                if sel_bundle.as_deref() == Some(snap.bundle_path.as_path()) {
-                    selected_idx = Some(idx);
+                    *slot.rendered.borrow_mut() = Some(next.clone());
                 }
             } else {
                 slot.list_row.set_visible(false);
             }
         }
 
-        inner.syncing_selection.set(true);
         if let Some(idx) = selected_idx {
             if let Some(slot) = slots.get(idx) {
                 inner.snap_list_box.select_row(Some(&slot.list_row));
@@ -1724,7 +2512,7 @@ fn refresh_tabs_and_lists(inner: &BackupRecoveryInner) {
         inner.syncing_selection.set(false);
     }
 
-    // Update History list in-place
+    // 3. Update History list in-place
     if hist_len == 0 {
         inner.hist_content_stack.set_visible_child_name("empty");
     } else {
@@ -1862,6 +2650,12 @@ fn refresh_inspector_and_sensitivity(inner: &BackupRecoveryInner) {
 }
 
 fn refresh_status_and_sensitivity(inner: &BackupRecoveryInner) {
+    let highlighted_source_row = inner
+        .src_list_box
+        .selected_row()
+        .map(|r| r.is_visible() && r.index() >= 0)
+        .unwrap_or(false);
+
     let st = inner.state.borrow();
     inner
         .status_badge
@@ -1875,41 +2669,60 @@ fn refresh_status_and_sensitivity(inner: &BackupRecoveryInner) {
     }
 
     let idle = !st.job_in_flight && !st.preview_in_flight && !st.cancelling;
-    inner.choose_src_btn.set_sensitive(!st.job_in_flight);
-    inner.choose_dst_btn.set_sensitive(!st.job_in_flight);
+    let not_running_job = !st.job_in_flight;
+
+    inner.add_files_btn.set_sensitive(not_running_job);
+    inner.add_folders_btn.set_sensitive(not_running_job);
+    let any_checked = st.source_items.iter().any(|i| i.checked);
+    inner.remove_selected_btn.set_sensitive(
+        not_running_job && !st.source_items.is_empty() && (any_checked || highlighted_source_row),
+    );
+    inner
+        .clear_sources_btn
+        .set_sensitive(not_running_job && !st.source_items.is_empty());
+    inner.choose_dst_btn.set_sensitive(not_running_job);
     inner
         .inspector
         .choose_target_btn
-        .set_sensitive(!st.job_in_flight);
+        .set_sensitive(not_running_job);
 
-    inner.preview_backup_btn.set_sensitive(
-        idle && st.source_path.is_some() && st.dest_path.is_some() && st.dest_error.is_none(),
-    );
+    let can_preview_backup = idle
+        && st.selection_report.valid_count >= 1
+        && st.selection_report.invalid_count == 0
+        && st.dest_path.is_some()
+        && st.selection_report.dest_error.is_none()
+        && st.dest_list_error.is_none();
+    inner.preview_backup_btn.set_sensitive(can_preview_backup);
     inner
         .cancel_btn
         .set_sensitive((st.preview_in_flight || st.job_in_flight) && !st.cancelling);
 }
 
-fn request_source_preview_action(inner: &BackupRecoveryInner) {
+fn request_source_preview_action(inner: &Rc<BackupRecoveryInner>) {
     let pair = {
         let mut st = inner.state.borrow_mut();
         if st.job_in_flight || st.preview_in_flight || st.cancelling {
             return;
         }
-        let Some(src) = st.source_path.clone() else {
+        if st.selection_report.valid_count == 0
+            || st.selection_report.invalid_count > 0
+            || st.selection_report.dest_error.is_some()
+            || st.dest_list_error.is_some()
+        {
             return;
-        };
+        }
         let Some(dst) = st.dest_path.clone() else {
             return;
         };
+        let pinned_report = st.selection_report.clone();
         st.preview_in_flight = true;
         st.status_tone = BadgeTone::Info;
         st.status_badge_txt = "Scanning…".to_string();
         st.status_detail_txt =
-            "Scanning source folder read-only to calculate payload size and exclusions…"
+            "Scanning selected files and folders read-only to calculate payload size and layout…"
                 .to_string();
         st.progress_pulse = true;
-        (src, dst)
+        (pinned_report, dst)
     };
     refresh_all_ui(inner);
     (inner.callbacks.on_request_source_preview)(pair.0, pair.1);
@@ -1928,7 +2741,7 @@ fn request_verify_selected_action(inner: &BackupRecoveryInner) {
     }
 }
 
-fn request_restore_preview_action(inner: &BackupRecoveryInner) {
+fn request_restore_preview_action(inner: &Rc<BackupRecoveryInner>) {
     let pair = {
         let mut st = inner.state.borrow_mut();
         if st.job_in_flight || st.preview_in_flight || st.cancelling {
@@ -1959,10 +2772,97 @@ fn request_restore_preview_action(inner: &BackupRecoveryInner) {
     (inner.callbacks.on_request_restore_preview)(pair.0, pair.1);
 }
 
+fn collect_gio_file_list_paths(model: &gtk4::gio::ListModel) -> Vec<PathBuf> {
+    let count = model.n_items();
+    let mut out = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        if let Some(obj) = model.item(idx) {
+            if let Ok(file) = obj.downcast::<gtk4::gio::File>() {
+                // Retain virtual/network URIs (`path() == None`) visibly as `Invalid` instead of silently discarding (I7)
+                if let Some(path) = file.path() {
+                    out.push(path);
+                } else {
+                    out.push(PathBuf::from(file.uri().to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn open_add_files_dialog(inner: &Rc<BackupRecoveryInner>) {
+    let cancellable = {
+        let st = inner.state.borrow();
+        if st.job_in_flight {
+            return;
+        }
+        st.dialog_cancellable.clone()
+    };
+    let parent_win = inner
+        .root_weak
+        .upgrade()
+        .and_then(|r| r.root())
+        .and_downcast::<gtk4::Window>();
+
+    let dialog = gtk4::FileDialog::builder()
+        .title("Select File(s) to Add to Backup")
+        .modal(true)
+        .build();
+    let weak = Rc::downgrade(inner);
+    dialog.open_multiple(parent_win.as_ref(), Some(&cancellable), move |res| {
+        if let Ok(model) = res {
+            let paths = collect_gio_file_list_paths(&model);
+            if !paths.is_empty() {
+                if let Some(rc) = weak.upgrade() {
+                    let _ = add_source_paths_inner(&rc, paths);
+                }
+            }
+        }
+    });
+}
+
+fn open_add_folders_dialog(inner: &Rc<BackupRecoveryInner>) {
+    let cancellable = {
+        let st = inner.state.borrow();
+        if st.job_in_flight {
+            return;
+        }
+        st.dialog_cancellable.clone()
+    };
+    let parent_win = inner
+        .root_weak
+        .upgrade()
+        .and_then(|r| r.root())
+        .and_downcast::<gtk4::Window>();
+
+    let dialog = gtk4::FileDialog::builder()
+        .title("Select Folder(s) to Add to Backup")
+        .modal(true)
+        .build();
+    let weak = Rc::downgrade(inner);
+    dialog.select_multiple_folders(parent_win.as_ref(), Some(&cancellable), move |res| {
+        if let Ok(model) = res {
+            let paths = collect_gio_file_list_paths(&model);
+            if !paths.is_empty() {
+                if let Some(rc) = weak.upgrade() {
+                    let _ = add_source_paths_inner(&rc, paths);
+                }
+            }
+        }
+    });
+}
+
 fn open_folder_chooser_dialog<F>(inner: &Rc<BackupRecoveryInner>, title: &str, on_chosen: F)
 where
     F: Fn(&Rc<BackupRecoveryInner>, PathBuf) + 'static,
 {
+    let cancellable = {
+        let st = inner.state.borrow();
+        if st.job_in_flight {
+            return;
+        }
+        st.dialog_cancellable.clone()
+    };
     let parent_win = inner
         .root_weak
         .upgrade()
@@ -1971,20 +2871,16 @@ where
 
     let dialog = gtk4::FileDialog::builder().title(title).modal(true).build();
     let weak = Rc::downgrade(inner);
-    dialog.select_folder(
-        parent_win.as_ref(),
-        gtk4::gio::Cancellable::NONE,
-        move |res| {
-            // Silently ignore user cancellation (`DialogError::Dismissed`)
-            if let Ok(file) = res {
-                if let Some(path) = file.path() {
-                    if let Some(rc) = weak.upgrade() {
-                        on_chosen(&rc, path);
-                    }
-                }
+    dialog.select_folder(parent_win.as_ref(), Some(&cancellable), move |res| {
+        if let Ok(file) = res {
+            let chosen = file
+                .path()
+                .unwrap_or_else(|| PathBuf::from(file.uri().to_string()));
+            if let Some(rc) = weak.upgrade() {
+                on_chosen(&rc, chosen);
             }
-        },
-    );
+        }
+    });
 }
 
 fn show_backup_preview_modal(
@@ -2001,8 +2897,8 @@ fn show_backup_preview_modal(
         .title("Backup Preview & Confirmation")
         .modal(true)
         .destroy_with_parent(true)
-        .default_width(640)
-        .default_height(500)
+        .default_width(660)
+        .default_height(520)
         .build();
     modal.add_css_class("banyux-modal");
     if let Some(p) = &parent_win {
@@ -2012,20 +2908,59 @@ fn show_backup_preview_modal(
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     card.add_css_class("modal-card");
 
-    let hdr = gtk4::Label::new(Some("Confirm User-Folder Backup"));
+    let hdr = gtk4::Label::new(Some("Confirm Selective Backup"));
     hdr.add_css_class("headline-md");
     hdr.set_halign(gtk4::Align::Start);
     card.append(&hdr);
 
-    // Scrollable inner body so footer buttons NEVER clip at 1280x720 even with 16+ compatibility warnings!
     let body_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
 
+    let valid_files = preview
+        .confirmed_sources
+        .iter()
+        .filter(|c| c.expected_kind == SelectedSourceKind::File)
+        .count();
+    let valid_folders = preview
+        .confirmed_sources
+        .iter()
+        .filter(|c| c.expected_kind == SelectedSourceKind::Folder)
+        .count();
+    let isolated_cnt = preview
+        .confirmed_sources
+        .iter()
+        .filter(|c| c.wrapper_dir.is_some())
+        .count();
+
+    let source_header_line = if !preview.confirmed_sources.is_empty() {
+        let mut line = format!(
+            "{} item(s) ({} file(s), {} folder(s))",
+            preview.confirmed_sources.len(),
+            valid_files,
+            valid_folders
+        );
+        if preview.deduplicated_overlap_count > 0 {
+            line.push_str(&format!(
+                " • {} overlap deduplicated",
+                preview.deduplicated_overlap_count
+            ));
+        }
+        if isolated_cnt > 0 {
+            line.push_str(&format!(" • {isolated_cnt} collision-isolated"));
+        }
+        line
+    } else {
+        format!(
+            "{} ({})",
+            sanitize_display_text(&preview.source_display),
+            sanitize_display_text(&preview.source_canonical.display().to_string())
+        )
+    };
+
     let summary_txt = format!(
-        "Source Folder:         {} ({})\nBackup Destination:    {} ({})\nIncluded Payload:      {} file(s) across {} directory(ies)\nEstimated Size:        {}\nDestination Available: {} (requires {} incl. 64 MiB headroom)\nExcluded Items:        {} ({})",
-        preview.source_display,
-        preview.source_canonical.display(),
-        preview.dest_display,
-        preview.dest_canonical.display(),
+        "Selected Sources:      {}\nBackup Destination:    {} ({})\nIncluded Payload:      {} file(s) across {} directory(ies)\nEstimated Size:        {}\nDestination Available: {} (requires {} incl. 64 MiB headroom)\nExcluded Items:        {} ({})",
+        source_header_line,
+        sanitize_display_text(&preview.dest_display),
+        sanitize_display_text(&preview.dest_canonical.display().to_string()),
         preview.file_count,
         preview.dir_count,
         format_bytes_short(preview.total_bytes),
@@ -2072,10 +3007,54 @@ fn show_backup_preview_modal(
         body_box.append(&wbox);
     }
 
-    let mut sample_report = String::with_capacity(1024);
+    let mut sample_report = String::with_capacity(1536);
+    if !preview.source_items.is_empty() {
+        sample_report.push_str("=== SELECTED SOURCES & ARCHIVE LAYOUT ===\n");
+        for item in &preview.source_items {
+            let kind_tag = item.kind.map(|k| k.label()).unwrap_or("Item");
+            match &item.status {
+                SourceValidationStatus::Valid => {
+                    let arch = item
+                        .archive_display
+                        .as_deref()
+                        .unwrap_or(&item.name_display);
+                    let iso_note = if item.collision_isolated {
+                        " [collision-isolated]"
+                    } else {
+                        ""
+                    };
+                    sample_report.push_str(&format!(
+                        "  [{kind_tag:<6}] {}  ->  payload/{arch}{iso_note}\n",
+                        item.path_display
+                    ));
+                }
+                SourceValidationStatus::RedundantOverlap {
+                    covered_by_display, ..
+                } => {
+                    sample_report.push_str(&format!(
+                        "  [DEDUP ] {}  (already inside '{covered_by_display}')\n",
+                        item.path_display
+                    ));
+                }
+                SourceValidationStatus::Invalid { reason } => {
+                    sample_report
+                        .push_str(&format!("  [BLOCK ] {}  ({reason})\n", item.path_display));
+                }
+            }
+        }
+        sample_report.push('\n');
+    }
+
     sample_report.push_str("=== INCLUDED FILES SAMPLE ===\n");
     if preview.included_preview.is_empty() {
-        sample_report.push_str("  (Source directory contains 0 regular files)\n");
+        if preview.dir_count > 0 {
+            sample_report.push_str(&format!(
+                "  (0 regular files; {} empty directory entry(ies) will be backed up)\n",
+                preview.dir_count
+            ));
+        } else {
+            sample_report.push_str("  (Selection contains 0 regular files)\n");
+        }
     } else {
         for item in &preview.included_preview {
             sample_report.push_str(&format!(
@@ -2109,7 +3088,7 @@ fn show_backup_preview_modal(
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
         .propagate_natural_height(true)
         .min_content_height(90)
-        .max_content_height(170)
+        .max_content_height(180)
         .hexpand(true)
         .vexpand(true)
         .child(&tv)
@@ -2129,7 +3108,7 @@ fn show_backup_preview_modal(
     card.append(&body_scroller);
 
     let safety_note = gtk4::Label::new(Some(
-        "Read-only on source • Streams into temporary staging (.banyux-staging-*) and seals manifest.v1.banyux before atomic commit • Existing backups are never overwritten.",
+        "Read-only on sources • Streams into temporary staging (.banyux-staging-*) and seals manifest.v1.banyux before atomic commit • Existing backups are never overwritten.",
     ));
     safety_note.add_css_class("body-sm-muted");
     safety_note.set_halign(gtk4::Align::Fill);
@@ -2149,20 +3128,23 @@ fn show_backup_preview_modal(
         }
     });
 
+    let has_any_entries = preview.file_count > 0 || preview.dir_count > 0;
     let start_btn = gtk4::Button::with_label(&format!(
         "Start Backup ({})",
         format_bytes_short(preview.total_bytes)
     ));
     start_btn.add_css_class("btn-primary");
-    start_btn.set_sensitive(preview.has_sufficient_space);
+    start_btn.set_sensitive(preview.has_sufficient_space && has_any_entries);
 
     let modal_ok = modal.downgrade();
     let weak_inner = Rc::downgrade(inner);
-    let src_p = preview.source_canonical.clone();
+    let confirmed_vec = preview.confirmed_sources.clone();
     let dst_p = preview.dest_canonical.clone();
     start_btn.connect_clicked(move |_| {
         if let Some(rc) = weak_inner.upgrade() {
-            (rc.callbacks.on_confirm_backup)(src_p.clone(), dst_p.clone());
+            if !confirmed_vec.is_empty() {
+                (rc.callbacks.on_confirm_backup)(confirmed_vec.clone(), dst_p.clone());
+            }
         }
         if let Some(m) = modal_ok.upgrade() {
             m.close();
@@ -2208,15 +3190,14 @@ fn show_restore_preview_modal(
     hdr.set_halign(gtk4::Align::Start);
     outer.append(&hdr);
 
-    // Scrollable inner body so footer buttons NEVER clip at 1280x720!
     let body_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
 
     let summary_txt = format!(
         "Snapshot ID:           {}\nSnapshot Consistency:  {}\nRestore Target:        {} ({})\nSnapshot Contents:     {} file(s), {} dir(s) ({})\nMissing in Target:     {} file(s) ({} required)\nExisting Conflicts:    {} existing file(s), {} path type/mount collision(s)\nTarget Free Space:     {} available",
-        preview.snapshot_id,
+        sanitize_display_text(&preview.snapshot_id),
         preview.consistency.label(),
-        preview.target_display,
-        preview.target_canonical.display(),
+        sanitize_display_text(&preview.target_display),
+        sanitize_display_text(&preview.target_canonical.display().to_string()),
         preview.total_files,
         preview.total_dirs,
         format_bytes_short(preview.bytes_needed_full),
@@ -2286,8 +3267,11 @@ fn show_restore_preview_modal(
         RestoreConflictPolicy::RestoreOnlyMissing.description(),
     );
     let new_dir_desc = format!(
-        "Creates '{}/{}' with zero conflicts and restores all {} file(s).",
-        preview.target_display, preview.new_subfolder_name, preview.total_files
+        "Creates '{}/{}' with zero conflicts and restores {} file(s) and {} dir(s).",
+        sanitize_display_text(&preview.target_display),
+        sanitize_display_text(&preview.new_subfolder_name),
+        preview.total_files,
+        preview.total_dirs
     );
     let btn_new_dir = build_policy_choice_button(
         RestoreConflictPolicy::RestoreIntoNewDirectory.label(),
@@ -2580,25 +3564,19 @@ fn show_diagnostics_modal(inner: &BackupRecoveryInner) -> gtk4::Window {
 
 fn apply_chosen_folder(rc: &Rc<BackupRecoveryInner>, role: &'static str, chosen: &Path) {
     match role {
-        "source" => {
-            let cancel_prev = {
-                let mut st = rc.state.borrow_mut();
-                st.source_path = Some(chosen.to_path_buf());
-                st.last_source_preview = None;
-                cancel_in_flight_preview_ui(&mut st)
-            };
-            refresh_all_ui(rc);
-            if cancel_prev {
-                (rc.callbacks.on_cancel_active)();
-            }
-        }
         "dest" => {
             let (cancel_prev, should_refresh) = {
                 let mut st = rc.state.borrow_mut();
+                if st.job_in_flight {
+                    return;
+                }
                 st.dest_path = Some(chosen.to_path_buf());
-                st.dest_error = None;
+                st.dest_list_error = None;
                 st.orphan_staging_count = 0;
+                st.last_source_preview = None;
+                recompute_selection_report(&mut st);
                 let cp = cancel_in_flight_preview_ui(&mut st);
+                sync_selection_status_banner(&mut st, None);
                 (cp, !st.job_in_flight)
             };
             refresh_all_ui(rc);
@@ -2613,6 +3591,9 @@ fn apply_chosen_folder(rc: &Rc<BackupRecoveryInner>, role: &'static str, chosen:
         "restore_target" => {
             let cancel_prev = {
                 let mut st = rc.state.borrow_mut();
+                if st.job_in_flight {
+                    return;
+                }
                 st.restore_target_path = Some(chosen.to_path_buf());
                 cancel_in_flight_preview_ui(&mut st)
             };
@@ -2628,11 +3609,36 @@ fn apply_chosen_folder(rc: &Rc<BackupRecoveryInner>, role: &'static str, chosen:
 fn wire_controls(inner: &Rc<BackupRecoveryInner>) {
     {
         let weak = Rc::downgrade(inner);
-        inner.choose_src_btn.connect_clicked(move |_| {
+        inner.add_files_btn.connect_clicked(move |_| {
             if let Some(rc) = weak.upgrade() {
-                open_folder_chooser_dialog(&rc, "Select User Folder to Back Up", |rc_in, p| {
-                    apply_chosen_folder(rc_in, "source", &p);
-                });
+                open_add_files_dialog(&rc);
+            }
+        });
+    }
+
+    {
+        let weak = Rc::downgrade(inner);
+        inner.add_folders_btn.connect_clicked(move |_| {
+            if let Some(rc) = weak.upgrade() {
+                open_add_folders_dialog(&rc);
+            }
+        });
+    }
+
+    {
+        let weak = Rc::downgrade(inner);
+        inner.remove_selected_btn.connect_clicked(move |_| {
+            if let Some(rc) = weak.upgrade() {
+                let _ = remove_selected_sources_inner(&rc);
+            }
+        });
+    }
+
+    {
+        let weak = Rc::downgrade(inner);
+        inner.clear_sources_btn.connect_clicked(move |_| {
+            if let Some(rc) = weak.upgrade() {
+                clear_sources_inner(&rc);
             }
         });
     }
@@ -2697,10 +3703,22 @@ fn wire_controls(inner: &Rc<BackupRecoveryInner>) {
 
     {
         let weak = Rc::downgrade(inner);
+        inner.tab_sources_btn.connect_clicked(move |_| {
+            if let Some(rc) = weak.upgrade() {
+                rc.state.borrow_mut().active_tab = BackupViewTab::Sources;
+                refresh_tabs_and_lists(&rc);
+                refresh_status_and_sensitivity(&rc);
+            }
+        });
+    }
+
+    {
+        let weak = Rc::downgrade(inner);
         inner.tab_snapshots_btn.connect_clicked(move |_| {
             if let Some(rc) = weak.upgrade() {
                 rc.state.borrow_mut().active_tab = BackupViewTab::Snapshots;
                 refresh_tabs_and_lists(&rc);
+                refresh_status_and_sensitivity(&rc);
             }
         });
     }
@@ -2711,7 +3729,21 @@ fn wire_controls(inner: &Rc<BackupRecoveryInner>) {
             if let Some(rc) = weak.upgrade() {
                 rc.state.borrow_mut().active_tab = BackupViewTab::History;
                 refresh_tabs_and_lists(&rc);
+                refresh_status_and_sensitivity(&rc);
             }
+        });
+    }
+
+    {
+        let weak = Rc::downgrade(inner);
+        inner.src_list_box.connect_row_selected(move |_, _| {
+            let Some(rc) = weak.upgrade() else {
+                return;
+            };
+            if rc.syncing_selection.get() {
+                return;
+            }
+            refresh_status_and_sensitivity(&rc);
         });
     }
 

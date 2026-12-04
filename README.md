@@ -23,13 +23,18 @@ Engineered for entry-level and mainstream desktop/laptop hardware (such as Intel
 - **Support:** `support@mukutist.my.id`
 - **Security:** `security@mukutist.my.id`
 
-## Current Implementation Status (Stage 0, Stage 1, Stage 2 & Stage 3)
+## Current Implementation Status (Stages 0–8.1)
 
-- **Stage 0 (Complete):** Cargo crate (`edition = "2021"`, `rust-version = "1.75"`), centralized `src/config.rs` (`RefreshIntervals` & `HealthThresholds`), Stitch GTK4 CSS theme (`resources/style.css`), 17 embedded vector icons (`resources/icons/`), shared UI components (`ProgressMetricCard`, `DualRateMetricCard`, `StatusBadge`, `PageHeader`, `PlaceholderPage`), 220px sidebar with OS/kernel identity footer, 8 core module routes, and separate `Settings` configuration route.
-- **Stage 1 (Complete):** Live **Dashboard** with baseline-calibrated CPU usage (`250ms` warm-up, `4s` active interval), optional `/sys/class/hwmon` & thermal-zone CPU temperature (`Unavailable` when absent), granular RAM usage, explicit `Root Filesystem (/)` `statvfs` capacity & filesystem identification, default-route RX/TX byte-delta network throughput, `/proc/loadavg` kernel task count (zero `/proc/[pid]` enumeration), and Ubuntu/Linux system advisories.
-- **Stage 2 (Complete):** Live **Device Health** with cached `/proc/cpuinfo` processor model detection, logical core count, CPU load & thermal sensor status, RAM total/used/available + Swap usage (`Unavailable` when unconfigured), `Root Filesystem (/)` capacity + honest unprivileged SMART reporting (`Unavailable`), System Information (`hostname`, OS, kernel, `uname` CPU architecture, uptime), configurable `HealthThresholds` (`Healthy`, `Attention Needed`, `Critical`, `Unavailable`), in-place GTK4 updates, and `4s` page-scoped timer teardown.
-- **Stage 3 (Complete):** Live **Task Manager** with direct `/proc` enumeration, `(pid, starttime)`-calibrated CPU usage %, RSS memory, cached `/etc/passwd` owner resolution, virtualized GTK4 `ListView`, instant in-memory sorting (`CPU`, `Memory`, `Name`, `PID`) & search/scope filtering (`All System` / `User Processes`), Selected Process Details inspector with on-demand `/proc/[pid]/cmdline` inspection, TOCTOU-guarded `SIGTERM` termination for user-owned processes with modal confirmation, and `5s` page-scoped timer teardown.
-- **Stages 4–8 (Placeholders Ready):** `Storage Analyzer`, `Network Monitor`, `Startup Manager`, `System Care`, and `Backup & Recovery` (plus `Settings`).
+- **Stage 0 (Complete):** Cargo crate (`edition = "2021"`, `rust-version = "1.75"`), centralized `src/config.rs`, Stitch GTK4 CSS theme (`resources/style.css`), 17 embedded vector icons (`resources/icons/`), shared UI components, 220px sidebar, 8 core module routes, and separate `Settings` route.
+- **Stage 1 (Complete):** Live **Dashboard** with baseline-calibrated CPU usage, optional thermal sensor reading, RAM usage, `Root Filesystem (/)` `statvfs` capacity, default-route RX/TX throughput, `/proc/loadavg` task count, and Ubuntu/Linux advisories.
+- **Stage 2 (Complete):** Live **Device Health** with `/proc/cpuinfo` processor detection, logical core count, CPU load & thermal status, RAM + Swap usage, `Root Filesystem (/)` capacity, System Information, and configurable `HealthThresholds`.
+- **Stage 3 & 3.1 (Complete):** Live **Task Manager** with off-thread `/proc` process collection, `(pid, starttime)`-calibrated CPU %, tiered RAM visual badges, virtualized `ListView`, instant sorting/filtering, process details inspector, and safe `SIGTERM` termination with confirmation.
+- **Stage 4 (Complete):** **Storage Analyzer** with mounted volume enumeration, cancellable background `O_NOFOLLOW` filesystem scanner, bounded directory arena, directory tree explorer, and top-K large file inspector.
+- **Stage 5 (Complete):** **Network Monitor** with physical/virtual interface classification, connection health assessment, RX/TX rolling history chart, routes & DNS inspection, and user-pausable live monitoring (`1s` / `2s` / `5s`).
+- **Stage 6 (Complete):** **Startup Manager** with XDG autostart `.desktop` inspection & non-destructive enable/disable/restore overrides, user `systemd` unit & timer inspection, `crontab` & shell profile startup auditing, and secret-redacted command previews.
+- **Stage 7 (Complete):** **System Care** with read-only diagnostic scanning and opt-in, symlink-safe user-space cleanup across Trash (`files` + `info` pairing), user thumbnails, aged `/tmp` items, browser/app caches, and developer caches with open-FD & running-process guards.
+- **Stage 8 & 8.1 (Complete):** **Backup & Recovery (Selective File, Folder & Mixed Multi-Source)** with incremental **Add Files…** (`FileDialog::open_multiple`) and **Add Folders…** (`FileDialog::select_multiple_folders`), duplicate prevention, reachability-verified parent/child overlap deduplication, explicit invalid-selection retention, case-folded collision-safe `payload/` layout (`<name>` or `source-NN-<slug>/<name>`), `64 KiB` streaming into `.banyux-staging-*`, self-sealed `BANYUX-BACKUP-MANIFEST-V1` (`manifest.v1.banyux`), standalone SHA-256 payload verification, and non-destructive two-phase restore (`SkipExisting`, `RestoreOnlyMissing`, `RestoreIntoNewDirectory`) with 100% backward compatibility with Stage 8 snapshots.
+- **Stage 9 (Placeholder Ready):** `Settings`.
 
 ## Prerequisites (Ubuntu 24.04 LTS / BANYUX OS)
 
@@ -59,45 +64,33 @@ Launch the release binary as a standard desktop user (do **not** launch as `root
 ./target/release/banyux-control-center
 ```
 
-## Resource Measurement Instructions
+## Selective Backup & Restore Workflow (Stage 8.1)
 
-To measure real memory (`VmRSS`, `RssAnon`, `Pss`), thread count (`Threads`), and CPU usage across `Dashboard`, `Device Health`, or an idle placeholder page:
+1. **Select Sources:** Open **Backup & Recovery** and click **Add Files…** and/or **Add Folders…** to add one or more files, directories, or a mixed set incrementally. Use **Remove Selected** (via row checkboxes or row highlight) or **Clear All** to adjust the list.
+2. **Validation & Deduplication:** Invalid items (symlinks, special files, missing paths, forbidden system roots, or destination overlaps) remain visible with an **Invalid** badge and block backup until removed. Nested files/subfolders already covered by a selected parent folder show an **Overlap** badge and are backed up once.
+3. **Collision-Safe Archive Layout:** Unique source names are stored directly under `payload/<name>`. When two or more selected items share the same name (case-insensitively, e.g., `~/work/Report.pdf` and `~/personal/report.pdf`), each colliding item is placed inside `payload/source-NN-<parent>/<name>` so files and folders never overwrite or merge accidentally.
+4. **Verify & Restore:** Select any `banyux-backup-*` snapshot (created in Stage 8 or Stage 8.1), click **Verify Integrity** to re-hash every payload file against `manifest.v1.banyux`, or choose a **Restore To** folder and click **Restore Snapshot…** to preview conflicts and restore using **Skip Existing**, **Restore Only Missing**, or **Restore Into New Directory**.
+
+## Resource Measurement Instructions
 
 ```bash
 # 1. Launch release binary in background on a desktop session
-#    (Optional: BANYUX_INITIAL_PAGE=dashboard | device-health | task-manager)
+#    (Optional: BANYUX_INITIAL_PAGE=dashboard | device-health | task-manager | storage-analyzer | network-monitor | startup-manager | system-care | backup-recovery)
 ./target/release/banyux-control-center &
 APP_PID=$!
 
 # 2. Inspect RSS, private heap (RssAnon), and thread count
 grep -E '^(VmRSS|RssAnon|RssFile|Threads):' "/proc/$APP_PID/status"
 grep -E '^(Pss|Private_Dirty):' "/proc/$APP_PID/smaps_rollup"
-
-# 3. Sample CPU usage over 10 seconds via /proc/$APP_PID/stat
-python3 - "$APP_PID" << 'EOF'
-import os, sys, time
-pid = int(sys.argv[1])
-clk = os.sysconf("SC_CLK_TCK")
-def ticks(p):
-    s = open(f"/proc/{p}/stat").read()
-    f = s[s.rfind(")") + 2:].split()
-    return int(f[11]) + int(f[12])
-t0, w0 = ticks(pid), time.monotonic()
-time.sleep(10.0)
-t1, w1 = ticks(pid), time.monotonic()
-print(f"CPU usage: {((t1 - t0) / clk) / (w1 - w0) * 100:.3f}% of 1 core")
-EOF
 ```
 
-## Architecture & Plan Documents
+## Architecture, Specs, Plans & Engineering Reports
 
-- **Stage 0–1 Design Specification:** [docs/superpowers/specs/2026-12-03-banyux-control-center-stage0-1-design.md](docs/superpowers/specs/2026-12-03-banyux-control-center-stage0-1-design.md)
-- **Stage 0–1 Implementation Plan:** [docs/superpowers/plans/2026-12-03-banyux-control-center-stage0-1.md](docs/superpowers/plans/2026-12-03-banyux-control-center-stage0-1.md)
-- **Stage 2 Design Specification:** [docs/superpowers/specs/2026-12-03-banyux-control-center-stage2-device-health-design.md](docs/superpowers/specs/2026-12-03-banyux-control-center-stage2-device-health-design.md)
-- **Stage 2 Implementation Plan:** [docs/superpowers/plans/2026-12-03-banyux-control-center-stage2-device-health.md](docs/superpowers/plans/2026-12-03-banyux-control-center-stage2-device-health.md)
-- **Stage 3 Design Specification:** [docs/superpowers/specs/2026-12-03-banyux-control-center-stage3-task-manager-design.md](docs/superpowers/specs/2026-12-03-banyux-control-center-stage3-task-manager-design.md)
-- **Stage 3 Implementation Plan:** [docs/superpowers/plans/2026-12-03-banyux-control-center-stage3-task-manager.md](docs/superpowers/plans/2026-12-03-banyux-control-center-stage3-task-manager.md)
-- **Stage 3 Completion Report:** [docs/superpowers/reports/2026-12-03-banyux-control-center-stage3-completion-report.md](docs/superpowers/reports/2026-12-03-banyux-control-center-stage3-completion-report.md)
+- **Stage 8 Design Specification:** [docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-backup-recovery-design.md](docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-backup-recovery-design.md)
+- **Stage 8 Engineering Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-backup-recovery-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-backup-recovery-report.md)
+- **Stage 8.1 Selective Backup Design Specification:** [docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-1-selective-backup-design.md](docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-1-selective-backup-design.md)
+- **Stage 8.1 Implementation Plan:** [docs/superpowers/plans/2026-12-04-banyux-control-center-stage8-1-selective-backup.md](docs/superpowers/plans/2026-12-04-banyux-control-center-stage8-1-selective-backup.md)
+- **Stage 8.1 Selective Backup Engineering Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-1-selective-backup-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-1-selective-backup-report.md)
 
 ## License
 

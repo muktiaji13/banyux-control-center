@@ -424,52 +424,58 @@ impl LazyPageRegistry {
 
                 let wk_sp = Rc::downgrade(&self.backup_recovery_worker);
                 let br_sp = Rc::downgrade(&self.backup_recovery);
-                let on_request_source_preview: Rc<dyn Fn(std::path::PathBuf, std::path::PathBuf)> =
-                    Rc::new(move |src, dst| {
-                        let Some(w) = wk_sp.upgrade() else {
-                            return;
-                        };
-                        if w.request_source_preview(src, dst) == 0 {
-                            if let Some(br_rc) = br_sp.upgrade() {
-                                if let Some(p) = br_rc.borrow().as_ref() {
-                                    p.apply_source_preview_result(Err(
-                                        "Failed starting background source preview worker."
-                                            .to_string(),
-                                    ));
-                                }
+                let on_request_source_preview: Rc<
+                    dyn Fn(
+                        crate::system::backup_recovery::SourceSelectionReport,
+                        std::path::PathBuf,
+                    ),
+                > = Rc::new(move |report, dst| {
+                    let Some(w) = wk_sp.upgrade() else {
+                        return;
+                    };
+                    if w.request_confirmed_source_preview(report, dst) == 0 {
+                        if let Some(br_rc) = br_sp.upgrade() {
+                            if let Some(p) = br_rc.borrow().as_ref() {
+                                p.apply_source_preview_result(Err(
+                                    "Failed starting background source preview worker.".to_string(),
+                                ));
                             }
                         }
-                    });
+                    }
+                });
 
                 let wk_bk = Rc::downgrade(&self.backup_recovery_worker);
                 let br_bk = Rc::downgrade(&self.backup_recovery);
-                let on_confirm_backup: Rc<dyn Fn(std::path::PathBuf, std::path::PathBuf)> = Rc::new(
-                    move |src, dst| {
-                        let Some(w) = wk_bk.upgrade() else {
-                            return;
-                        };
-                        if w.has_job_in_flight() {
-                            return;
-                        }
-                        if w.request_backup(src, dst) != 0 {
-                            if let Some(br_rc) = br_bk.upgrade() {
-                                if let Some(p) = br_rc.borrow().as_ref() {
-                                    p.mark_job_started(
-                                        BackupProgressPhase::BackingUp,
-                                        "Streaming files to staging and sealing SHA-256 manifest…",
-                                    );
-                                }
-                            }
-                        } else if let Some(br_rc) = br_bk.upgrade() {
+                let on_confirm_backup: Rc<
+                    dyn Fn(
+                        Vec<crate::system::backup_recovery::ConfirmedBackupSource>,
+                        std::path::PathBuf,
+                    ),
+                > = Rc::new(move |confirmed_srcs, dst| {
+                    let Some(w) = wk_bk.upgrade() else {
+                        return;
+                    };
+                    if w.has_job_in_flight() {
+                        return;
+                    }
+                    if w.request_confirmed_backup(confirmed_srcs, dst) != 0 {
+                        if let Some(br_rc) = br_bk.upgrade() {
                             if let Some(p) = br_rc.borrow().as_ref() {
-                                p.mark_job_dispatch_failed(
-                                    "Could not start background backup worker (another operation may already be running)."
-                                        .to_string(),
+                                p.mark_job_started(
+                                    BackupProgressPhase::BackingUp,
+                                    "Streaming selected items to staging and sealing SHA-256 manifest…",
                                 );
                             }
                         }
-                    },
-                );
+                    } else if let Some(br_rc) = br_bk.upgrade() {
+                        if let Some(p) = br_rc.borrow().as_ref() {
+                            p.mark_job_dispatch_failed(
+                                "Could not start background backup worker (another operation may already be running)."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                });
 
                 let wk_vf = Rc::downgrade(&self.backup_recovery_worker);
                 let br_vf = Rc::downgrade(&self.backup_recovery);
@@ -1139,6 +1145,9 @@ impl BanyuxShell {
 
     pub fn shutdown(&self) {
         self.timers.borrow_mut().stop_all();
+        if let Some(p) = self.backup_recovery_slot.borrow().as_ref() {
+            p.cancel_open_dialogs();
+        }
         self.proc_worker.deactivate_and_reset();
         self.storage_worker.clear_active_scan();
         self.net_worker.deactivate_and_reset();
@@ -1817,21 +1826,21 @@ pub fn build_application_window(
             shell.start_storage_scan_for_path(std::path::PathBuf::from(trimmed));
         }
     }
-    if let Ok(br_src) = std::env::var("BANYUX_BR_SOURCE") {
-        let trimmed = br_src.trim();
-        if !trimmed.is_empty() {
-            shell.navigate_to(PageId::BackupRecovery);
-            if let Some(p) = shell.backup_recovery_page() {
-                p.set_source_path(std::path::PathBuf::from(trimmed));
-            }
-        }
-    }
-    if let Ok(br_dst) = std::env::var("BANYUX_BR_DEST") {
-        let trimmed = br_dst.trim();
+    if let Some(br_dst) = std::env::var_os("BANYUX_BR_DEST") {
+        let trimmed = trim_os_ascii_whitespace(&br_dst);
         if !trimmed.is_empty() {
             shell.navigate_to(PageId::BackupRecovery);
             if let Some(p) = shell.backup_recovery_page() {
                 p.set_destination_path(std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Some(br_src) = std::env::var_os("BANYUX_BR_SOURCE") {
+        let parsed = parse_br_source_env_os_paths(&br_src);
+        if !parsed.is_empty() {
+            shell.navigate_to(PageId::BackupRecovery);
+            if let Some(p) = shell.backup_recovery_page() {
+                let _ = p.add_source_paths(parsed);
             }
         }
     }
@@ -1843,4 +1852,57 @@ pub fn build_application_window(
     });
 
     window
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn trim_os_ascii_whitespace(raw: &std::ffi::OsStr) -> &std::ffi::OsStr {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(trim_ascii_bytes(raw.as_bytes()))
+}
+
+fn parse_br_source_env_os_paths(raw: &std::ffi::OsStr) -> Vec<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let trimmed = trim_ascii_bytes(raw.as_bytes());
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.contains(&b'\n') {
+        return trimmed
+            .split(|&b| b == b'\n')
+            .map(trim_ascii_bytes)
+            .filter(|s| !s.is_empty())
+            .map(|s| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(s)))
+            .collect();
+    }
+    let colon_segs: Vec<&[u8]> = trimmed
+        .split(|&b| b == b':')
+        .map(trim_ascii_bytes)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if colon_segs.len() >= 2 && colon_segs.iter().all(|s| s.starts_with(b"/")) {
+        return colon_segs
+            .into_iter()
+            .map(|s| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(s)))
+            .collect();
+    }
+    vec![std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+        trimmed,
+    ))]
 }

@@ -933,12 +933,16 @@ button.sm-filter-pill.active {
     background-image: none;
 }
 
+.sc-category-list,
+list.sc-category-list,
 listbox.sc-category-list {
     background-color: #1F2937;
     background-image: none;
     color: #F9FAFB;
 }
 
+.sc-category-list > row,
+list.sc-category-list > row,
 listbox.sc-category-list > row {
     background-color: transparent;
     background-image: none;
@@ -950,15 +954,34 @@ listbox.sc-category-list > row {
     transition: background-color 100ms ease-out;
 }
 
+.sc-category-list > row:hover,
+list.sc-category-list > row:hover,
 listbox.sc-category-list > row:hover {
     background-color: #233044;
     background-image: none;
 }
 
+.sc-category-list > row:selected,
+list.sc-category-list > row:selected,
 listbox.sc-category-list > row:selected {
     background-color: #273449;
     background-image: none;
     border-left-color: #38BDF8;
+    color: #F9FAFB;
+}
+
+.sc-category-list checkbutton > check {
+    background-image: none;
+    background-color: #111827;
+    border: 1px solid #475569;
+    border-radius: 4px;
+    min-width: 15px;
+    min-height: 15px;
+}
+
+.sc-category-list checkbutton > check:checked {
+    background-color: #0284C7;
+    border-color: #38BDF8;
     color: #F9FAFB;
 }
 
@@ -1057,6 +1080,31 @@ button.br-policy-btn.active {
     color: #F9FAFB;
 }
 
+.br-type-pill {
+    background-color: #111827;
+    color: #C4E7FF;
+    border: 1px solid #334155;
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 600;
+}
 
+button.br-row-remove-btn {
+    background-image: none;
+    background-color: #111827;
+    color: #9CA3AF;
+    border: 1px solid #334155;
+    border-radius: 4px;
+    padding: 2px 7px;
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 600;
+}
 
+button.br-row-remove-btn:hover {
+    background-color: #450A0A;
+    border-color: #EF4444;
+    color: #FECACA;
+}
 
