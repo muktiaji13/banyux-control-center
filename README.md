@@ -91,8 +91,18 @@ grep -E '^(VmRSS|RssAnon|RssFile|Threads):' "/proc/$APP_PID/status"
 grep -E '^(Pss|Private_Dirty):' "/proc/$APP_PID/smaps_rollup"
 ```
 
+## Cross-Device Installation & Distribution Guide
+
+See **[docs/INSTALL.md](docs/INSTALL.md)** for complete instructions on:
+- Building and installing a native `.deb` package on Ubuntu 24.04 LTS, BANYUX OS, Linux Mint 22, and Debian 13+
+- Copying and installing the standalone `target/release/banyux-control-center` binary (with `.desktop` launcher and icon) without recompiling
+- Building from source on clean Linux machines (`rustc >= 1.85` via `rustup`, `libgtk-4-dev`, `librsvg2-common`)
+- Runtime dependency matrix, `.deb` vs raw binary vs AppImage vs Flatpak comparison, safe uninstall steps, and XDG configuration/backup paths
+
 ## Architecture, Specs, Plans & Engineering Reports
 
+- **Cross-Device Installation Guide:** [docs/INSTALL.md](docs/INSTALL.md)
+- **Final Stage 0–9 Audit & Readiness Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-final-audit-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-final-audit-report.md)
 - **Stage 8 Design Specification:** [docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-backup-recovery-design.md](docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-backup-recovery-design.md)
 - **Stage 8 Engineering Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-backup-recovery-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-backup-recovery-report.md)
 - **Stage 8.1 Selective Backup Design Specification:** [docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-1-selective-backup-design.md](docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-1-selective-backup-design.md)
