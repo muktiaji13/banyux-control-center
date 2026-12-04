@@ -1,3 +1,37 @@
+# Rust / Cargo build outputs
 /target
-/.superpowers
 **/*.rs.bk
+
+# Editor, IDE & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Environment & local secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Local packaging & archive outputs
+/debian
+/pkg-staging
+*.deb
+*.ddeb
+*.buildinfo
+*.changes
+*.tar.gz
+*.tar.xz
+*.tar.zst
+
+# Agent & local runtime/test artifacts
+/.superpowers
+banyux-backup-*/
+.banyux-staging-*/
+.banyux-restore-*/
+settings.conf
+settings.conf.bak

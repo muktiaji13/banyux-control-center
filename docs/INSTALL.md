@@ -103,7 +103,7 @@ sudo install -Dm755 target/release/banyux-control-center /usr/local/bin/banyux-c
 sudo install -Dm644 resources/icons/banyux_logo.svg /usr/local/share/icons/hicolor/scalable/apps/org.banyux.ControlCenter.svg
 sudo mkdir -p /usr/local/share/applications
 sudo sed 's|^Exec=.*|Exec=/usr/local/bin/banyux-control-center|' \
-  packaging/debian/org.banyux.ControlCenter.desktop \
+  packaging/debian/banyux-control-center.desktop \
   | sudo tee /usr/local/share/applications/org.banyux.ControlCenter.desktop >/dev/null
 sudo chmod 644 /usr/local/share/applications/org.banyux.ControlCenter.desktop
 sudo update-desktop-database /usr/local/share/applications 2>/dev/null || true
@@ -115,7 +115,7 @@ install -Dm755 target/release/banyux-control-center "$HOME/.local/bin/banyux-con
 install -Dm644 resources/icons/banyux_logo.svg "$HOME/.local/share/icons/hicolor/scalable/apps/org.banyux.ControlCenter.svg"
 mkdir -p "$HOME/.local/share/applications"
 sed "s|^Exec=.*|Exec=$HOME/.local/bin/banyux-control-center|" \
-  packaging/debian/org.banyux.ControlCenter.desktop \
+  packaging/debian/banyux-control-center.desktop \
   > "$HOME/.local/share/applications/org.banyux.ControlCenter.desktop"
 chmod 644 "$HOME/.local/share/applications/org.banyux.ControlCenter.desktop"
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
@@ -128,15 +128,33 @@ update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 
 ### Metode 1 (Paling Direkomendasikan): Membangun & Memasang Paket `.deb`
 
-Pada mesin pembangun Ubuntu 24.04 LTS / BANYUX OS, Anda dapat membuat satu file `.deb` siap sebar menggunakan metadata di `packaging/debian/`:
+Pada mesin pembangun Ubuntu 24.04 LTS / BANYUX OS, Anda dapat merakit satu file `.deb` siap sebar dari *release binary* menggunakan `dpkg-deb`:
 
 ```bash
-# Di mesin pembangun (sekali saja):
-sudo apt install -y debhelper dpkg-dev
+# Di mesin pembangun (setelah cargo build --release --locked):
 cd banyux-control-center
-ln -sfn packaging/debian debian
-dpkg-buildpackage -us -uc -b
-rm -f debian
+rm -rf pkg-staging
+install -Dm755 target/release/banyux-control-center pkg-staging/usr/bin/banyux-control-center
+install -Dm644 resources/icons/banyux_logo.svg pkg-staging/usr/share/icons/hicolor/scalable/apps/org.banyux.ControlCenter.svg
+install -Dm644 packaging/debian/banyux-control-center.desktop pkg-staging/usr/share/applications/org.banyux.ControlCenter.desktop
+install -Dm644 packaging/debian/copyright pkg-staging/usr/share/doc/banyux-control-center/copyright
+mkdir -p pkg-staging/DEBIAN
+cat << 'EOF' > pkg-staging/DEBIAN/control
+Package: banyux-control-center
+Version: 0.1.0-1
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: Mukutist <banyux-dev@mukutist.my.id>
+Depends: libc6 (>= 2.34), libgtk-4-1 (>= 4.10), libcairo2, libglib2.0-0, librsvg2-common
+Recommends: xdg-desktop-portal-gtk | xdg-desktop-portal, gsettings-desktop-schemas
+Description: Native GTK4 system management utility for BANYUX OS
+ Lightweight native GTK4 desktop utility for hardware diagnostics, process
+ management, storage analysis, network monitoring, startup control, system
+ care, and selective SHA-256 verified backup/restore.
+EOF
+dpkg-deb --root-owner-group --build pkg-staging ../banyux-control-center_0.1.0-1_amd64.deb
+rm -rf pkg-staging
 ```
 
 File paket `../banyux-control-center_0.1.0-1_amd64.deb` kini dapat disalin ke perangkat Ubuntu 24.04 LTS, Linux Mint 22, atau Debian 13 mana pun dan dipasang dengan satu perintah (otomatis mengunduh `libgtk-4-1` dan `librsvg2-common` bila belum ada):
