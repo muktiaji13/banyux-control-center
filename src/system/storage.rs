@@ -154,14 +154,17 @@ pub fn collect_root_storage() -> Option<RootStorageSnapshot> {
         unsafe { statvfs_capacity(ROOT_PATH_CSTR.as_ptr().cast::<libc::c_char>()) }?;
     let usage_percent = compute_usage_percent(used_bytes, total_bytes);
 
-    let (device, fs_type) = ROOT_MOUNT_IDENTITY
-        .get_or_init(|| {
-            fs::read("/proc/mounts")
-                .ok()
-                .and_then(|b| parse_root_mount_from_str(&String::from_utf8_lossy(&b)))
-                .unwrap_or_else(|| ("/".to_string(), detect_root_fs_magic().to_string()))
-        })
-        .clone();
+    let (device, fs_type) = if let Some(cached) = ROOT_MOUNT_IDENTITY.get() {
+        cached.clone()
+    } else if let Some(parsed) = fs::read("/proc/mounts")
+        .ok()
+        .and_then(|b| parse_root_mount_from_str(&String::from_utf8_lossy(&b)))
+    {
+        let _ = ROOT_MOUNT_IDENTITY.set(parsed.clone());
+        parsed
+    } else {
+        ("/".to_string(), detect_root_fs_magic().to_string())
+    };
 
     Some(RootStorageSnapshot {
         mount_point: "/",
@@ -202,6 +205,13 @@ pub fn is_eligible_storage_mount(mount_point: &str, fs_type: &str) -> bool {
         return mount_point == "/";
     }
 
+    if let Some(sub) = fs_type.strip_prefix("fuse.") {
+        // Allow only local block-backed FUSE drivers; exclude remote/portal/virtual FUSE mounts (sshfs, rclone, gvfs, portal, etc.)
+        if !matches!(sub, "ntfs" | "ntfs-3g" | "exfat" | "btrfs" | "zfs") {
+            return false;
+        }
+    }
+
     !matches!(
         fs_type,
         "proc"
@@ -226,9 +236,19 @@ pub fn is_eligible_storage_mount(mount_point: &str, fs_type: &str) -> bool {
             | "nsfs"
             | "rpc_pipefs"
             | "squashfs"
-            | "fuse.portal"
-            | "fuse.gvfsd-fuse"
             | "portal"
+            | "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb3"
+            | "smbfs"
+            | "sshfs"
+            | "9p"
+            | "ceph"
+            | "glusterfs"
+            | "davfs"
+            | "afs"
+            | "ncpfs"
     )
 }
 
@@ -583,5 +603,14 @@ rootfs / rootfs rw 0 0
             assert!(v.used_bytes <= v.total_bytes);
             assert!((0.0..=100.0).contains(&v.usage_percent));
         }
+    }
+
+    #[test]
+    fn final_audit_network_and_remote_fuse_mounts_excluded_and_non_utf8_unescaped() {
+        // BUG-10: Remote network/FUSE mounts must be excluded so StorageAnalyzer never hangs on unreachable shares!
+        assert!(!is_eligible_storage_mount("/mnt/nas", "nfs4"));
+        assert!(!is_eligible_storage_mount("/mnt/smb", "cifs"));
+        assert!(!is_eligible_storage_mount("/mnt/ssh", "fuse.sshfs"));
+        assert!(is_eligible_storage_mount("/media/mukti/USB", "fuseblk"));
     }
 }

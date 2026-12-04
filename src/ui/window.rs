@@ -144,7 +144,13 @@ impl LazyPageRegistry {
                                 p.set_refreshing(true);
                             }
                         }
-                        worker.request_refresh(ep);
+                        if !worker.request_refresh(ep) {
+                            if let Some(tm_rc) = tm_weak.upgrade() {
+                                if let Some(p) = tm_rc.borrow().as_ref() {
+                                    p.set_refreshing(false);
+                                }
+                            }
+                        }
                     }
                 });
                 let tm_page = TaskManagerPage::new(on_refresh);
@@ -168,7 +174,11 @@ impl LazyPageRegistry {
                     let scan_id = worker.start_scan(target.clone(), ScanOptions::default());
                     if let Some(sa_rc) = sa_weak_start.upgrade() {
                         if let Some(p) = sa_rc.borrow().as_ref() {
-                            p.mark_scan_started(scan_id, &target);
+                            if scan_id != 0 {
+                                p.mark_scan_started(scan_id, &target);
+                            } else {
+                                p.mark_scan_cancelled();
+                            }
                         }
                     }
                 });
@@ -229,14 +239,21 @@ impl LazyPageRegistry {
                             p.set_refreshing(true);
                         }
                     }
-                    if is_live {
+                    let dispatched = if is_live {
                         let mut ep = worker.active_epoch();
                         if ep == 0 {
                             ep = worker.activate_new_epoch();
                         }
-                        worker.request_refresh(ep);
+                        worker.request_refresh(ep)
                     } else {
-                        let _ = worker.request_one_shot();
+                        worker.request_one_shot() != 0
+                    };
+                    if !dispatched {
+                        if let Some(nm_rc) = nm_ref.upgrade() {
+                            if let Some(p) = nm_rc.borrow().as_ref() {
+                                p.set_refreshing(false);
+                            }
+                        }
                     }
                 });
 
@@ -1118,6 +1135,9 @@ impl BanyuxShell {
 
             if active != PageId::TaskManager {
                 worker_for_notify.deactivate_and_reset();
+                if let Some(tm) = tm_for_notify.borrow().as_ref() {
+                    tm.set_refreshing(false);
+                }
             }
             if active != PageId::StorageAnalyzer && storage_worker_for_notify.active_scan_id() != 0
             {
@@ -1130,6 +1150,9 @@ impl BanyuxShell {
             }
             if active != PageId::NetworkMonitor {
                 net_worker_for_notify.deactivate_and_reset();
+                if let Some(nm) = nm_for_notify.borrow().as_ref() {
+                    nm.set_refreshing(false);
+                }
             }
             if active != PageId::StartupManager && startup_worker_for_notify.active_epoch() != 0 {
                 startup_worker_for_notify.cancel_pending();
@@ -1207,7 +1230,11 @@ impl BanyuxShell {
                             if let Some(p) = nm_for_notify.borrow().as_ref() {
                                 p.set_refreshing(true);
                             }
-                            let _ = net_worker_for_notify.request_one_shot();
+                            if net_worker_for_notify.request_one_shot() == 0 {
+                                if let Some(p) = nm_for_notify.borrow().as_ref() {
+                                    p.set_refreshing(false);
+                                }
+                            }
                         }
                     }
                 }
@@ -1398,14 +1425,19 @@ impl BanyuxShell {
             page.set_refreshing(true);
         }
         let is_live = self.net_ctrl.borrow().live_enabled;
-        if is_live {
+        let dispatched = if is_live {
             let mut ep = self.net_worker.active_epoch();
             if ep == 0 {
                 ep = self.net_worker.activate_new_epoch();
             }
-            self.net_worker.request_refresh(ep);
+            self.net_worker.request_refresh(ep)
         } else {
-            let _ = self.net_worker.request_one_shot();
+            self.net_worker.request_one_shot() != 0
+        };
+        if !dispatched {
+            if let Some(page) = self.network_monitor_slot.borrow().as_ref() {
+                page.set_refreshing(false);
+            }
         }
     }
 
@@ -1440,7 +1472,11 @@ impl BanyuxShell {
             .storage_worker
             .start_scan(target.clone(), ScanOptions::default());
         if let Some(page) = self.storage_analyzer_slot.borrow().as_ref() {
-            page.mark_scan_started(scan_id, &target);
+            if scan_id != 0 {
+                page.mark_scan_started(scan_id, &target);
+            } else {
+                page.mark_scan_cancelled();
+            }
         }
     }
 
@@ -2048,7 +2084,13 @@ fn activate_task_manager_monitoring(
                     page.set_refreshing(true);
                 }
             }
-            worker_rc.request_refresh(epoch);
+            if !worker_rc.request_refresh(epoch) {
+                if let Some(tm_rc) = tm.upgrade() {
+                    if let Some(page) = tm_rc.borrow().as_ref() {
+                        page.set_refreshing(false);
+                    }
+                }
+            }
         }),
     );
 }
@@ -2078,7 +2120,13 @@ fn reschedule_task_manager_periodic(
                 page.set_refreshing(true);
             }
         }
-        worker_rc.request_refresh(epoch);
+        if !worker_rc.request_refresh(epoch) {
+            if let Some(tm_rc) = tm.upgrade() {
+                if let Some(page) = tm_rc.borrow().as_ref() {
+                    page.set_refreshing(false);
+                }
+            }
+        }
         glib::ControlFlow::Continue
     });
     timers.borrow_mut().replace_periodic(periodic_id);
@@ -2132,7 +2180,13 @@ fn schedule_network_for_epoch(
                 page.set_refreshing(true);
             }
         }
-        worker_rc.request_refresh(epoch);
+        if !worker_rc.request_refresh(epoch) {
+            if let Some(nm_rc) = nm.upgrade() {
+                if let Some(page) = nm_rc.borrow().as_ref() {
+                    page.set_refreshing(false);
+                }
+            }
+        }
     });
 
     if with_warmup {

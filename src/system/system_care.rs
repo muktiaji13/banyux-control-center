@@ -365,6 +365,14 @@ pub struct SystemCarePaths {
     pub dev_overrides: HashMap<PathBuf, u64>,
 }
 
+fn strip_trailing_slashes_care(raw: &Path) -> PathBuf {
+    let mut bytes = raw.as_os_str().as_bytes();
+    while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
 fn has_unsafe_components(path: &Path) -> bool {
     path.components()
         .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
@@ -372,7 +380,7 @@ fn has_unsafe_components(path: &Path) -> bool {
 
 fn clean_abs_env_path(var_name: &str) -> Option<PathBuf> {
     std::env::var_os(var_name)
-        .map(PathBuf::from)
+        .map(|os| strip_trailing_slashes_care(Path::new(&os)))
         .filter(|p| p.is_absolute() && !has_unsafe_components(p) && p != Path::new("/"))
 }
 
@@ -413,8 +421,9 @@ impl SystemCarePaths {
 
     pub fn abbreviate_path(&self, path: &Path) -> String {
         if let Some(home) = &self.home_dir {
-            if let Ok(rel) = path.strip_prefix(home) {
-                let s = rel.display().to_string();
+            let clean_home = strip_trailing_slashes_care(home);
+            if let Ok(rel) = path.strip_prefix(&clean_home) {
+                let s = crate::utils::format::sanitize_display_text(&rel.display().to_string());
                 return if s.is_empty() {
                     "~".to_string()
                 } else {
@@ -422,7 +431,7 @@ impl SystemCarePaths {
                 };
             }
         }
-        path.display().to_string()
+        crate::utils::format::sanitize_display_text(&path.display().to_string())
     }
 }
 
@@ -497,6 +506,8 @@ fn is_protected_user_top_dir(comp_lower: &str) -> bool {
 }
 
 fn validate_safe_cache_home(cache_home: &Path, paths: &SystemCarePaths) -> Result<(), String> {
+    let clean_cache = strip_trailing_slashes_care(cache_home);
+    let cache_home = clean_cache.as_path();
     if !cache_home.is_absolute()
         || has_unsafe_components(cache_home)
         || cache_home == Path::new("/")
@@ -582,6 +593,8 @@ fn validate_safe_cache_home(cache_home: &Path, paths: &SystemCarePaths) -> Resul
 }
 
 fn validate_safe_trash_dir(trash_dir: &Path, paths: &SystemCarePaths) -> Result<(), String> {
+    let clean_trash = strip_trailing_slashes_care(trash_dir);
+    let trash_dir = clean_trash.as_path();
     if !trash_dir.is_absolute() || has_unsafe_components(trash_dir) || trash_dir == Path::new("/") {
         return Err(format!(
             "Unsafe Trash root configuration '{}'.",
@@ -643,6 +656,8 @@ fn resolve_cleanup_anchor<'a>(base_dir: &'a Path, paths: &'a SystemCarePaths) ->
 }
 
 pub fn validate_cleanup_root_path(candidate: &Path, paths: &SystemCarePaths) -> Result<(), String> {
+    let clean_cand = strip_trailing_slashes_care(candidate);
+    let candidate = clean_cand.as_path();
     if !candidate.is_absolute() {
         return Err(format!(
             "Rejected non-absolute cleanup path '{}'.",
@@ -1236,6 +1251,29 @@ fn trashinfo_stem_os(fname: &OsStr) -> Option<&OsStr> {
     }
 }
 
+fn has_symlink_from_anchor(anchor: &Path, target: &Path) -> bool {
+    let clean_anchor = strip_trailing_slashes_care(anchor);
+    let clean_target = strip_trailing_slashes_care(target);
+    if let Ok(sym) = fs::symlink_metadata(&clean_anchor) {
+        if sym.file_type().is_symlink() {
+            return true;
+        }
+    }
+    let Ok(rel) = clean_target.strip_prefix(&clean_anchor) else {
+        return false;
+    };
+    let mut cur = clean_anchor;
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(sym) = fs::symlink_metadata(&cur) {
+            if sym.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_subtree_for_scan(
     dir: &Path,
@@ -1245,6 +1283,7 @@ fn walk_subtree_for_scan(
     forced_exclusion: Option<ExclusionReason>,
     ctx: &ActiveProcessContext,
     paths: &SystemCarePaths,
+    mount_points: &HashSet<PathBuf>,
     acc: &mut SubtreeAccumulator,
     previews: &mut BoundedPreviewCollector,
     tracker: &mut ProgressTracker<'_>,
@@ -1285,7 +1324,7 @@ fn walk_subtree_for_scan(
             continue;
         };
         let dev = effective_dev(&child_path, meta.dev(), &paths.dev_overrides);
-        if dev != root_dev {
+        if dev != root_dev || mount_points.contains(&child_path) {
             acc.exclusions.record(ExclusionReason::CrossMountSkipped);
             previews.push_excluded(
                 paths.abbreviate_path(&child_path),
@@ -1335,6 +1374,7 @@ fn walk_subtree_for_scan(
                 child_forced,
                 ctx,
                 paths,
+                mount_points,
                 acc,
                 previews,
                 tracker,
@@ -1437,17 +1477,18 @@ fn walk_subtree_for_scan(
 fn scan_user_temp_category(
     paths: &SystemCarePaths,
     ctx: &ActiveProcessContext,
+    mount_points: &HashSet<PathBuf>,
     tracker: &mut ProgressTracker<'_>,
 ) -> Option<CareCategoryReport> {
     if !tracker.set_category(CareCategoryId::UserTempFiles.title()) {
         return None;
     }
-    let tmp_root = &paths.tmp_dir;
-    let display_path = paths.abbreviate_path(tmp_root);
+    let tmp_root = strip_trailing_slashes_care(&paths.tmp_dir);
+    let display_path = paths.abbreviate_path(&tmp_root);
     let desc = "User-owned temporary files in /tmp idle for at least 24 hours and not held open by active processes.";
     let safety = "Excludes system/other-user files, dot-files (.X11-unix), sockets, locks, logs, crash dumps, open FDs, and files modified < 24h ago.";
 
-    let sym = match fs::symlink_metadata(tmp_root) {
+    let sym = match fs::symlink_metadata(&tmp_root) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
             return Some(CareCategoryReport {
@@ -1519,12 +1560,12 @@ fn scan_user_temp_category(
         });
     }
 
-    let tmp_dev = effective_dev(tmp_root, sym.dev(), &paths.dev_overrides);
+    let tmp_dev = effective_dev(&tmp_root, sym.dev(), &paths.dev_overrides);
     let now_secs = paths.effective_now_secs();
     let mut acc = SubtreeAccumulator::default();
     let mut previews = BoundedPreviewCollector::new();
 
-    let Ok(rd) = fs::read_dir(tmp_root) else {
+    let Ok(rd) = fs::read_dir(&tmp_root) else {
         return Some(CareCategoryReport {
             id: CareCategoryId::UserTempFiles,
             title: CareCategoryId::UserTempFiles.title(),
@@ -1559,18 +1600,20 @@ fn scan_user_temp_category(
         let Ok(meta) = fs::symlink_metadata(&child_path) else {
             continue;
         };
-        // Only inspect entries owned by the current user
-        if meta.uid() != paths.current_uid {
+        let dev = effective_dev(&child_path, meta.dev(), &paths.dev_overrides);
+        if dev != tmp_dev || mount_points.contains(&child_path) {
+            if meta.uid() == paths.current_uid || mount_points.contains(&child_path) {
+                acc.exclusions.record(ExclusionReason::CrossMountSkipped);
+                previews.push_excluded(
+                    paths.abbreviate_path(&child_path),
+                    0,
+                    ExclusionReason::CrossMountSkipped,
+                );
+            }
             continue;
         }
-        let dev = effective_dev(&child_path, meta.dev(), &paths.dev_overrides);
-        if dev != tmp_dev {
-            acc.exclusions.record(ExclusionReason::CrossMountSkipped);
-            previews.push_excluded(
-                paths.abbreviate_path(&child_path),
-                0,
-                ExclusionReason::CrossMountSkipped,
-            );
+        // Only inspect entries owned by the current user
+        if meta.uid() != paths.current_uid {
             continue;
         }
 
@@ -1604,6 +1647,7 @@ fn scan_user_temp_category(
                 forced,
                 ctx,
                 paths,
+                mount_points,
                 &mut acc,
                 &mut previews,
                 tracker,
@@ -1691,6 +1735,7 @@ fn scan_user_temp_category(
 fn scan_thumbnail_cache_category(
     paths: &SystemCarePaths,
     ctx: &ActiveProcessContext,
+    mount_points: &HashSet<PathBuf>,
     tracker: &mut ProgressTracker<'_>,
 ) -> Option<CareCategoryReport> {
     if !tracker.set_category(CareCategoryId::ThumbnailCache.title()) {
@@ -1699,7 +1744,7 @@ fn scan_thumbnail_cache_category(
     let desc = "FreeDesktop cached image, video, and document preview thumbnails under ~/.cache/thumbnails.";
     let safety = "Only removes regular .png/.tmp files inside standard normal/large/x-large/xx-large/fail folders; regenerated automatically on demand.";
 
-    let Some(cache_home) = &paths.cache_home else {
+    let Some(raw_cache_home) = &paths.cache_home else {
         return Some(unavailable_report(
             CareCategoryId::ThumbnailCache,
             desc,
@@ -1708,6 +1753,8 @@ fn scan_thumbnail_cache_category(
             "Unavailable: $HOME/.cache is not configured.",
         ));
     };
+    let cache_home_buf = strip_trailing_slashes_care(raw_cache_home);
+    let cache_home = &cache_home_buf;
     let thumb_root = cache_home.join("thumbnails");
     let display_path = paths.abbreviate_path(&thumb_root);
 
@@ -1726,6 +1773,31 @@ fn scan_thumbnail_cache_category(
             eligible_items: 0,
             exclusions: ExclusionBreakdown::default(),
             eligibility_reason: format!("Blocked by safety policy: {reason}"),
+            safety_note: safety.to_string(),
+            eligible_preview: Vec::new(),
+            excluded_preview: Vec::new(),
+        });
+    }
+    let anchor = resolve_cleanup_anchor(cache_home, paths);
+    if has_symlink_from_anchor(anchor, cache_home) {
+        return Some(CareCategoryReport {
+            id: CareCategoryId::ThumbnailCache,
+            title: CareCategoryId::ThumbnailCache.title(),
+            description: desc,
+            display_path,
+            target_root: thumb_root,
+            status: CategoryStatus::ReadOnlyPolicy,
+            confidence: ScanConfidence::UncertainReadOnly,
+            measured_bytes: None,
+            measured_items: 0,
+            reclaimable_bytes: 0,
+            eligible_items: 0,
+            exclusions: ExclusionBreakdown {
+                symlinks_skipped: 1,
+                ..ExclusionBreakdown::default()
+            },
+            eligibility_reason: "Blocked by safety policy: cache path traverses a symbolic link."
+                .to_string(),
             safety_note: safety.to_string(),
             eligible_preview: Vec::new(),
             excluded_preview: Vec::new(),
@@ -1853,7 +1925,7 @@ fn scan_thumbnail_cache_category(
     }
 
     let root_dev = effective_dev(&thumb_root, sym.dev(), &paths.dev_overrides);
-    if root_dev != cache_dev {
+    if root_dev != cache_dev || mount_points.contains(&thumb_root) {
         return Some(CareCategoryReport {
             id: CareCategoryId::ThumbnailCache,
             title: CareCategoryId::ThumbnailCache.title(),
@@ -1904,7 +1976,7 @@ fn scan_thumbnail_cache_category(
             continue;
         };
         let dev = effective_dev(&child_path, meta.dev(), &paths.dev_overrides);
-        if dev != root_dev {
+        if dev != root_dev || mount_points.contains(&child_path) {
             acc.exclusions.record(ExclusionReason::CrossMountSkipped);
             previews.push_excluded(
                 paths.abbreviate_path(&child_path),
@@ -1943,6 +2015,7 @@ fn scan_thumbnail_cache_category(
                 forced,
                 ctx,
                 paths,
+                mount_points,
                 &mut acc,
                 &mut previews,
                 tracker,
@@ -2014,6 +2087,7 @@ fn scan_thumbnail_cache_category(
 fn scan_tooling_caches_category(
     paths: &SystemCarePaths,
     ctx: &ActiveProcessContext,
+    mount_points: &HashSet<PathBuf>,
     tracker: &mut ProgressTracker<'_>,
 ) -> Option<CareCategoryReport> {
     if !tracker.set_category(CareCategoryId::ToolingCaches.title()) {
@@ -2022,7 +2096,7 @@ fn scan_tooling_caches_category(
     let desc = "Self-regenerating developer & package download caches (pip, go-build, deno, npm, yarn, pnpm, matplotlib).";
     let safety = "Automatically excludes any cache whose compiler or package manager is currently running; never touches source code or virtualenvs.";
 
-    let Some(cache_home) = &paths.cache_home else {
+    let Some(raw_cache_home) = &paths.cache_home else {
         return Some(unavailable_report(
             CareCategoryId::ToolingCaches,
             desc,
@@ -2031,6 +2105,8 @@ fn scan_tooling_caches_category(
             "Unavailable: $HOME/.cache is not configured.",
         ));
     };
+    let cache_home_buf = strip_trailing_slashes_care(raw_cache_home);
+    let cache_home = &cache_home_buf;
     let display_path = format!(
         "{}/{{pip,go-build,deno,npm,…}}",
         paths.abbreviate_path(cache_home)
@@ -2051,6 +2127,31 @@ fn scan_tooling_caches_category(
             eligible_items: 0,
             exclusions: ExclusionBreakdown::default(),
             eligibility_reason: format!("Blocked by safety policy: {reason}"),
+            safety_note: safety.to_string(),
+            eligible_preview: Vec::new(),
+            excluded_preview: Vec::new(),
+        });
+    }
+    let anchor = resolve_cleanup_anchor(cache_home, paths);
+    if has_symlink_from_anchor(anchor, cache_home) {
+        return Some(CareCategoryReport {
+            id: CareCategoryId::ToolingCaches,
+            title: CareCategoryId::ToolingCaches.title(),
+            description: desc,
+            display_path,
+            target_root: cache_home.clone(),
+            status: CategoryStatus::ReadOnlyPolicy,
+            confidence: ScanConfidence::UncertainReadOnly,
+            measured_bytes: None,
+            measured_items: 0,
+            reclaimable_bytes: 0,
+            eligible_items: 0,
+            exclusions: ExclusionBreakdown {
+                symlinks_skipped: 1,
+                ..ExclusionBreakdown::default()
+            },
+            eligibility_reason: "Blocked by safety policy: cache path traverses a symbolic link."
+                .to_string(),
             safety_note: safety.to_string(),
             eligible_preview: Vec::new(),
             excluded_preview: Vec::new(),
@@ -2134,7 +2235,7 @@ fn scan_tooling_caches_category(
             Err(_) => continue,
         };
         let dev = effective_dev(&dir_path, meta.dev(), &paths.dev_overrides);
-        if dev != cache_dev {
+        if dev != cache_dev || mount_points.contains(&dir_path) {
             acc.exclusions.record(ExclusionReason::CrossMountSkipped);
             previews.push_excluded(
                 paths.abbreviate_path(&dir_path),
@@ -2174,6 +2275,7 @@ fn scan_tooling_caches_category(
             forced,
             ctx,
             paths,
+            mount_points,
             &mut acc,
             &mut previews,
             tracker,
@@ -2270,6 +2372,7 @@ fn first_added_exclusion_reason(
 fn scan_user_trash_category(
     paths: &SystemCarePaths,
     ctx: &ActiveProcessContext,
+    mount_points: &HashSet<PathBuf>,
     tracker: &mut ProgressTracker<'_>,
 ) -> Option<CareCategoryReport> {
     if !tracker.set_category(CareCategoryId::UserTrash.title()) {
@@ -2279,7 +2382,7 @@ fn scan_user_trash_category(
         "Items moved to the user desktop Trash (~/.local/share/Trash/files and metadata in info/).";
     let safety = "Emptying Trash permanently deletes trashed files while keeping Trash/files and Trash/info directories intact. Symlinks and mounted subtrees are never followed.";
 
-    let Some(trash_root) = &paths.trash_dir else {
+    let Some(raw_trash_root) = &paths.trash_dir else {
         return Some(unavailable_report(
             CareCategoryId::UserTrash,
             desc,
@@ -2288,6 +2391,8 @@ fn scan_user_trash_category(
             "Unavailable: user Trash path could not be determined.",
         ));
     };
+    let trash_root_buf = strip_trailing_slashes_care(raw_trash_root);
+    let trash_root = &trash_root_buf;
     let display_path = paths.abbreviate_path(trash_root);
 
     if let Err(reason) = validate_safe_trash_dir(trash_root, paths) {
@@ -2305,6 +2410,31 @@ fn scan_user_trash_category(
             eligible_items: 0,
             exclusions: ExclusionBreakdown::default(),
             eligibility_reason: format!("Blocked by safety policy: {reason}"),
+            safety_note: safety.to_string(),
+            eligible_preview: Vec::new(),
+            excluded_preview: Vec::new(),
+        });
+    }
+    let anchor = resolve_cleanup_anchor(trash_root, paths);
+    if has_symlink_from_anchor(anchor, trash_root) {
+        return Some(CareCategoryReport {
+            id: CareCategoryId::UserTrash,
+            title: CareCategoryId::UserTrash.title(),
+            description: desc,
+            display_path,
+            target_root: trash_root.clone(),
+            status: CategoryStatus::ReadOnlyPolicy,
+            confidence: ScanConfidence::UncertainReadOnly,
+            measured_bytes: None,
+            measured_items: 0,
+            reclaimable_bytes: 0,
+            eligible_items: 0,
+            exclusions: ExclusionBreakdown {
+                symlinks_skipped: 1,
+                ..ExclusionBreakdown::default()
+            },
+            eligibility_reason: "Blocked by safety policy: Trash path traverses a symbolic link."
+                .to_string(),
             safety_note: safety.to_string(),
             eligible_preview: Vec::new(),
             excluded_preview: Vec::new(),
@@ -2382,11 +2512,14 @@ fn scan_user_trash_category(
     match fs::symlink_metadata(&files_path) {
         Ok(sub_meta) => {
             let dev = effective_dev(&files_path, sub_meta.dev(), &paths.dev_overrides);
-            if dev != trash_dev {
+            if dev != trash_dev || mount_points.contains(&files_path) {
                 acc.exclusions.record(ExclusionReason::CrossMountSkipped);
                 files_unreadable = true;
             } else if sub_meta.file_type().is_symlink() {
                 acc.exclusions.record(ExclusionReason::SymlinkSkipped);
+                files_unreadable = true;
+            } else if sub_meta.file_type().is_dir() && sub_meta.uid() != paths.current_uid {
+                acc.exclusions.record(ExclusionReason::PermissionDenied);
                 files_unreadable = true;
             } else if sub_meta.file_type().is_dir() {
                 if !tracker.step_entry(true) {
@@ -2409,7 +2542,7 @@ fn scan_user_trash_category(
                                 continue;
                             };
                             let cdev = effective_dev(&child_path, meta.dev(), &paths.dev_overrides);
-                            if cdev != trash_dev {
+                            if cdev != trash_dev || mount_points.contains(&child_path) {
                                 acc.exclusions.record(ExclusionReason::CrossMountSkipped);
                                 previews.push_excluded(
                                     paths.abbreviate_path(&child_path),
@@ -2447,6 +2580,7 @@ fn scan_user_trash_category(
                                     forced,
                                     ctx,
                                     paths,
+                                    mount_points,
                                     &mut acc,
                                     &mut previews,
                                     tracker,
@@ -2529,12 +2663,16 @@ fn scan_user_trash_category(
             Err(_) => continue,
         };
         let dev = effective_dev(&sub_path, sub_meta.dev(), &paths.dev_overrides);
-        if dev != trash_dev {
+        if dev != trash_dev || mount_points.contains(&sub_path) {
             acc.exclusions.record(ExclusionReason::CrossMountSkipped);
             continue;
         }
         if sub_meta.file_type().is_symlink() {
             acc.exclusions.record(ExclusionReason::SymlinkSkipped);
+            continue;
+        }
+        if sub_meta.file_type().is_dir() && sub_meta.uid() != paths.current_uid {
+            acc.exclusions.record(ExclusionReason::PermissionDenied);
             continue;
         }
         if sub_meta.file_type().is_dir() {
@@ -2554,6 +2692,7 @@ fn scan_user_trash_category(
                 None,
                 ctx,
                 paths,
+                mount_points,
                 &mut acc,
                 &mut previews,
                 tracker,
@@ -2615,6 +2754,7 @@ fn scan_user_trash_category(
 fn scan_unclassified_cache_category(
     paths: &SystemCarePaths,
     ctx: &ActiveProcessContext,
+    mount_points: &HashSet<PathBuf>,
     tracker: &mut ProgressTracker<'_>,
 ) -> Option<CareCategoryReport> {
     if !tracker.set_category(CareCategoryId::UnclassifiedUserCache.title()) {
@@ -2623,7 +2763,7 @@ fn scan_unclassified_cache_category(
     let desc = "Browser caches, desktop session state (dconf, at-spi, kwin, mesa), and unclassified ~/.cache directories.";
     let safety = "Strictly read-only: automatic deletion is disabled to protect active desktop sessions, shader caches, and browser state.";
 
-    let Some(cache_home) = &paths.cache_home else {
+    let Some(raw_cache_home) = &paths.cache_home else {
         return Some(unavailable_report(
             CareCategoryId::UnclassifiedUserCache,
             desc,
@@ -2632,6 +2772,8 @@ fn scan_unclassified_cache_category(
             "Unavailable: $HOME/.cache is not configured.",
         ));
     };
+    let cache_home_buf = strip_trailing_slashes_care(raw_cache_home);
+    let cache_home = &cache_home_buf;
     let display_path = format!("{}/* (read-only)", paths.abbreviate_path(cache_home));
 
     if let Err(reason) = validate_safe_cache_home(cache_home, paths) {
@@ -2738,7 +2880,7 @@ fn scan_unclassified_cache_category(
                     continue;
                 };
                 let dev = effective_dev(&child_path, meta.dev(), &paths.dev_overrides);
-                if dev != cache_dev {
+                if dev != cache_dev || mount_points.contains(&child_path) {
                     acc.exclusions.record(ExclusionReason::CrossMountSkipped);
                     previews.push_excluded(
                         paths.abbreviate_path(&child_path),
@@ -2763,6 +2905,7 @@ fn scan_unclassified_cache_category(
                         Some(ExclusionReason::UnclassifiedEntry),
                         ctx,
                         paths,
+                        mount_points,
                         &mut acc,
                         &mut previews,
                         tracker,
@@ -3054,12 +3197,13 @@ pub fn collect_system_care_snapshot(
     }
 
     let ctx = ActiveProcessContext::collect(paths);
+    let mount_points = parse_mount_points(&paths.mounts_file);
 
-    let c_temp = scan_user_temp_category(paths, &ctx, &mut tracker)?;
-    let c_thumb = scan_thumbnail_cache_category(paths, &ctx, &mut tracker)?;
-    let c_tool = scan_tooling_caches_category(paths, &ctx, &mut tracker)?;
-    let c_trash = scan_user_trash_category(paths, &ctx, &mut tracker)?;
-    let c_unclass = scan_unclassified_cache_category(paths, &ctx, &mut tracker)?;
+    let c_temp = scan_user_temp_category(paths, &ctx, &mount_points, &mut tracker)?;
+    let c_thumb = scan_thumbnail_cache_category(paths, &ctx, &mount_points, &mut tracker)?;
+    let c_tool = scan_tooling_caches_category(paths, &ctx, &mount_points, &mut tracker)?;
+    let c_trash = scan_user_trash_category(paths, &ctx, &mount_points, &mut tracker)?;
+    let c_unclass = scan_unclassified_cache_category(paths, &ctx, &mount_points, &mut tracker)?;
     let apt_res = scan_system_apt_category(paths, &mut tracker)?;
     let pending_updates = apt_res.pending_updates;
     let reboot_required = apt_res.reboot_required;
@@ -3164,6 +3308,8 @@ fn os_to_cstring(s: &OsStr) -> Result<CString, String> {
 }
 
 fn open_anchor_nofollow(anchor: &Path) -> Result<(OwnedDirFd, libc::stat), String> {
+    let clean_anchor = strip_trailing_slashes_care(anchor);
+    let anchor = clean_anchor.as_path();
     let sym = fs::symlink_metadata(anchor)
         .map_err(|e| format!("Failed to inspect '{}': {e}", anchor.display()))?;
     if sym.file_type().is_symlink() {
@@ -3203,7 +3349,12 @@ fn open_descendant_nofollow(
     target: &Path,
     require_uid: Option<u32>,
     paths: &SystemCarePaths,
+    mount_points: &HashSet<PathBuf>,
 ) -> Result<Option<(OwnedDirFd, u64)>, (CleanupResultStatus, String)> {
+    let clean_anchor = strip_trailing_slashes_care(anchor);
+    let clean_target = strip_trailing_slashes_care(target);
+    let anchor = clean_anchor.as_path();
+    let target = clean_target.as_path();
     let rel = target.strip_prefix(anchor).map_err(|_| {
         (
             CleanupResultStatus::RejectedSafety,
@@ -3231,6 +3382,15 @@ fn open_descendant_nofollow(
             ));
         };
         cur_path.push(part);
+        if mount_points.contains(&cur_path) {
+            return Err((
+                CleanupResultStatus::RejectedSafety,
+                format!(
+                    "Blocked by safety policy: '{}' crosses a filesystem mount boundary.",
+                    cur_path.display()
+                ),
+            ));
+        }
         let Ok(c_name) = os_to_cstring(part) else {
             return Err((
                 CleanupResultStatus::RejectedSafety,
@@ -3317,8 +3477,18 @@ fn open_child_dir_pinned(
     expected_dev: u64,
     expected_uid: u32,
     paths: &SystemCarePaths,
+    mount_points: &HashSet<PathBuf>,
 ) -> Result<Option<PinnedChildDir>, (CleanupResultStatus, String)> {
     let child_path = parent_path.join(child_name);
+    if mount_points.contains(&child_path) {
+        return Err((
+            CleanupResultStatus::RejectedSafety,
+            format!(
+                "Blocked by safety policy: '{}' crosses a filesystem mount boundary.",
+                child_path.display()
+            ),
+        ));
+    }
     let c_name = os_to_cstring(OsStr::new(child_name))
         .map_err(|msg| (CleanupResultStatus::RejectedSafety, msg))?;
 
@@ -3498,6 +3668,7 @@ fn clean_pinned_dir_contents(
     rule: &CleanupFileRule<'_>,
     ctx: &ActiveProcessContext,
     paths: &SystemCarePaths,
+    mount_points: &HashSet<PathBuf>,
     stats: &mut CleanupExecStats,
 ) -> bool {
     if depth > MAX_CLEANUP_DEPTH {
@@ -3553,6 +3724,7 @@ fn clean_pinned_dir_contents(
         }
         child_names.push(c_name.to_owned());
     }
+    drop(stream);
 
     let mut all_removed = true;
 
@@ -3588,7 +3760,7 @@ fn clean_pinned_dir_contents(
         #[allow(clippy::unnecessary_cast)]
         let ino = st.st_ino as u64;
 
-        if dev != root_dev {
+        if dev != root_dev || mount_points.contains(&child_path) {
             stats.items_skipped += 1;
             all_removed = false;
             continue;
@@ -3665,6 +3837,7 @@ fn clean_pinned_dir_contents(
             if sub_dev != root_dev
                 || sub_ino != ino
                 || sub_st.st_uid != paths.current_uid
+                || mount_points.contains(&child_path)
                 || ctx.is_in_use(&child_path, (sub_dev, sub_ino))
             {
                 stats.items_skipped += 1;
@@ -3681,6 +3854,7 @@ fn clean_pinned_dir_contents(
                 rule,
                 ctx,
                 paths,
+                mount_points,
                 stats,
             );
             drop(sub_fd);
@@ -3871,11 +4045,13 @@ pub fn execute_category_cleanup(
 
     // Re-collect live running processes and open FDs right before unlinking (TOCTOU guard)
     let ctx = ActiveProcessContext::collect(paths);
+    let mount_points = parse_mount_points(&paths.mounts_file);
     let mut stats = CleanupExecStats::default();
 
     match category {
         CareCategoryId::UserTempFiles => {
-            let probe_child = paths.tmp_dir.join("__banyux_probe__");
+            let clean_tmp = strip_trailing_slashes_care(&paths.tmp_dir);
+            let probe_child = clean_tmp.join("__banyux_probe__");
             if let Err(reason) = validate_cleanup_root_path(&probe_child, paths) {
                 return build_cleanup_outcome(
                     paths,
@@ -3885,7 +4061,7 @@ pub fn execute_category_cleanup(
                     Some(reason),
                 );
             }
-            let (tmp_fd, tmp_st) = match open_anchor_nofollow(&paths.tmp_dir) {
+            let (tmp_fd, tmp_st) = match open_anchor_nofollow(&clean_tmp) {
                 Ok(p) => p,
                 Err(reason) => {
                     return build_cleanup_outcome(
@@ -3898,22 +4074,23 @@ pub fn execute_category_cleanup(
                 }
             };
             #[allow(clippy::unnecessary_cast)]
-            let tmp_dev = effective_dev(&paths.tmp_dir, tmp_st.st_dev as u64, &paths.dev_overrides);
+            let tmp_dev = effective_dev(&clean_tmp, tmp_st.st_dev as u64, &paths.dev_overrides);
             let now_secs = paths.effective_now_secs();
             let _ = clean_pinned_dir_contents(
                 &tmp_fd,
-                &paths.tmp_dir,
+                &clean_tmp,
                 tmp_dev,
                 0,
                 true,
                 &CleanupFileRule::TempIdle { now_secs },
                 &ctx,
                 paths,
+                &mount_points,
                 &mut stats,
             );
         }
         CareCategoryId::ThumbnailCache => {
-            let Some(cache_home) = &paths.cache_home else {
+            let Some(raw_cache_home) = &paths.cache_home else {
                 return build_cleanup_outcome(
                     paths,
                     category,
@@ -3922,6 +4099,8 @@ pub fn execute_category_cleanup(
                     Some("User cache directory is not configured.".to_string()),
                 );
             };
+            let cache_home_buf = strip_trailing_slashes_care(raw_cache_home);
+            let cache_home = &cache_home_buf;
             if let Err(reason) = validate_safe_cache_home(cache_home, paths) {
                 return build_cleanup_outcome(
                     paths,
@@ -3947,6 +4126,7 @@ pub fn execute_category_cleanup(
                 cache_home,
                 Some(paths.current_uid),
                 paths,
+                &mount_points,
             ) {
                 Ok(Some(pair)) => pair,
                 Ok(None) => {
@@ -3973,6 +4153,7 @@ pub fn execute_category_cleanup(
                 cache_dev,
                 paths.current_uid,
                 paths,
+                &mount_points,
             ) {
                 Ok(Some(pinned)) => pinned,
                 Ok(None) => {
@@ -4002,6 +4183,7 @@ pub fn execute_category_cleanup(
                     cache_dev,
                     paths.current_uid,
                     paths,
+                    &mount_points,
                 ) {
                     Ok(Some(sub_dir)) => {
                         if ctx.is_in_use(&sub_dir.path, (cache_dev, sub_dir.ino)) {
@@ -4017,6 +4199,7 @@ pub fn execute_category_cleanup(
                             &CleanupFileRule::ThumbnailFilesOnly,
                             &ctx,
                             paths,
+                            &mount_points,
                             &mut stats,
                         );
                     }
@@ -4031,7 +4214,7 @@ pub fn execute_category_cleanup(
             }
         }
         CareCategoryId::ToolingCaches => {
-            let Some(cache_home) = &paths.cache_home else {
+            let Some(raw_cache_home) = &paths.cache_home else {
                 return build_cleanup_outcome(
                     paths,
                     category,
@@ -4040,6 +4223,8 @@ pub fn execute_category_cleanup(
                     Some("User cache directory is not configured.".to_string()),
                 );
             };
+            let cache_home_buf = strip_trailing_slashes_care(raw_cache_home);
+            let cache_home = &cache_home_buf;
             if let Err(reason) = validate_safe_cache_home(cache_home, paths) {
                 return build_cleanup_outcome(
                     paths,
@@ -4055,6 +4240,7 @@ pub fn execute_category_cleanup(
                 cache_home,
                 Some(paths.current_uid),
                 paths,
+                &mount_points,
             ) {
                 Ok(Some(pair)) => pair,
                 Ok(None) => {
@@ -4091,6 +4277,7 @@ pub fn execute_category_cleanup(
                     cache_dev,
                     paths.current_uid,
                     paths,
+                    &mount_points,
                 ) {
                     Ok(Some(sub_dir)) => {
                         if ctx.is_in_use(&sub_dir.path, (cache_dev, sub_dir.ino)) {
@@ -4106,6 +4293,7 @@ pub fn execute_category_cleanup(
                             &CleanupFileRule::AllOwnedRegular,
                             &ctx,
                             paths,
+                            &mount_points,
                             &mut stats,
                         );
                     }
@@ -4120,7 +4308,7 @@ pub fn execute_category_cleanup(
             }
         }
         CareCategoryId::UserTrash => {
-            let Some(trash_root) = &paths.trash_dir else {
+            let Some(raw_trash_root) = &paths.trash_dir else {
                 return build_cleanup_outcome(
                     paths,
                     category,
@@ -4129,6 +4317,8 @@ pub fn execute_category_cleanup(
                     Some("User Trash directory is not configured.".to_string()),
                 );
             };
+            let trash_root_buf = strip_trailing_slashes_care(raw_trash_root);
+            let trash_root = &trash_root_buf;
             if let Err(reason) = validate_safe_trash_dir(trash_root, paths) {
                 return build_cleanup_outcome(
                     paths,
@@ -4144,6 +4334,7 @@ pub fn execute_category_cleanup(
                 trash_root,
                 Some(paths.current_uid),
                 paths,
+                &mount_points,
             ) {
                 Ok(Some(pair)) => pair,
                 Ok(None) => {
@@ -4175,6 +4366,7 @@ pub fn execute_category_cleanup(
                     trash_dev,
                     paths.current_uid,
                     paths,
+                    &mount_points,
                 ) {
                     Ok(Some(sub_dir)) => {
                         if ctx.is_in_use(&sub_dir.path, (trash_dev, sub_dir.ino)) {
@@ -4190,6 +4382,7 @@ pub fn execute_category_cleanup(
                                 &CleanupFileRule::AllOwnedRegular,
                                 &ctx,
                                 paths,
+                                &mount_points,
                                 &mut stats,
                             );
                             files_fd_keep = Some(sub_dir.fd);
@@ -4220,6 +4413,7 @@ pub fn execute_category_cleanup(
                         trash_dev,
                         paths.current_uid,
                         paths,
+                        &mount_points,
                     ) {
                         Ok(Some(sub_dir)) => {
                             if ctx.is_in_use(&sub_dir.path, (trash_dev, sub_dir.ino)) {
@@ -4234,6 +4428,7 @@ pub fn execute_category_cleanup(
                                     &CleanupFileRule::AllOwnedRegular,
                                     &ctx,
                                     paths,
+                                    &mount_points,
                                     &mut stats,
                                 );
                             }
@@ -4265,6 +4460,7 @@ pub fn execute_category_cleanup(
                     trash_dev,
                     paths.current_uid,
                     paths,
+                    &mount_points,
                 ) {
                     Ok(Some(sub_dir)) => {
                         if ctx.is_in_use(&sub_dir.path, (trash_dev, sub_dir.ino)) {
@@ -4281,6 +4477,7 @@ pub fn execute_category_cleanup(
                                 },
                                 &ctx,
                                 paths,
+                                &mount_points,
                                 &mut stats,
                             );
                         }
@@ -4400,30 +4597,31 @@ impl SystemCareWorker {
         match thread::Builder::new()
             .name("banyux-care".to_string())
             .spawn(move || {
-                let _g = job_guard;
-                let _serial = job_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if cancel.load(Ordering::Relaxed) || scan_ep.load(Ordering::SeqCst) != ep {
-                    return;
-                }
-                let cb_prog = cb.clone();
-                let scan_ep_prog = scan_ep.clone();
-                let on_prog = move |progress: ScanProgressInfo| {
-                    if scan_ep_prog.load(Ordering::SeqCst) == ep {
-                        cb_prog(SystemCareWorkerEvent::ScanProgress {
-                            epoch: ep,
-                            progress,
-                        });
+                let snap_opt = {
+                    let _g = job_guard;
+                    let _serial = job_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if cancel.load(Ordering::Relaxed) || scan_ep.load(Ordering::SeqCst) != ep {
+                        return;
                     }
+                    let cb_prog = cb.clone();
+                    let scan_ep_prog = scan_ep.clone();
+                    let on_prog = move |progress: ScanProgressInfo| {
+                        if scan_ep_prog.load(Ordering::SeqCst) == ep {
+                            cb_prog(SystemCareWorkerEvent::ScanProgress {
+                                epoch: ep,
+                                progress,
+                            });
+                        }
+                    };
+                    collect_system_care_snapshot(&paths, Some(&cancel), Some(&on_prog)).filter(
+                        |_| !cancel.load(Ordering::Relaxed) && scan_ep.load(Ordering::SeqCst) == ep,
+                    )
                 };
-                if let Some(snapshot) =
-                    collect_system_care_snapshot(&paths, Some(&cancel), Some(&on_prog))
-                {
-                    if !cancel.load(Ordering::Relaxed) && scan_ep.load(Ordering::SeqCst) == ep {
-                        cb(SystemCareWorkerEvent::ScanCompleted {
-                            epoch: ep,
-                            snapshot,
-                        });
-                    }
+                if let Some(snapshot) = snap_opt {
+                    cb(SystemCareWorkerEvent::ScanCompleted {
+                        epoch: ep,
+                        snapshot,
+                    });
                 }
             }) {
             Ok(handle) => {
@@ -4475,11 +4673,18 @@ impl SystemCareWorker {
         match thread::Builder::new()
             .name("banyux-care".to_string())
             .spawn(move || {
-                let _g = job_guard;
-                let _cg = clean_guard;
-                let _serial = job_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let outcome = execute_category_cleanup(&paths, category);
-                if clean_ep.load(Ordering::SeqCst) == ep {
+                let outcome_opt = {
+                    let _g = job_guard;
+                    let _cg = clean_guard;
+                    let _serial = job_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let outcome = execute_category_cleanup(&paths, category);
+                    if clean_ep.load(Ordering::SeqCst) == ep {
+                        Some(outcome)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(outcome) = outcome_opt {
                     cb(SystemCareWorkerEvent::CleanupCompleted { epoch: ep, outcome });
                 }
             }) {
@@ -5253,5 +5458,79 @@ mod tests {
                 ScanConfidence::PartialPermissions
             );
         }
+    }
+
+    #[test]
+    fn final_audit_regressions_same_dev_bind_mount_trailing_slash_and_intermediate_symlinks() {
+        // BUG-01: Same-device bind mount inside Trash/files (identical st_dev, listed in /proc/mounts) MUST NEVER be deleted!
+        let fx = CareFixture::new("final_audit_bind");
+        let trash_files = fx.paths.trash_dir.as_ref().unwrap().join("files");
+        let bind_sub = trash_files.join("mounted_photos");
+        fs::create_dir_all(&bind_sub).unwrap();
+        let precious_photo = bind_sub.join("family_album.jpg");
+        fs::write(&precious_photo, vec![0xAAu8; 4096]).unwrap();
+        let normal_trash = trash_files.join("discarded.tmp");
+        fs::write(&normal_trash, vec![0x11u8; 1024]).unwrap();
+
+        fs::write(
+            &fx.paths.mounts_file,
+            format!(
+                "tmpfs / tmpfs rw 0 0\n/dev/nvme0n1p2 {} ext4 rw 0 0\n",
+                bind_sub.display()
+            ),
+        )
+        .unwrap();
+
+        let snap = collect_system_care_snapshot(&fx.paths, None, None).unwrap();
+        let trash_cat = snap
+            .categories
+            .iter()
+            .find(|c| c.id == CareCategoryId::UserTrash)
+            .unwrap();
+        assert_eq!(trash_cat.reclaimable_bytes, 1024);
+
+        let clean_out = execute_category_cleanup(&fx.paths, CareCategoryId::UserTrash);
+        assert!(
+            precious_photo.exists(),
+            "BUG-01: same-device bind mount inside Trash/files must NEVER be entered or unlinked!"
+        );
+        assert!(!normal_trash.exists());
+        assert!(clean_out.audit.items_skipped >= 1);
+
+        // BUG-04a: Trailing slash on symlinked XDG_CACHE_HOME must NOT follow symlink!
+        let mut fx_slash = CareFixture::new("final_audit_slash");
+        let real_ext = fx_slash.root.join("real_external_cache");
+        fs::create_dir_all(real_ext.join("thumbnails/normal")).unwrap();
+        let ext_thumb = real_ext.join("thumbnails/normal/pic.png");
+        fs::write(&ext_thumb, vec![0x22u8; 512]).unwrap();
+        let sym_cache = fx_slash.root.join("sym_cache");
+        symlink(&real_ext, &sym_cache).unwrap();
+        fx_slash.paths.cache_home = Some(PathBuf::from(format!("{}/", sym_cache.display())));
+
+        let slash_clean = execute_category_cleanup(&fx_slash.paths, CareCategoryId::ThumbnailCache);
+        assert_eq!(slash_clean.status, CleanupResultStatus::RejectedSafety);
+        assert!(ext_thumb.exists());
+
+        // BUG-04b: Symlinked intermediate `~/.local` must be flagged ReadOnlyPolicy during scan (matching cleanup)!
+        let fx_inter = CareFixture::new("final_audit_inter_sym");
+        let home_inter = fx_inter.paths.home_dir.as_ref().unwrap().clone();
+        let moved_local = fx_inter.root.join("moved_dot_local");
+        fs::remove_dir_all(home_inter.join(".local")).unwrap();
+        fs::create_dir_all(moved_local.join("share/Trash/files")).unwrap();
+        fs::create_dir_all(moved_local.join("share/Trash/info")).unwrap();
+        fs::write(moved_local.join("share/Trash/files/old.bin"), b"trash").unwrap();
+        symlink(&moved_local, home_inter.join(".local")).unwrap();
+
+        let inter_snap = collect_system_care_snapshot(&fx_inter.paths, None, None).unwrap();
+        let inter_trash = inter_snap
+            .categories
+            .iter()
+            .find(|c| c.id == CareCategoryId::UserTrash)
+            .unwrap();
+        assert_eq!(
+            inter_trash.status,
+            CategoryStatus::ReadOnlyPolicy,
+            "BUG-04b: symlinked intermediate ~/.local must not report Cleanable when cleanup blocks O_NOFOLLOW"
+        );
     }
 }

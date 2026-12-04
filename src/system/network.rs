@@ -117,10 +117,27 @@ impl NetworkCollector {
     }
 }
 
+fn iface_link_usable(iface: &str) -> bool {
+    let base = Path::new("/sys/class/net").join(iface);
+    if let Ok(oper) = fs::read_to_string(base.join("operstate")) {
+        if oper.trim() == "down" {
+            return false;
+        }
+    }
+    if let Ok(carrier) = fs::read_to_string(base.join("carrier")) {
+        if carrier.trim() == "0" {
+            return false;
+        }
+    }
+    true
+}
+
 fn detect_active_interface() -> Option<String> {
     if let Ok(route) = fs::read_to_string("/proc/net/route") {
         if let Some(iface) = parse_default_route_iface(&route) {
-            return Some(iface);
+            if iface_link_usable(&iface) {
+                return Some(iface);
+            }
         }
     }
 
@@ -150,16 +167,19 @@ pub fn parse_default_route_iface(route_content: &str) -> Option<String> {
         let Some(metric_str) = it.next() else {
             continue;
         };
-        let Some(_mask) = it.next() else { continue };
+        let Some(mask) = it.next() else { continue };
 
         let Ok(flags) = u32::from_str_radix(flags_str, 16) else {
             continue;
         };
         let metric: u32 = metric_str.parse().unwrap_or(u32::MAX);
 
+        // Require RTF_UP (0x1), reject RTF_REJECT (0x200), and require /0 default mask (00000000)
         if iface != "lo"
             && dest == "00000000"
+            && mask == "00000000"
             && (flags & 0x1) != 0
+            && (flags & 0x200) == 0
             && best.as_ref().map_or(true, |(m, _)| metric < *m)
         {
             best = Some((metric, iface));
@@ -327,5 +347,17 @@ wlp2s0: 1500000    1200    0    0    0     0          0         0   450000     8
 
         let s4 = collector.sample_from_inputs(None, &[], t0 + Duration::from_secs(8));
         assert_eq!(s4, NetworkState::Offline);
+    }
+
+    #[test]
+    fn final_audit_reject_flag_and_nonzero_mask_filtered_in_default_route() {
+        // BUG-12: RTF_REJECT (0x0201) and non-default mask must NOT be selected as active default route!
+        let routes = concat!(
+            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n",
+            "lo\t00000000\t00000000\t0201\t0\t0\t50\t00000000\t0\t0\t0\n",
+            "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00FFFFFF\t0\t0\t0\n",
+            "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n",
+        );
+        assert_eq!(parse_default_route_iface(routes).as_deref(), Some("wlan0"));
     }
 }

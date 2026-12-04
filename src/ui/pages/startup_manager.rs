@@ -183,11 +183,12 @@ impl StartupManagerPage {
         let search_entry = gtk4::SearchEntry::new();
         search_entry.add_css_class("tm-search-entry");
         search_entry.set_placeholder_text(Some("Search name, service, or command…"));
+        search_entry.set_width_chars(10);
         search_entry.set_hexpand(true);
         filter_bar.append(&search_entry);
 
         let scope_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
-        scope_box.add_css_class("tm-scope-group");
+        scope_box.add_css_class("tm-scope-bar");
         scope_box.set_valign(gtk4::Align::Center);
         let scope_all_btn = build_scope_tab("All", true);
         let scope_user_btn = build_scope_tab("User", false);
@@ -1365,12 +1366,14 @@ fn show_action_confirmation_modal(
     let confirm_btn = gtk4::Button::with_label(confirm_label);
     confirm_btn.add_css_class("btn-primary");
 
-    let modal_cancel = modal.clone();
+    let modal_cancel = modal.downgrade();
     cancel_btn.connect_clicked(move |_| {
-        modal_cancel.close();
+        if let Some(m) = modal_cancel.upgrade() {
+            m.close();
+        }
     });
 
-    let modal_ok = modal.clone();
+    let modal_ok = modal.downgrade();
     let weak_inner = Rc::downgrade(inner);
     confirm_btn.connect_clicked(move |_| {
         if let Some(rc) = weak_inner.upgrade() {
@@ -1378,8 +1381,23 @@ fn show_action_confirmation_modal(
                 dispatch_confirmed_action(&rc, req.clone());
             }
         }
-        modal_ok.close();
+        if let Some(m) = modal_ok.upgrade() {
+            m.close();
+        }
     });
+
+    let key_ctrl = gtk4::EventControllerKey::new();
+    let modal_esc = modal.downgrade();
+    key_ctrl.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk4::gdk::Key::Escape {
+            if let Some(m) = modal_esc.upgrade() {
+                m.close();
+            }
+            return gtk4::glib::Propagation::Stop;
+        }
+        gtk4::glib::Propagation::Proceed
+    });
+    modal.add_controller(key_ctrl);
 
     btn_row.append(&cancel_btn);
     btn_row.append(&confirm_btn);
@@ -1449,10 +1467,24 @@ fn show_source_preview_modal(inner: &StartupManagerInner, entry: &StartupEntry) 
     close_row.set_halign(gtk4::Align::End);
     let close_btn = gtk4::Button::with_label("Close");
     close_btn.add_css_class("btn-secondary");
-    let modal_close = modal.clone();
+    let modal_close = modal.downgrade();
     close_btn.connect_clicked(move |_| {
-        modal_close.close();
+        if let Some(m) = modal_close.upgrade() {
+            m.close();
+        }
     });
+    let key_ctrl = gtk4::EventControllerKey::new();
+    let modal_esc = modal.downgrade();
+    key_ctrl.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk4::gdk::Key::Escape {
+            if let Some(m) = modal_esc.upgrade() {
+                m.close();
+            }
+            return gtk4::glib::Propagation::Stop;
+        }
+        gtk4::glib::Propagation::Proceed
+    });
+    modal.add_controller(key_ctrl);
     close_row.append(&close_btn);
 
     card.append(&path_lbl);

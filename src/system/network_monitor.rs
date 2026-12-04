@@ -1068,7 +1068,7 @@ pub fn parse_ipv4_routes(content: &str) -> Vec<RouteEntry> {
 }
 
 fn decode_proc_ipv6_hex(hex32: &str) -> Option<Ipv6Addr> {
-    if hex32.len() != 32 {
+    if hex32.len() != 32 || !hex32.is_ascii() {
         return None;
     }
     let mut octets = [0u8; 16];
@@ -1356,31 +1356,42 @@ impl NetworkMonitorWorker {
         self.one_shots_in_flight.fetch_add(1, Ordering::SeqCst);
         let flight_guard = OneShotGuard(self.one_shots_in_flight.clone());
 
-        if let Ok(handle) = thread::Builder::new()
+        match thread::Builder::new()
             .name("banyux-net".to_string())
             .spawn(move || {
                 let _guard = flight_guard;
-                let snap = {
+                let maybe_snap = {
                     let mut col = collector.lock().unwrap_or_else(|e| e.into_inner());
                     if reset_pending.swap(false, Ordering::SeqCst) {
                         col.reset_baselines();
                     }
-                    col.collect_live()
+                    if active_ep.load(Ordering::SeqCst) != ep {
+                        None
+                    } else {
+                        Some(col.collect_live())
+                    }
                 };
-                if active_ep.load(Ordering::SeqCst) == ep {
-                    cb(ep, snap);
+                if let Some(snap) = maybe_snap {
+                    if active_ep.load(Ordering::SeqCst) == ep {
+                        cb(ep, snap);
+                    }
                 }
-            })
-        {
-            guard.retired_handles.push(handle);
+            }) {
+            Ok(handle) => {
+                guard.retired_handles.push(handle);
+                ep
+            }
+            Err(_) => {
+                self.active_epoch.store(0, Ordering::SeqCst);
+                0
+            }
         }
-        ep
     }
 
-    pub fn request_refresh(&self, epoch: u64) {
+    pub fn request_refresh(&self, epoch: u64) -> bool {
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if epoch == 0 || self.active_epoch.load(Ordering::SeqCst) != epoch {
-            return;
+            return false;
         }
         reap_finished_handles(&mut guard.retired_handles);
 
@@ -1416,7 +1427,7 @@ impl NetworkMonitorWorker {
                     guard.retired_handles.push(handle);
                 }
                 Err(_) => {
-                    return;
+                    return false;
                 }
             }
         }
@@ -1429,11 +1440,13 @@ impl NetworkMonitorWorker {
             if let Some(tx) = &guard.tx {
                 if tx.send(()).is_err() {
                     gen.in_flight.store(false, Ordering::SeqCst);
+                    return false;
                 }
             }
         } else {
             gen.pending_refresh.store(true, Ordering::SeqCst);
         }
+        true
     }
 
     pub fn active_epoch(&self) -> u64 {
@@ -1487,12 +1500,23 @@ fn run_net_worker_loop(
                 return;
             }
 
-            let snap = {
+            let maybe_snap = {
                 let mut col = collector.lock().unwrap_or_else(|e| e.into_inner());
                 if reset_pending.swap(false, Ordering::SeqCst) {
                     col.reset_baselines();
                 }
-                col.collect_live()
+                if gen.stopped.load(Ordering::SeqCst)
+                    || active_epoch.load(Ordering::SeqCst) != gen.epoch
+                {
+                    None
+                } else {
+                    Some(col.collect_live())
+                }
+            };
+
+            let Some(snap) = maybe_snap else {
+                gen.in_flight.store(false, Ordering::SeqCst);
+                return;
             };
 
             if !gen.stopped.load(Ordering::SeqCst)
@@ -2295,5 +2319,13 @@ fd000db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000
             .unwrap();
         assert_eq!(dkr_rapid.throughput, dkr1.throughput);
         assert_eq!(dkr_rapid.history.len(), 1);
+    }
+
+    #[test]
+    fn final_audit_ipv6_non_ascii_hex_does_not_panic() {
+        // BUG-02: 32-byte non-ASCII field ('é' = 2 bytes + 30 ASCII bytes) previously panicked on `&hex32[0..2]`!
+        let malformed = "0\u{00e9}00000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000001 00000001 00000000 00000001 eth0\n";
+        let routes = parse_ipv6_routes(malformed);
+        assert!(routes.is_empty());
     }
 }

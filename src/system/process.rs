@@ -3,6 +3,7 @@
 
 use crate::config::MIN_CPU_SAMPLE_GAP_MS;
 use crate::system::current_time_hms;
+use crate::utils::format::sanitize_display_text;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
@@ -105,19 +106,6 @@ struct PrevProcRecord {
     name: Arc<str>,
     uid: Option<u32>,
     owner: Option<Arc<str>>,
-}
-
-struct BorrowedProcStat<'a> {
-    pid: u32,
-    name: &'a str,
-    state: ProcessState,
-    ppid: u32,
-    is_kernel_thread: bool,
-    total_ticks: u64,
-    nice: i32,
-    num_threads: u32,
-    starttime_ticks: u64,
-    rss_bytes: u64,
 }
 
 pub struct ProcessCollector {
@@ -254,10 +242,7 @@ impl ProcessCollector {
                 let Ok(n_read) = stat_file.read(&mut stat_buf) else {
                     continue;
                 };
-                let Ok(stat_str) = std::str::from_utf8(&stat_buf[..n_read]) else {
-                    continue;
-                };
-                let Some(stat) = parse_proc_stat_borrowed(stat_str, self.page_size) else {
+                let Some(stat) = parse_proc_stat_bytes(&stat_buf[..n_read], self.page_size) else {
                     continue;
                 };
                 if stat.pid != pid {
@@ -271,10 +256,10 @@ impl ProcessCollector {
 
                 let (name_arc, uid, owner_arc, cpu_percent) =
                     if let Some(prev) = self.prev_procs.get(&key) {
-                        let name = if prev.name.as_ref() == stat.name {
+                        let name = if prev.name.as_ref() == stat.name.as_str() {
                             Arc::clone(&prev.name)
                         } else {
-                            Arc::from(stat.name)
+                            Arc::from(stat.name.as_str())
                         };
                         let pct = if !advance_baseline {
                             prev.cpu_pct
@@ -289,7 +274,7 @@ impl ProcessCollector {
                         self.work_path.pop();
                         let uid = fs::metadata(&self.work_path).ok().map(|m| m.uid());
                         let owner = uid.map(|u| self.resolve_uid_arc(u));
-                        (Arc::from(stat.name), uid, owner, 0.0)
+                        (Arc::from(stat.name.as_str()), uid, owner, 0.0)
                     };
 
                 if advance_baseline {
@@ -348,6 +333,9 @@ impl ProcessCollector {
         }
         if let Some(cached) = self.uid_str_cache.get(&uid) {
             return Arc::clone(cached);
+        }
+        if self.uid_str_cache.len() >= 4096 {
+            self.uid_str_cache.clear();
         }
         let arc: Arc<str> = Arc::from(uid.to_string());
         self.uid_str_cache.insert(uid, Arc::clone(&arc));
@@ -452,16 +440,20 @@ pub fn parse_passwd_map(raw: &str) -> HashMap<u32, String> {
     map
 }
 
-fn parse_proc_stat_borrowed(raw: &str, page_size: u64) -> Option<BorrowedProcStat<'_>> {
-    let open_paren = raw.find('(')?;
-    let close_paren = raw.rfind(')')?;
+pub fn parse_proc_stat_bytes(raw: &[u8], page_size: u64) -> Option<RawProcStat> {
+    let open_paren = raw.iter().position(|&b| b == b'(')?;
+    let close_paren = raw.iter().rposition(|&b| b == b')')?;
     if close_paren <= open_paren {
         return None;
     }
 
-    let pid: u32 = raw[..open_paren].trim().parse().ok()?;
-    let name = &raw[open_paren + 1..close_paren];
-    let after = raw.get(close_paren + 1..)?.trim_start();
+    let pid_str = std::str::from_utf8(&raw[..open_paren]).ok()?;
+    let pid: u32 = pid_str.trim().parse().ok()?;
+    let raw_name = String::from_utf8_lossy(&raw[open_paren + 1..close_paren]);
+    let name = sanitize_display_text(&raw_name);
+    let after = std::str::from_utf8(raw.get(close_paren + 1..)?)
+        .ok()?
+        .trim_start();
 
     let mut fields = after.split_whitespace();
     let state_ch = fields.next()?.chars().next()?;
@@ -490,7 +482,7 @@ fn parse_proc_stat_borrowed(raw: &str, page_size: u64) -> Option<BorrowedProcSta
     let is_kernel_thread = pid == 2 || ppid == 2 || (flags & PF_KTHREAD != 0);
     let rss_bytes = (rss_pages.max(0) as u64).saturating_mul(page_size.max(1));
 
-    Some(BorrowedProcStat {
+    Some(RawProcStat {
         pid,
         name,
         state: ProcessState::from_stat_char(state_ch),
@@ -505,19 +497,7 @@ fn parse_proc_stat_borrowed(raw: &str, page_size: u64) -> Option<BorrowedProcSta
 }
 
 pub fn parse_proc_stat(raw: &str, page_size: u64) -> Option<RawProcStat> {
-    let b = parse_proc_stat_borrowed(raw, page_size)?;
-    Some(RawProcStat {
-        pid: b.pid,
-        name: b.name.to_string(),
-        state: b.state,
-        ppid: b.ppid,
-        is_kernel_thread: b.is_kernel_thread,
-        total_ticks: b.total_ticks,
-        nice: b.nice,
-        num_threads: b.num_threads,
-        starttime_ticks: b.starttime_ticks,
-        rss_bytes: b.rss_bytes,
-    })
+    parse_proc_stat_bytes(raw.as_bytes(), page_size)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -585,49 +565,54 @@ impl ProcessRefreshWorker {
     }
 
     pub fn activate_new_epoch(&self) -> u64 {
-        let ep = self.sync.next_epoch.fetch_add(1, Ordering::AcqRel);
-        self.sync.pending_refresh.store(false, Ordering::Release);
-        self.sync.active_epoch.store(ep, Ordering::Release);
+        let ep = self.sync.next_epoch.fetch_add(1, Ordering::SeqCst);
+        self.sync.pending_refresh.store(false, Ordering::SeqCst);
+        self.sync.active_epoch.store(ep, Ordering::SeqCst);
         ep
     }
 
     pub fn set_active_epoch(&self, epoch: u64) {
         if epoch > 0 {
-            let _ = self.sync.next_epoch.fetch_max(epoch + 1, Ordering::AcqRel);
+            let _ = self.sync.next_epoch.fetch_max(epoch + 1, Ordering::SeqCst);
         }
-        self.sync.pending_refresh.store(false, Ordering::Release);
-        self.sync.active_epoch.store(epoch, Ordering::Release);
+        self.sync.pending_refresh.store(false, Ordering::SeqCst);
+        self.sync.active_epoch.store(epoch, Ordering::SeqCst);
     }
 
     pub fn active_epoch(&self) -> u64 {
-        self.sync.active_epoch.load(Ordering::Acquire)
+        self.sync.active_epoch.load(Ordering::SeqCst)
     }
 
-    pub fn request_refresh(&self, epoch: u64) {
-        if epoch == 0 || self.sync.active_epoch.load(Ordering::Acquire) != epoch {
-            return;
+    pub fn request_refresh(&self, epoch: u64) -> bool {
+        if epoch == 0 || self.sync.active_epoch.load(Ordering::SeqCst) != epoch {
+            return false;
         }
-        self.sync.pending_refresh.store(true, Ordering::Release);
+        self.sync.pending_refresh.store(true, Ordering::SeqCst);
         if self
             .sync
             .in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            let sender = self.ensure_sender();
+            let Some(sender) = self.ensure_sender() else {
+                self.sync.in_flight.store(false, Ordering::SeqCst);
+                return false;
+            };
             if sender.send(WorkerMsg::Wake).is_err() {
-                self.sync.in_flight.store(false, Ordering::Release);
+                self.sync.in_flight.store(false, Ordering::SeqCst);
+                return false;
             }
         }
+        true
     }
 
     pub fn deactivate_and_reset(&self) {
-        self.sync.active_epoch.store(0, Ordering::Release);
-        self.sync.pending_refresh.store(false, Ordering::Release);
+        self.sync.active_epoch.store(0, Ordering::SeqCst);
+        self.sync.pending_refresh.store(false, Ordering::SeqCst);
         if self
             .sync
             .in_flight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
             let guard = self
@@ -636,21 +621,21 @@ impl ProcessRefreshWorker {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some((tx, _)) = guard.as_ref() {
                 if tx.send(WorkerMsg::Wake).is_err() {
-                    self.sync.in_flight.store(false, Ordering::Release);
+                    self.sync.in_flight.store(false, Ordering::SeqCst);
                 }
             } else {
-                self.sync.in_flight.store(false, Ordering::Release);
+                self.sync.in_flight.store(false, Ordering::SeqCst);
             }
         }
     }
 
-    fn ensure_sender(&self) -> mpsc::Sender<WorkerMsg> {
+    fn ensure_sender(&self) -> Option<mpsc::Sender<WorkerMsg>> {
         let mut guard = self
             .thread_slot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((tx, _)) = guard.as_ref() {
-            return tx.clone();
+            return Some(tx.clone());
         }
 
         let (tx, rx) = mpsc::channel::<WorkerMsg>();
@@ -665,23 +650,22 @@ impl ProcessRefreshWorker {
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         WorkerMsg::Wake => loop {
-                            let cur_ep = sync.active_epoch.load(Ordering::Acquire);
+                            let cur_ep = sync.active_epoch.load(Ordering::SeqCst);
                             if cur_ep == 0 {
                                 if worker_epoch != 0 {
                                     collector.reset_and_shrink();
                                     worker_epoch = 0;
                                 }
-                                sync.pending_refresh.store(false, Ordering::Release);
-                                sync.in_flight.store(false, Ordering::Release);
-                                if sync.active_epoch.load(Ordering::Acquire) != 0
-                                    && sync.pending_refresh.load(Ordering::Acquire)
+                                sync.in_flight.store(false, Ordering::SeqCst);
+                                if sync.active_epoch.load(Ordering::SeqCst) != 0
+                                    && sync.pending_refresh.load(Ordering::SeqCst)
                                     && sync
                                         .in_flight
                                         .compare_exchange(
                                             false,
                                             true,
-                                            Ordering::AcqRel,
-                                            Ordering::Acquire,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
                                         )
                                         .is_ok()
                                 {
@@ -690,8 +674,8 @@ impl ProcessRefreshWorker {
                                 break;
                             }
 
-                            while sync.pending_refresh.swap(false, Ordering::AcqRel) {
-                                let target_epoch = sync.active_epoch.load(Ordering::Acquire);
+                            while sync.pending_refresh.swap(false, Ordering::SeqCst) {
+                                let target_epoch = sync.active_epoch.load(Ordering::SeqCst);
                                 if target_epoch == 0 {
                                     break;
                                 }
@@ -700,21 +684,21 @@ impl ProcessRefreshWorker {
                                     worker_epoch = target_epoch;
                                 }
                                 let snap = collector.collect();
-                                if sync.active_epoch.load(Ordering::Acquire) == target_epoch {
+                                if sync.active_epoch.load(Ordering::SeqCst) == target_epoch {
                                     cb(target_epoch, tid, snap);
                                 }
                             }
 
-                            sync.in_flight.store(false, Ordering::Release);
-                            if sync.pending_refresh.load(Ordering::Acquire)
-                                && sync.active_epoch.load(Ordering::Acquire) != 0
+                            sync.in_flight.store(false, Ordering::SeqCst);
+                            if sync.pending_refresh.load(Ordering::SeqCst)
+                                && sync.active_epoch.load(Ordering::SeqCst) != 0
                                 && sync
                                     .in_flight
                                     .compare_exchange(
                                         false,
                                         true,
-                                        Ordering::AcqRel,
-                                        Ordering::Acquire,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
                                     )
                                     .is_ok()
                             {
@@ -726,11 +710,11 @@ impl ProcessRefreshWorker {
                     }
                 }
             })
-            .expect("spawn banyux-proc worker thread");
+            .ok()?;
 
         let cloned = tx.clone();
         *guard = Some((tx, handle));
-        cloned
+        Some(cloned)
     }
 }
 
@@ -1107,6 +1091,34 @@ pub fn terminate_process_sigterm(
         return TerminateOutcome::Denied(TerminateDenyReason::ProtectedPid);
     }
 
+    struct OwnedPidFd(libc::c_int);
+    impl Drop for OwnedPidFd {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    let _ = libc::close(self.0);
+                }
+            }
+        }
+    }
+
+    // Open a Linux pidfd BEFORE inspecting /proc/<pid>/stat when operating on live /proc so PID reuse cannot redirect SIGTERM!
+    let live_pidfd: Option<OwnedPidFd> = if proc_root == Path::new("/proc") {
+        // SAFETY: `SYS_pidfd_open` takes `(pid_t, unsigned int flags)` and returns an owned FD or -1 on error.
+        let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_i32, 0 as libc::c_uint) };
+        if raw_fd >= 0 {
+            Some(OwnedPidFd(raw_fd as libc::c_int))
+        } else {
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => return TerminateOutcome::AlreadyExited,
+                Some(libc::ENOSYS) => None,
+                _ => None,
+            }
+        }
+    } else {
+        None
+    };
+
     // Re-verify live /proc/<pid> identity right before kill() to prevent TOCTOU / PID-reuse signaling
     let pid_dir = proc_root.join(target.pid.to_string());
     let live_meta = match fs::metadata(&pid_dir) {
@@ -1124,8 +1136,8 @@ pub fn terminate_process_sigterm(
         return TerminateOutcome::Denied(TerminateDenyReason::NotOwnedByCurrentUser);
     }
 
-    let stat_raw = match fs::read_to_string(pid_dir.join("stat")) {
-        Ok(s) => s,
+    let stat_raw = match fs::read(pid_dir.join("stat")) {
+        Ok(b) => b,
         Err(err) => {
             return match err.kind() {
                 std::io::ErrorKind::NotFound => TerminateOutcome::AlreadyExited,
@@ -1135,7 +1147,7 @@ pub fn terminate_process_sigterm(
         }
     };
 
-    let Some(live_stat) = parse_proc_stat(&stat_raw, 4096) else {
+    let Some(live_stat) = parse_proc_stat_bytes(&stat_raw, 4096) else {
         return TerminateOutcome::AlreadyExited;
     };
 
@@ -1150,6 +1162,29 @@ pub fn terminate_process_sigterm(
         .any(|d| live_stat.name.eq_ignore_ascii_case(d))
     {
         return TerminateOutcome::Denied(TerminateDenyReason::ProtectedSystemDaemon);
+    }
+
+    if let Some(pfd) = &live_pidfd {
+        // SAFETY: `pfd.0` is a verified pidfd pinned to `(target.pid, target.starttime_ticks)`.
+        let sig_rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pfd.0,
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0 as libc::c_uint,
+            )
+        };
+        if sig_rc == 0 {
+            return TerminateOutcome::Sent;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => return TerminateOutcome::AlreadyExited,
+            Some(libc::EPERM) | Some(libc::EACCES) => return TerminateOutcome::PermissionDenied,
+            Some(libc::ENOSYS) => {}
+            Some(errno) => return TerminateOutcome::SystemError(errno),
+            None => return TerminateOutcome::SystemError(-1),
+        }
     }
 
     // SAFETY: pid_i32 > 2 is verified above as a live user-owned non-kernel process matching starttime.
@@ -1718,5 +1753,34 @@ mod tests {
             snap3_second.cpu_calibrated,
             "new epoch baseline must not be wiped by prior deactivation"
         );
+    }
+
+    #[test]
+    fn final_audit_non_utf8_comm_enumerated_and_sanitized() {
+        // BUG-07: Processes with raw non-UTF-8 bytes in `/proc/<pid>/stat` `(<comm>)` must NOT be silently dropped!
+        let sb = std::env::temp_dir().join(format!("banyux_proc_nonutf8_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&sb);
+        let proc_dir = sb.join("proc");
+        fs::create_dir_all(proc_dir.join("4321")).unwrap();
+        fs::write(proc_dir.join("stat"), "cpu  1000 0 500 8000 0 0 0 0 0 0\n").unwrap();
+        fs::write(proc_dir.join("meminfo"), "MemTotal:        8192000 kB\n").unwrap();
+        let passwd_path = sb.join("passwd");
+        fs::write(&passwd_path, "mukti:x:1000:1000::/home/mukti:/bin/bash\n").unwrap();
+
+        let mut raw_stat = Vec::new();
+        raw_stat.extend_from_slice(b"4321 (app\xff\x1bname) S 1 4321 4321 0 -1 4194304 10 0 0 0 25 10 0 0 20 0 2 0 99999 40960000 512 18446744073709551615\n");
+        fs::write(proc_dir.join("4321/stat"), &raw_stat).unwrap();
+
+        let mut col = ProcessCollector::with_paths(proc_dir, passwd_path);
+        let snap = col.collect();
+        let _ = fs::remove_dir_all(&sb);
+        assert_eq!(
+            snap.processes.len(),
+            1,
+            "BUG-07: process with non-UTF-8 comm bytes must appear in TaskManagerSnapshot"
+        );
+        assert_eq!(snap.processes[0].pid, 4321);
+        assert!(snap.processes[0].name.contains("app"));
+        assert!(!snap.processes[0].name.contains('\x1b'));
     }
 }

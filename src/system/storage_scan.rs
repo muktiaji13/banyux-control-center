@@ -6,9 +6,7 @@ use crate::system::process::{cmp_ascii_case_insensitive, contains_case_insensiti
 use crate::system::storage::has_path_prefix;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -184,12 +182,20 @@ impl StorageScanWorker {
             let (tx, rx) = mpsc::channel::<WorkerRequest>();
             let active_id = self.active_scan_id.clone();
             let cb = self.on_event.clone();
-            let handle = thread::Builder::new()
+            match thread::Builder::new()
                 .name("banyux-storage".to_string())
                 .spawn(move || run_storage_worker_loop(rx, active_id, cb))
-                .expect("spawn banyux-storage worker thread");
-            guard.tx = Some(tx);
-            guard.handle = Some(handle);
+            {
+                Ok(handle) => {
+                    guard.tx = Some(tx);
+                    guard.handle = Some(handle);
+                }
+                Err(_) => {
+                    self.active_scan_id.store(0, Ordering::SeqCst);
+                    guard.current_cancel = None;
+                    return 0;
+                }
+            }
         }
 
         if let Some(tx) = &guard.tx {
@@ -286,8 +292,34 @@ fn run_storage_worker_loop(
     }
 }
 
+fn normalize_lexical_path_str(path: &Path) -> String {
+    let mut stack: Vec<String> = Vec::new();
+    let is_abs = path.is_absolute();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = stack.pop();
+            }
+            std::path::Component::Normal(os) => {
+                stack.push(os.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if is_abs {
+        if stack.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", stack.join("/"))
+        }
+    } else {
+        stack.join("/")
+    }
+}
+
 pub fn is_virtual_pseudo_root(path: &Path) -> bool {
-    let s = path.to_string_lossy();
+    let s = normalize_lexical_path_str(path);
     has_path_prefix(&s, "/proc") || has_path_prefix(&s, "/sys") || has_path_prefix(&s, "/dev")
 }
 
@@ -295,8 +327,8 @@ pub fn should_skip_child_dir(scan_root: &Path, child: &Path) -> bool {
     if is_virtual_pseudo_root(child) {
         return true;
     }
-    let root_s = scan_root.to_string_lossy();
-    let child_s = child.to_string_lossy();
+    let root_s = normalize_lexical_path_str(scan_root);
+    let child_s = normalize_lexical_path_str(child);
     if has_path_prefix(&child_s, "/snap") && !has_path_prefix(&root_s, "/snap") {
         return true;
     }
@@ -377,6 +409,7 @@ enum TraversalStep {
     Enter {
         path: PathBuf,
         name: Arc<str>,
+        expected_dev_ino: (u64, u64),
         parent_frame: Option<usize>,
         arena_idx: Option<usize>,
     },
@@ -396,6 +429,82 @@ struct ActiveDirFrame {
     unreadable: bool,
 }
 
+struct ScanOwnedFd(libc::c_int);
+impl Drop for ScanOwnedFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                let _ = libc::close(self.0);
+            }
+        }
+    }
+}
+
+struct ScanDirStream(*mut libc::DIR);
+impl Drop for ScanDirStream {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = libc::closedir(self.0);
+            }
+        }
+    }
+}
+
+fn strip_trailing_slashes_path(raw: &Path) -> PathBuf {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut bytes = raw.as_os_str().as_bytes();
+    while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+fn is_virtual_kernel_fs_magic(f_type: i64) -> bool {
+    matches!(
+        f_type as u32,
+        0x9fa0 // PROC_SUPER_MAGIC
+            | 0x6265_6572 // SYSFS_MAGIC
+            | 0x1cd1 // DEVPTS_SUPER_MAGIC
+            | 0x0027_e0eb // CGROUP_SUPER_MAGIC
+            | 0x6367_7270 // CGROUP2_SUPER_MAGIC
+            | 0x6462_6720 // DEBUGFS_MAGIC
+            | 0x7472_6163 // TRACEFS_MAGIC
+            | 0x7363_6673 // SECURITYFS_MAGIC
+            | 0x6165_676c // PSTOREFS_MAGIC
+            | 0xde5e_81e4 // EFIVARFS_MAGIC
+            | 0xcafe_4a11 // BPF_FS_MAGIC
+    )
+}
+
+fn open_dir_nofollow(path: &Path) -> Result<(ScanOwnedFd, libc::stat), std::io::Error> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let clean = strip_trailing_slashes_path(path);
+    let c_path = CString::new(clean.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let guard = ScanOwnedFd(fd);
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    if unsafe { libc::fstat(guard.0, st.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    Ok((guard, st))
+}
+
 pub fn scan_directory_tree<F>(
     root: &Path,
     options: &ScanOptions,
@@ -405,6 +514,9 @@ pub fn scan_directory_tree<F>(
 where
     F: FnMut(&ScanProgress),
 {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
     let started = Instant::now();
     if cancel.load(Ordering::Relaxed) {
         return ScanOutcome::Cancelled {
@@ -413,36 +525,50 @@ where
         };
     }
 
-    if is_virtual_pseudo_root(root) {
+    let clean_root = strip_trailing_slashes_path(root);
+    if is_virtual_pseudo_root(&clean_root) {
         return ScanOutcome::Failed(format!(
             "Refusing to scan virtual kernel filesystem {}",
-            root.display()
+            clean_root.display()
         ));
     }
 
-    let root_meta = match fs::metadata(root) {
-        Ok(m) => m,
+    let (root_fd_probe, root_st) = match open_dir_nofollow(&clean_root) {
+        Ok(pair) => pair,
         Err(err) => {
-            return ScanOutcome::Failed(format!("Cannot access {}: {err}", root.display()));
+            return ScanOutcome::Failed(format!("Cannot access {}: {err}", clean_root.display()));
         }
     };
-    if !root_meta.is_dir() {
-        return ScanOutcome::Failed(format!("{} is not a directory", root.display()));
+    let mut sfs = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    if unsafe { libc::fstatfs(root_fd_probe.0, sfs.as_mut_ptr()) } == 0 {
+        let sfs = unsafe { sfs.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        if is_virtual_kernel_fs_magic(sfs.f_type as i64) {
+            return ScanOutcome::Failed(format!(
+                "Refusing to scan virtual kernel filesystem {}",
+                clean_root.display()
+            ));
+        }
     }
+    drop(root_fd_probe);
 
-    let root_dev = options.root_dev_override.unwrap_or_else(|| root_meta.dev());
+    #[allow(clippy::unnecessary_cast)]
+    let actual_root_dev = root_st.st_dev as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let root_ino = root_st.st_ino as u64;
+    let root_dev = options.root_dev_override.unwrap_or(actual_root_dev);
     let max_dirs = options.max_indexed_dirs.max(1);
     let max_files = options.max_large_files;
 
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::with_capacity(1024);
-    visited_dirs.insert((root_meta.dev(), root_meta.ino()));
+    visited_dirs.insert((actual_root_dev, root_ino));
     let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
     let mut top_files: BinaryHeap<MinHeapFile> = BinaryHeap::with_capacity(max_files + 1);
 
-    let root_name: Arc<str> = root
+    let root_name: Arc<str> = clean_root
         .file_name()
         .map(|n| Arc::from(n.to_string_lossy().as_ref()))
-        .unwrap_or_else(|| Arc::from(root.to_string_lossy().as_ref()));
+        .unwrap_or_else(|| Arc::from(clean_root.to_string_lossy().as_ref()));
 
     let mut tree = DirTreeIndex {
         nodes: Vec::with_capacity(256),
@@ -450,7 +576,7 @@ where
         dirs_truncated: false,
     };
     tree.nodes.push(DirNode {
-        path: root.to_path_buf(),
+        path: clean_root.clone(),
         name: root_name.clone(),
         parent: None,
         children: Vec::new(),
@@ -461,13 +587,14 @@ where
         direct_subdirs: 0,
         unreadable: false,
     });
-    tree.by_path.insert(root.to_path_buf(), 0);
+    tree.by_path.insert(clean_root.clone(), 0);
 
     let mut work_stack: Vec<TraversalStep> = Vec::with_capacity(128);
     let mut active_frames: Vec<ActiveDirFrame> = Vec::with_capacity(64);
     work_stack.push(TraversalStep::Enter {
-        path: root.to_path_buf(),
+        path: clean_root.clone(),
         name: root_name,
+        expected_dev_ino: (actual_root_dev, root_ino),
         parent_frame: None,
         arena_idx: Some(0),
     });
@@ -496,6 +623,7 @@ where
             TraversalStep::Enter {
                 path,
                 name: _dir_name,
+                expected_dev_ino,
                 parent_frame,
                 arena_idx,
             } => {
@@ -512,6 +640,42 @@ where
                 });
                 work_stack.push(TraversalStep::Finish { frame_idx });
 
+                let (dir_fd, dir_st) = match open_dir_nofollow(&path) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        match err.raw_os_error() {
+                            Some(code) if code == libc::ELOOP || code == libc::ENOTDIR => {
+                                symlinks_skipped += 1;
+                            }
+                            Some(code) if code == libc::ENOENT => {
+                                missing_entries_skipped += 1;
+                            }
+                            Some(code) if code == libc::EACCES || code == libc::EPERM => {
+                                progress.permission_denied_count += 1;
+                                active_frames[frame_idx].unreadable = true;
+                            }
+                            _ => {
+                                active_frames[frame_idx].unreadable = true;
+                            }
+                        }
+                        continue;
+                    }
+                };
+                #[allow(clippy::unnecessary_cast)]
+                let opened_dev_ino = (dir_st.st_dev as u64, dir_st.st_ino as u64);
+                if opened_dev_ino != expected_dev_ino {
+                    // Directory or ancestor swapped mid-scan (TOCTOU guard)
+                    symlinks_skipped += 1;
+                    continue;
+                }
+                if options.stay_on_filesystem
+                    && parent_frame.is_some()
+                    && opened_dev_ino.0 != root_dev
+                {
+                    mounts_skipped += 1;
+                    continue;
+                }
+
                 progress.dirs_scanned += 1;
                 progress.current_path.clear();
                 progress.current_path.push_str(&path.to_string_lossy());
@@ -523,114 +687,110 @@ where
                     };
                 }
 
-                let read_dir = match fs::read_dir(&path) {
-                    Ok(rd) => rd,
-                    Err(err) => {
-                        match err.kind() {
-                            ErrorKind::PermissionDenied => {
-                                progress.permission_denied_count += 1;
-                                active_frames[frame_idx].unreadable = true;
-                            }
-                            ErrorKind::NotFound => {
-                                missing_entries_skipped += 1;
-                            }
-                            _ => {
-                                active_frames[frame_idx].unreadable = true;
-                            }
-                        }
-                        continue;
+                let dup_fd = unsafe { libc::fcntl(dir_fd.0, libc::F_DUPFD_CLOEXEC, 0) };
+                if dup_fd < 0 {
+                    active_frames[frame_idx].unreadable = true;
+                    continue;
+                }
+                let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+                if dir_ptr.is_null() {
+                    unsafe {
+                        let _ = libc::close(dup_fd);
                     }
-                };
+                    active_frames[frame_idx].unreadable = true;
+                    continue;
+                }
+                let stream = ScanDirStream(dir_ptr);
 
                 let mut parent_dir_arc: Option<Arc<str>> = None;
                 let mut child_steps: Vec<TraversalStep> = Vec::new();
+                let mut entry_counter: usize = 0;
 
-                for (entry_counter, raw_entry) in read_dir.enumerate() {
+                loop {
                     if entry_counter % CANCEL_CHECK_STRIDE == 0 && cancel.load(Ordering::Relaxed) {
                         return ScanOutcome::Cancelled {
                             dirs_scanned: progress.dirs_scanned,
                             files_scanned: progress.files_scanned,
                         };
                     }
+                    entry_counter += 1;
 
-                    let entry = match raw_entry {
-                        Ok(e) => e,
-                        Err(err) => {
-                            match err.kind() {
-                                ErrorKind::PermissionDenied => {
-                                    progress.permission_denied_count += 1;
-                                }
-                                ErrorKind::NotFound => {
-                                    missing_entries_skipped += 1;
-                                }
-                                _ => {}
-                            }
-                            continue;
+                    unsafe {
+                        *libc::__errno_location() = 0;
+                    }
+                    let ent_ptr = unsafe { libc::readdir(stream.0) };
+                    if ent_ptr.is_null() {
+                        let err_no = unsafe { *libc::__errno_location() };
+                        if err_no == libc::EACCES || err_no == libc::EPERM {
+                            progress.permission_denied_count += 1;
+                            active_frames[frame_idx].unreadable = true;
+                        } else if err_no != 0 {
+                            active_frames[frame_idx].unreadable = true;
                         }
-                    };
+                        break;
+                    }
 
-                    let ft = match entry.file_type() {
-                        Ok(ft) => ft,
-                        Err(err) => {
-                            match err.kind() {
-                                ErrorKind::PermissionDenied => {
-                                    progress.permission_denied_count += 1;
-                                }
-                                ErrorKind::NotFound => {
-                                    missing_entries_skipped += 1;
-                                }
-                                _ => {}
+                    let c_name = unsafe { CStr::from_ptr((*ent_ptr).d_name.as_ptr()) };
+                    let name_bytes = c_name.to_bytes();
+                    if name_bytes == b"."
+                        || name_bytes == b".."
+                        || name_bytes.is_empty()
+                        || name_bytes.contains(&b'/')
+                    {
+                        continue;
+                    }
+
+                    let mut cst = std::mem::MaybeUninit::<libc::stat>::zeroed();
+                    if unsafe {
+                        libc::fstatat(
+                            dir_fd.0,
+                            c_name.as_ptr(),
+                            cst.as_mut_ptr(),
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } != 0
+                    {
+                        match std::io::Error::last_os_error().raw_os_error() {
+                            Some(code) if code == libc::EACCES || code == libc::EPERM => {
+                                progress.permission_denied_count += 1;
                             }
-                            continue;
+                            Some(code) if code == libc::ENOENT => {
+                                missing_entries_skipped += 1;
+                            }
+                            _ => {}
                         }
-                    };
+                        continue;
+                    }
+                    let cst = unsafe { cst.assume_init() };
+                    let mode_fmt = cst.st_mode & libc::S_IFMT;
 
-                    if ft.is_symlink() {
+                    if mode_fmt == libc::S_IFLNK {
                         symlinks_skipped += 1;
                         continue;
                     }
 
-                    if ft.is_dir() {
-                        let child_path = entry.path();
-                        if should_skip_child_dir(root, &child_path) {
+                    let name_os = OsStr::from_bytes(name_bytes);
+                    #[allow(clippy::unnecessary_cast)]
+                    let c_dev = cst.st_dev as u64;
+                    #[allow(clippy::unnecessary_cast)]
+                    let c_ino = cst.st_ino as u64;
+
+                    if mode_fmt == libc::S_IFDIR {
+                        let child_path = path.join(name_os);
+                        if should_skip_child_dir(&clean_root, &child_path) {
                             mounts_skipped += 1;
                             continue;
                         }
-
-                        let meta = match fs::symlink_metadata(&child_path) {
-                            Ok(m) => m,
-                            Err(err) => {
-                                match err.kind() {
-                                    ErrorKind::PermissionDenied => {
-                                        progress.permission_denied_count += 1;
-                                    }
-                                    ErrorKind::NotFound => {
-                                        missing_entries_skipped += 1;
-                                    }
-                                    _ => {}
-                                }
-                                continue;
-                            }
-                        };
-
-                        if meta.file_type().is_symlink() {
-                            symlinks_skipped += 1;
-                            continue;
-                        }
-                        if !meta.is_dir() {
-                            continue;
-                        }
-                        if options.stay_on_filesystem && meta.dev() != root_dev {
+                        if options.stay_on_filesystem && c_dev != root_dev {
                             mounts_skipped += 1;
                             continue;
                         }
-                        if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                        if !visited_dirs.insert((c_dev, c_ino)) {
                             continue;
                         }
 
                         active_frames[frame_idx].direct_subdirs += 1;
-                        let child_name: Arc<str> =
-                            Arc::from(entry.file_name().to_string_lossy().as_ref());
+                        let child_name: Arc<str> = Arc::from(name_os.to_string_lossy().as_ref());
 
                         let child_arena_idx = if let Some(parent_idx) = arena_idx {
                             if tree.nodes.len() < max_dirs {
@@ -661,40 +821,18 @@ where
                         child_steps.push(TraversalStep::Enter {
                             path: child_path,
                             name: child_name,
+                            expected_dev_ino: (c_dev, c_ino),
                             parent_frame: Some(frame_idx),
                             arena_idx: child_arena_idx,
                         });
-                    } else if ft.is_file() {
-                        let child_path = entry.path();
-                        let meta = match fs::symlink_metadata(&child_path) {
-                            Ok(m) => m,
-                            Err(err) => {
-                                match err.kind() {
-                                    ErrorKind::PermissionDenied => {
-                                        progress.permission_denied_count += 1;
-                                    }
-                                    ErrorKind::NotFound => {
-                                        missing_entries_skipped += 1;
-                                    }
-                                    _ => {}
-                                }
-                                continue;
-                            }
-                        };
-
-                        if meta.file_type().is_symlink() {
-                            symlinks_skipped += 1;
-                            continue;
-                        }
-                        if !meta.is_file() {
-                            special_files_skipped += 1;
-                            continue;
-                        }
-                        if meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino())) {
+                    } else if mode_fmt == libc::S_IFREG {
+                        #[allow(clippy::unnecessary_cast)]
+                        let c_nlink = cst.st_nlink as u64;
+                        if c_nlink > 1 && !seen_hardlinks.insert((c_dev, c_ino)) {
                             continue;
                         }
 
-                        let size = meta.len();
+                        let size = u64::try_from(cst.st_size).unwrap_or(0);
                         progress.files_scanned += 1;
                         progress.bytes_scanned = progress.bytes_scanned.saturating_add(size);
 
@@ -713,13 +851,12 @@ where
                                         Arc::from(path.to_string_lossy().as_ref())
                                     })
                                     .clone();
-                                let fname_lossy = entry.file_name();
-                                let fname_str = fname_lossy.to_string_lossy();
+                                let fname_str = name_os.to_string_lossy();
                                 let ftype = classify_file_type(&fname_str);
                                 let candidate = MinHeapFile(LargeFileEntry {
                                     name: Arc::from(fname_str.as_ref()),
                                     parent_dir: p_dir,
-                                    full_path: child_path,
+                                    full_path: path.join(name_os),
                                     size_bytes: size,
                                     file_type: ftype,
                                 });
@@ -733,6 +870,8 @@ where
                         special_files_skipped += 1;
                     }
                 }
+                drop(stream);
+                drop(dir_fd);
 
                 for step in child_steps.into_iter().rev() {
                     work_stack.push(step);
@@ -740,7 +879,9 @@ where
             }
             TraversalStep::Finish { frame_idx } => {
                 debug_assert_eq!(frame_idx + 1, active_frames.len());
-                let finished = active_frames.pop().expect("balanced active_frames stack");
+                let Some(finished) = active_frames.pop() else {
+                    continue;
+                };
                 if let Some(p_frame) = finished.parent_frame {
                     active_frames[p_frame].total_bytes = active_frames[p_frame]
                         .total_bytes
@@ -773,7 +914,7 @@ where
     let total_files = tree.nodes.first().map(|n| n.recursive_files).unwrap_or(0);
 
     ScanOutcome::Completed(ScanSummary {
-        root_path: root.to_path_buf(),
+        root_path: clean_root,
         sampled_time_hms: current_time_hms(),
         elapsed_ms: started.elapsed().as_millis() as u64,
         total_bytes,
@@ -1213,5 +1354,38 @@ mod tests {
         assert_eq!(summary.total_bytes, 12_345);
         assert_eq!(summary.tree.nodes[0].total_bytes, 12_345);
         assert_eq!(summary.tree.nodes[0].recursive_files, 1);
+    }
+
+    #[test]
+    fn final_audit_pseudo_fs_bypass_and_symlink_root_rejected() {
+        let cancel = AtomicBool::new(false);
+        // BUG-05a: `//proc` previously bypassed lexical `is_virtual_pseudo_root`!
+        assert!(is_virtual_pseudo_root(Path::new("//proc")));
+        assert!(matches!(
+            scan_directory_tree(
+                Path::new("//proc"),
+                &ScanOptions::default(),
+                &cancel,
+                |_| {}
+            ),
+            ScanOutcome::Failed(_)
+        ));
+
+        // BUG-05b: Symlinked scan root (`ln -s real_dir sym_root`) previously followed the symlink via `fs::metadata(root)`!
+        let fx = TempTree::new("symlink_scan_root");
+        fx.write_bytes("sub/data.bin", 4096);
+        let sym_root = fx
+            .root
+            .parent()
+            .unwrap()
+            .join(format!("banyux_sym_scan_root_{}", std::process::id()));
+        let _ = fs::remove_file(&sym_root);
+        std::os::unix::fs::symlink(&fx.root, &sym_root).unwrap();
+        let res = scan_directory_tree(&sym_root, &ScanOptions::default(), &cancel, |_| {});
+        let _ = fs::remove_file(&sym_root);
+        assert!(
+            matches!(res, ScanOutcome::Failed(_)),
+            "BUG-05b: symlinked root must be rejected with O_NOFOLLOW rather than traversed"
+        );
     }
 }

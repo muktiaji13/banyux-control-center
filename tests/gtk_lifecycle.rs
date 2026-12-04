@@ -2963,28 +2963,91 @@ fn verify_stage9_settings_persistence_live_intervals_themes_and_720p_layout() {
     drop(shell_sym);
     let _ = std::fs::remove_file(cfg_dir.join("settings.conf"));
 
-    // Static production zero-unwrap / zero-expect audit across all 11 Stage 9 source files
-    for rel in [
-        "src/config.rs",
-        "src/app.rs",
-        "src/ui/mod.rs",
-        "src/ui/theme.rs",
-        "src/ui/icons.rs",
-        "src/ui/pages/settings.rs",
-        "src/ui/pages/network_monitor.rs",
-        "src/ui/window.rs",
-        "src/system/mod.rs",
-        "src/system/advisories.rs",
-        "src/utils/format.rs",
-    ] {
-        let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
-        let src = std::fs::read_to_string(&full).expect("read Stage 9 source");
-        let prod_part = src.split("#[cfg(test)]").next().unwrap_or(&src);
-        assert!(
-            !prod_part.contains(".unwrap(") && !prod_part.contains(".expect("),
-            "Production code in {rel} must contain zero .unwrap() or .expect() calls"
-        );
+    // Final Audit BUG-03, BUG-09, BUG-11: Crate-wide zero `.unwrap()` / `.expect()` across ALL src/**/*.rs + CSS & packaging checks
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut rs_stack = vec![manifest_dir.join("src")];
+    let mut rs_checked = 0usize;
+    while let Some(dir) = rs_stack.pop() {
+        for ent in std::fs::read_dir(&dir).expect("read src dir") {
+            let p = ent.expect("dir entry").path();
+            if p.is_dir() {
+                rs_stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                rs_checked += 1;
+                let src = std::fs::read_to_string(&p).expect("read rs source");
+                let prod_part = src.split("#[cfg(test)]").next().unwrap_or(&src);
+                assert!(
+                    !prod_part.contains(".unwrap(") && !prod_part.contains(".expect("),
+                    "BUG-03: Production code in {} must contain zero .unwrap() or .expect() calls",
+                    p.display()
+                );
+            }
+        }
     }
+    assert!(rs_checked >= 25);
+
+    let deb_control =
+        std::fs::read_to_string(manifest_dir.join("packaging/debian/control")).unwrap();
+    assert!(
+        deb_control.contains("librsvg2-common"),
+        "BUG-09: packaging/debian/control must depend on librsvg2-common for GTK4 SVG icon decoding on Ubuntu 24.04"
+    );
+
+    let base_css = include_str!("../resources/style.css");
+    assert!(
+        base_css.contains("textview.sm-source-view text")
+            && base_css.contains("button.br-policy-btn:disabled")
+            && base_css.contains("button.sc-audit-btn:disabled")
+            && base_css.contains(".banyux-canvas checkbutton > check"),
+        "BUG-11: style.css must style textview.sm-source-view text, disabled policy/audit buttons, and .banyux-canvas checkboxes"
+    );
+    let sm_src =
+        std::fs::read_to_string(manifest_dir.join("src/ui/pages/startup_manager.rs")).unwrap();
+    assert!(
+        !sm_src.contains("\"tm-scope-group\""),
+        "BUG-11: startup_manager.rs must use tm-scope-bar rather than nonexistent tm-scope-group"
+    );
+
+    // BUG-09: Built-in geometric icon fallback produces crisp 24x24 theme-tinted texture even without librsvg
+    let fb_dark = banyux_control_center::ui::icons::render_fallback_icon_texture(
+        IconName::Dashboard,
+        IconTone::Primary,
+        ResolvedTheme::Dark,
+    );
+    let fb_light = banyux_control_center::ui::icons::render_fallback_icon_texture(
+        IconName::Warning,
+        IconTone::Warning,
+        ResolvedTheme::Light,
+    );
+    assert_eq!((fb_dark.width(), fb_dark.height()), (24, 24));
+    assert_eq!((fb_light.width(), fb_light.height()), (24, 24));
+
+    // BUG-10 + Multi-page stress check: Leaving NetworkMonitor while Paused resets refreshing indicator, and 30 full 9-page cycles leak 0 timers
+    let stress_shell = BanyuxShell::new(AppConfig::default());
+    stress_shell.navigate_to(PageId::NetworkMonitor);
+    stress_shell.set_network_live_monitoring(false);
+    let nm_paused = stress_shell.network_monitor_page().unwrap();
+    nm_paused.set_refreshing(true);
+    stress_shell.navigate_to(PageId::Settings);
+    assert!(
+        !nm_paused.is_refreshing(),
+        "BUG-10: Navigating away from paused NetworkMonitor must immediately clear stuck 'Refreshing…' indicator"
+    );
+    for _ in 0..30 {
+        for route in PageId::ALL_NAV {
+            stress_shell.navigate_to(route);
+        }
+    }
+    stress_shell.navigate_to(PageId::Settings);
+    assert_eq!(
+        stress_shell.active_timer_count(),
+        0,
+        "30 full 9-page navigation cycles must leave 0 active timers on Settings"
+    );
+    stress_shell.shutdown();
+    drop(nm_paused);
+    drop(stress_shell);
+    while ctx.iteration(false) {}
 
     let _ = std::fs::remove_dir_all(&sb);
 }

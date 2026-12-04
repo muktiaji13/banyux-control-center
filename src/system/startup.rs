@@ -4,7 +4,7 @@
 use crate::system::current_time_hms;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -2407,13 +2407,36 @@ fn rewrite_desktop_entry_enabled(base_content: &str, enable: bool) -> String {
     out
 }
 
+fn strip_trailing_slashes_startup(raw: &Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let mut bytes = raw.as_os_str().as_bytes();
+    while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+struct StartupOwnedFd(libc::c_int);
+impl Drop for StartupOwnedFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                let _ = libc::close(self.0);
+            }
+        }
+    }
+}
+
 fn ensure_safe_autostart_parent(parent: &Path, create_if_missing: bool) -> Result<(), String> {
+    let clean_parent = strip_trailing_slashes_startup(parent);
+    let parent = clean_parent.as_path();
     if let Some(grandparent) = parent.parent() {
-        if let Ok(gp_sym) = fs::symlink_metadata(grandparent) {
+        let clean_gp = strip_trailing_slashes_startup(grandparent);
+        if let Ok(gp_sym) = fs::symlink_metadata(&clean_gp) {
             if gp_sym.file_type().is_symlink() {
                 return Err(format!(
                     "Refusing to modify autostart files under symlinked parent {}.",
-                    grandparent.display()
+                    clean_gp.display()
                 ));
             }
         }
@@ -2456,34 +2479,55 @@ fn ensure_safe_autostart_parent(parent: &Path, create_if_missing: bool) -> Resul
 }
 
 fn read_regular_override_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let sym = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("Failed to inspect {}: {e}", path.display())),
-    };
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
 
-    if sym.file_type().is_symlink() {
-        return Err(format!(
-            "Refusing to modify symlinked autostart file {}.",
-            path.display()
-        ));
+    let clean_path = strip_trailing_slashes_startup(path);
+    let path = clean_path.as_path();
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("Invalid NUL in autostart path {}.", path.display()))?;
+
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(code) if code == libc::ENOENT => Ok(None),
+            Some(code) if code == libc::ELOOP => Err(format!(
+                "Refusing to modify symlinked autostart file {}.",
+                path.display()
+            )),
+            _ => Err(format!("Failed to open {}: {err}", path.display())),
+        };
     }
-    if !sym.file_type().is_file() {
+
+    let f = unsafe { File::from_raw_fd(fd) };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("Failed to stat {}: {err}", path.display()));
+    }
+    let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(format!(
             "Refusing to read non-regular autostart file {}.",
             path.display()
         ));
     }
-    if sym.len() > MAX_CONFIG_FILE_BYTES as u64 {
+    let file_len = u64::try_from(st.st_size).unwrap_or(u64::MAX);
+    if file_len > MAX_CONFIG_FILE_BYTES as u64 {
         return Err(format!(
-            "Refusing to modify oversized autostart file {} ({} bytes).",
-            path.display(),
-            sym.len()
+            "Refusing to modify oversized autostart file {} ({file_len} bytes).",
+            path.display()
         ));
     }
 
-    let f = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
-    let mut buf = Vec::with_capacity((sym.len() as usize).min(65_536));
+    let mut buf = Vec::with_capacity((file_len as usize).min(65_536));
     f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
@@ -2497,21 +2541,62 @@ fn read_regular_override_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn atomic_write_bytes(target_path: &Path, data: &[u8]) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let clean_target = strip_trailing_slashes_startup(target_path);
+    let target_path = clean_target.as_path();
     let parent = target_path
         .parent()
         .ok_or_else(|| format!("Invalid target path {}.", target_path.display()))?;
+    let leaf = target_path
+        .file_name()
+        .ok_or_else(|| format!("Invalid target filename {}.", target_path.display()))?;
 
     ensure_safe_autostart_parent(parent, true)?;
 
-    if let Ok(sym) = fs::symlink_metadata(target_path) {
-        if sym.file_type().is_symlink() {
+    let clean_parent = strip_trailing_slashes_startup(parent);
+    let parent_c = CString::new(clean_parent.as_os_str().as_bytes())
+        .map_err(|_| "Invalid NUL in autostart parent directory.".to_string())?;
+    let leaf_c = CString::new(leaf.as_bytes())
+        .map_err(|_| "Invalid NUL in autostart filename.".to_string())?;
+
+    let raw_dir_fd = unsafe {
+        libc::open(
+            parent_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_dir_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "Refusing to open autostart directory {} safely: {err}",
+            clean_parent.display()
+        ));
+    }
+    let dir_fd = StartupOwnedFd(raw_dir_fd);
+
+    let mut existing_st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    if unsafe {
+        libc::fstatat(
+            dir_fd.0,
+            leaf_c.as_ptr(),
+            existing_st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        let st = unsafe { existing_st.assume_init() };
+        let fmt = st.st_mode & libc::S_IFMT;
+        if fmt == libc::S_IFLNK {
             return Err(format!(
                 "Refusing to overwrite symlinked autostart file {}.",
                 target_path.display()
             ));
         }
-        if !sym.file_type().is_file() {
+        if fmt != libc::S_IFREG {
             return Err(format!(
                 "Refusing to overwrite non-regular file {}.",
                 target_path.display()
@@ -2520,71 +2605,85 @@ fn atomic_write_bytes(target_path: &Path, data: &[u8]) -> Result<(), String> {
     }
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".banyux-startup-{}-{seq}.tmp", std::process::id()));
+    let tmp_name = format!(".banyux-startup-{}-{seq}.tmp", std::process::id());
+    let tmp_c =
+        CString::new(tmp_name.as_bytes()).map_err(|_| "Invalid temporary filename.".to_string())?;
+
+    let raw_tmp_fd = unsafe {
+        libc::openat(
+            dir_fd.0,
+            tmp_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644,
+        )
+    };
+    if raw_tmp_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "Failed to create temporary file in {}: {err}",
+            clean_parent.display()
+        ));
+    }
+    let mut tmp_file = unsafe { File::from_raw_fd(raw_tmp_fd) };
 
     let write_res = (|| -> Result<(), String> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| {
-                format!(
-                    "Failed to create temporary file {}: {e}",
-                    tmp_path.display()
-                )
-            })?;
-        f.write_all(data)
-            .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o644));
-        f.sync_all()
-            .map_err(|e| format!("Failed to flush {}: {e}", tmp_path.display()))?;
-        drop(f);
-        fs::rename(&tmp_path, target_path).map_err(|e| {
-            format!(
-                "Failed to replace {} atomically: {e}",
+        tmp_file
+            .write_all(data)
+            .map_err(|e| format!("Failed to write {tmp_name}: {e}"))?;
+        let _ = tmp_file.set_permissions(fs::Permissions::from_mode(0o644));
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("Failed to flush {tmp_name}: {e}"))?;
+        drop(tmp_file);
+        if unsafe { libc::renameat(dir_fd.0, tmp_c.as_ptr(), dir_fd.0, leaf_c.as_ptr()) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!(
+                "Failed to replace {} atomically: {err}",
                 target_path.display()
-            )
-        })
+            ));
+        }
+        Ok(())
     })();
 
     if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        unsafe {
+            let _ = libc::unlinkat(dir_fd.0, tmp_c.as_ptr(), 0);
+        }
     }
     write_res
 }
 
 pub fn rollback_xdg_undo(undo: &XdgUndoToken) -> Result<(), String> {
-    let parent = undo.user_override_path.parent().ok_or_else(|| {
-        format!(
-            "Invalid override path {}.",
-            undo.user_override_path.display()
-        )
-    })?;
+    let clean_override = strip_trailing_slashes_startup(&undo.user_override_path);
+    let override_path = clean_override.as_path();
+    let parent = override_path
+        .parent()
+        .ok_or_else(|| format!("Invalid override path {}.", override_path.display()))?;
     ensure_safe_autostart_parent(parent, undo.previous_bytes.is_some())?;
 
-    if let Ok(sym) = fs::symlink_metadata(&undo.user_override_path) {
+    if let Ok(sym) = fs::symlink_metadata(override_path) {
         if sym.file_type().is_symlink() {
             return Err(format!(
                 "Refusing to modify symlinked autostart file {}.",
-                undo.user_override_path.display()
+                override_path.display()
             ));
         }
         if !sym.file_type().is_file() {
             return Err(format!(
                 "Refusing to modify non-regular file {}.",
-                undo.user_override_path.display()
+                override_path.display()
             ));
         }
     }
 
     match &undo.previous_bytes {
-        Some(bytes) => atomic_write_bytes(&undo.user_override_path, bytes),
+        Some(bytes) => atomic_write_bytes(override_path, bytes),
         None => {
-            if fs::symlink_metadata(&undo.user_override_path).is_ok() {
-                fs::remove_file(&undo.user_override_path).map_err(|e| {
+            if fs::symlink_metadata(override_path).is_ok() {
+                fs::remove_file(override_path).map_err(|e| {
                     format!(
                         "Failed to remove newly created override {}: {e}",
-                        undo.user_override_path.display()
+                        override_path.display()
                     )
                 })?;
             }
@@ -2600,11 +2699,12 @@ pub fn execute_startup_action(
     match req {
         StartupActionRequest::SetXdgEnabled { desktop_id, enable } => {
             validate_safe_desktop_id(desktop_id)?;
-            let user_dir = paths.user_autostart_dir.as_ref().ok_or_else(|| {
+            let raw_user_dir = paths.user_autostart_dir.as_ref().ok_or_else(|| {
                 "User XDG autostart directory ($HOME/.config/autostart) is not configured."
                     .to_string()
             })?;
-            ensure_safe_autostart_parent(user_dir, true)?;
+            let user_dir = strip_trailing_slashes_startup(raw_user_dir);
+            ensure_safe_autostart_parent(&user_dir, true)?;
             let user_path = user_dir.join(desktop_id);
 
             let previous_bytes = read_regular_override_bytes(&user_path)?;
@@ -2616,17 +2716,7 @@ pub fn execute_startup_action(
                 .find(|p| p.is_file());
 
             let base_text = if let Some(prev) = &previous_bytes {
-                let user_str = String::from_utf8_lossy(prev).into_owned();
-                let u_parsed = parse_desktop_fields(&user_str);
-                if u_parsed.exec.is_none() {
-                    if let Some(vp) = &vendor_source {
-                        read_bounded_utf8(vp, MAX_CONFIG_FILE_BYTES).unwrap_or(user_str)
-                    } else {
-                        user_str
-                    }
-                } else {
-                    user_str
-                }
+                String::from_utf8_lossy(prev).into_owned()
             } else if let Some(vp) = &vendor_source {
                 read_bounded_utf8(vp, MAX_CONFIG_FILE_BYTES)
                     .ok_or_else(|| format!("Failed to read vendor entry {}.", vp.display()))?
@@ -2668,11 +2758,12 @@ pub fn execute_startup_action(
         }
         StartupActionRequest::RestoreXdgDefault { desktop_id } => {
             validate_safe_desktop_id(desktop_id)?;
-            let user_dir = paths.user_autostart_dir.as_ref().ok_or_else(|| {
+            let raw_user_dir = paths.user_autostart_dir.as_ref().ok_or_else(|| {
                 "User XDG autostart directory ($HOME/.config/autostart) is not configured."
                     .to_string()
             })?;
-            ensure_safe_autostart_parent(user_dir, false)?;
+            let user_dir = strip_trailing_slashes_startup(raw_user_dir);
+            ensure_safe_autostart_parent(&user_dir, false)?;
             let user_path = user_dir.join(desktop_id);
 
             let Some(prev) = read_regular_override_bytes(&user_path)? else {
@@ -2731,6 +2822,20 @@ pub fn execute_startup_action(
             }
             if !paths.is_user_systemd_active() {
                 return Err("User systemd manager is not active in this session.".to_string());
+            }
+            let precheck = collect_systemd_scope_entries(
+                StartupScope::User,
+                &paths.user_systemd_dirs,
+                paths.is_sd_booted(),
+                true,
+                None,
+            );
+            if let Some(existing) = precheck.iter().find(|e| e.desktop_or_unit_id == *unit_name) {
+                if let ActionEligibility::ReadOnly { reason } = &existing.eligibility {
+                    return Err(format!(
+                        "Refusing to modify read-only user unit '{unit_name}': {reason}"
+                    ));
+                }
             }
             let subcmd = if *enable { "enable" } else { "disable" };
             let out = Command::new("systemctl")
@@ -2848,13 +2953,20 @@ impl StartupWorker {
         match thread::Builder::new()
             .name("banyux-startup".to_string())
             .spawn(move || {
-                let _g = job_guard;
-                let _serial = job_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if snap_ep.load(Ordering::SeqCst) != ep {
-                    return;
-                }
-                let snap = collect_startup_snapshot(&paths);
-                if snap_ep.load(Ordering::SeqCst) == ep {
+                let snap_opt = {
+                    let _g = job_guard;
+                    let _serial = job_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if snap_ep.load(Ordering::SeqCst) != ep {
+                        return;
+                    }
+                    let snap = collect_startup_snapshot(&paths);
+                    if snap_ep.load(Ordering::SeqCst) == ep {
+                        Some(snap)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = snap_opt {
                     cb(StartupWorkerEvent::Snapshot {
                         epoch: ep,
                         snapshot: snap,
@@ -2886,6 +2998,10 @@ impl StartupWorker {
         let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
         reap_finished_handles(&mut guard);
 
+        if self.in_flight_actions.load(Ordering::SeqCst) > 0 {
+            return 0;
+        }
+
         let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
         self.action_epoch.store(ep, Ordering::SeqCst);
 
@@ -2900,59 +3016,63 @@ impl StartupWorker {
         match thread::Builder::new()
             .name("banyux-startup".to_string())
             .spawn(move || {
-                let _g = job_guard;
-                let _ag = action_guard;
-                let _serial = job_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let (success, message, undo) = match execute_startup_action(&paths, &req) {
-                    Ok(undo_tok) => {
-                        let msg = match &req {
-                            StartupActionRequest::SetXdgEnabled {
-                                desktop_id,
-                                enable: true,
-                            } => format!("Enabled '{desktop_id}' in ~/.config/autostart."),
-                            StartupActionRequest::SetXdgEnabled {
-                                desktop_id,
-                                enable: false,
-                            } => {
-                                format!("Disabled '{desktop_id}' via ~/.config/autostart override.")
-                            }
-                            StartupActionRequest::RestoreXdgDefault { desktop_id } => {
-                                format!("Restored system vendor default for '{desktop_id}'.")
-                            }
-                            StartupActionRequest::UndoXdgOverride(u) => format!(
-                                "Reverted last change to {}.",
-                                u.user_override_path.display()
-                            ),
-                            StartupActionRequest::SetSystemdUserEnabled {
-                                unit_name,
-                                enable: true,
-                            } => format!("Enabled user service '{unit_name}'."),
-                            StartupActionRequest::SetSystemdUserEnabled {
-                                unit_name,
-                                enable: false,
-                            } => format!("Disabled user service '{unit_name}'."),
-                        };
-                        (true, msg, undo_tok)
-                    }
-                    Err(err) => {
-                        let preserved_undo = match req {
-                            StartupActionRequest::UndoXdgOverride(u) => Some(u),
-                            _ => None,
-                        };
-                        (false, err, preserved_undo)
-                    }
-                };
-                let snapshot = collect_startup_snapshot(&paths);
-                if act_ep.load(Ordering::SeqCst) == ep {
-                    cb(StartupWorkerEvent::ActionCompleted {
-                        epoch: ep,
-                        outcome: ActionOutcome {
+                let outcome_opt = {
+                    let _g = job_guard;
+                    let _ag = action_guard;
+                    let _serial = job_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (success, message, undo) = match execute_startup_action(&paths, &req) {
+                        Ok(undo_tok) => {
+                            let msg = match &req {
+                                StartupActionRequest::SetXdgEnabled {
+                                    desktop_id,
+                                    enable: true,
+                                } => format!("Enabled '{desktop_id}' in ~/.config/autostart."),
+                                StartupActionRequest::SetXdgEnabled {
+                                    desktop_id,
+                                    enable: false,
+                                } => format!(
+                                    "Disabled '{desktop_id}' via ~/.config/autostart override."
+                                ),
+                                StartupActionRequest::RestoreXdgDefault { desktop_id } => {
+                                    format!("Restored system vendor default for '{desktop_id}'.")
+                                }
+                                StartupActionRequest::UndoXdgOverride(u) => format!(
+                                    "Reverted last change to {}.",
+                                    u.user_override_path.display()
+                                ),
+                                StartupActionRequest::SetSystemdUserEnabled {
+                                    unit_name,
+                                    enable: true,
+                                } => format!("Enabled user service '{unit_name}'."),
+                                StartupActionRequest::SetSystemdUserEnabled {
+                                    unit_name,
+                                    enable: false,
+                                } => format!("Disabled user service '{unit_name}'."),
+                            };
+                            (true, msg, undo_tok)
+                        }
+                        Err(err) => {
+                            let preserved_undo = match req {
+                                StartupActionRequest::UndoXdgOverride(u) => Some(u),
+                                _ => None,
+                            };
+                            (false, err, preserved_undo)
+                        }
+                    };
+                    let snapshot = collect_startup_snapshot(&paths);
+                    if act_ep.load(Ordering::SeqCst) == ep {
+                        Some(ActionOutcome {
                             success,
                             message,
                             snapshot,
                             undo,
-                        },
-                    });
+                        })
+                    } else {
+                        None
+                    }
+                };
+                if let Some(outcome) = outcome_opt {
+                    cb(StartupWorkerEvent::ActionCompleted { epoch: ep, outcome });
                 }
             }) {
             Ok(handle) => {
@@ -2975,10 +3095,15 @@ impl StartupWorker {
     }
 
     pub fn shutdown(&self) {
-        let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
-        self.snapshot_epoch.store(0, Ordering::SeqCst);
-        self.action_epoch.store(0, Ordering::SeqCst);
-        reap_finished_handles(&mut guard);
+        let handles = {
+            let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            self.snapshot_epoch.store(0, Ordering::SeqCst);
+            self.action_epoch.store(0, Ordering::SeqCst);
+            std::mem::take(&mut *guard)
+        };
+        for h in handles {
+            let _ = h.join();
+        }
     }
 
     pub fn active_epoch(&self) -> u64 {
@@ -3972,5 +4097,56 @@ getty@tty1.service loaded active running Getty on tty1
         assert!(!user_dir.join("kde-toggle.desktop").exists());
         worker.shutdown();
         assert_eq!(worker.active_action_epoch(), 0);
+    }
+
+    #[test]
+    fn final_audit_partial_override_preserves_custom_fields_and_trailing_slash_rejected() {
+        let mut fx = TempFixture::new("final_audit_partial");
+        let sys_dir = &fx.paths.system_autostart_dirs[0];
+        let user_dir = fx.paths.user_autostart_dir.as_ref().unwrap().clone();
+
+        fs::write(
+            sys_dir.join("custom-delay.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Vendor App\nExec=/bin/sh\n",
+        )
+        .unwrap();
+        // Partial user override without Exec= containing custom user settings
+        fs::write(
+            user_dir.join("custom-delay.desktop"),
+            "[Desktop Entry]\nHidden=true\nName=My Tuned App\nX-GNOME-Autostart-Delay=15\n",
+        )
+        .unwrap();
+
+        let out = execute_startup_action(
+            &fx.paths,
+            &StartupActionRequest::SetXdgEnabled {
+                desktop_id: "custom-delay.desktop".to_string(),
+                enable: true,
+            },
+        );
+        assert!(out.is_ok());
+        let updated = fs::read_to_string(user_dir.join("custom-delay.desktop")).unwrap();
+        assert!(
+            updated.contains("Name=My Tuned App")
+                && updated.contains("X-GNOME-Autostart-Delay=15")
+                && !updated.contains("Exec=/bin/sh"),
+            "BUG-08: enabling partial user override must preserve user fields without copying vendor Exec=: got:\n{updated}"
+        );
+
+        // BUG-04: Trailing slash on symlinked user_autostart_dir must be rejected!
+        let sym_auto = fx.root.join("sym_autostart");
+        symlink(&user_dir, &sym_auto).unwrap();
+        fx.paths.user_autostart_dir = Some(PathBuf::from(format!("{}/", sym_auto.display())));
+        let sym_out = execute_startup_action(
+            &fx.paths,
+            &StartupActionRequest::SetXdgEnabled {
+                desktop_id: "custom-delay.desktop".to_string(),
+                enable: false,
+            },
+        );
+        assert!(
+            sym_out.is_err(),
+            "BUG-04: trailing slash on symlinked autostart dir must be rejected"
+        );
     }
 }

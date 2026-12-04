@@ -429,6 +429,7 @@ progressbar.metric-bar > trough {
     background-color: #111827;
     border-radius: 9999px;
     min-height: 6px;
+    min-width: 0px;
     border: none;
 }
 
@@ -606,6 +607,7 @@ progressbar.tm-mem-bar > trough {
     background-color: #111827;
     border-radius: 9999px;
     min-height: 4px;
+    min-width: 0px;
     border: none;
 }
 
@@ -613,6 +615,8 @@ progressbar.tm-mem-bar > trough > progress {
     background-color: #0284C7;
     border-radius: 9999px;
     min-height: 4px;
+    min-width: 0px;
+    margin: 0;
     border: none;
 }
 
@@ -786,6 +790,13 @@ button.sa-open-btn:hover {
     color: #C4E7FF;
 }
 
+button.sa-open-btn:disabled {
+    background-color: #1F2937;
+    border-color: #334155;
+    color: #9CA3AF;
+    opacity: 0.55;
+}
+
 .sa-type-pill {
     background-color: #111827;
     border: 1px solid #1E293B;
@@ -881,7 +892,9 @@ button.sm-filter-pill.active {
     color: #38BDF8;
 }
 
-.sm-source-view {
+.sm-source-view,
+textview.sm-source-view,
+textview.sm-source-view text {
     background-color: #111827;
     color: #E5E7EB;
     border: 1px solid #1E293B;
@@ -889,6 +902,11 @@ button.sm-filter-pill.active {
     padding: 10px 12px;
     font-family: "Source Code Pro", "Ubuntu Mono", "DejaVu Sans Mono", monospace;
     font-size: 12px;
+}
+
+textview.sm-source-view text {
+    border: none;
+    padding: 0;
 }
 
 .sm-summary-card {
@@ -970,6 +988,7 @@ listbox.sc-category-list > row:selected {
     color: #F9FAFB;
 }
 
+.banyux-canvas checkbutton > check,
 .sc-category-list checkbutton > check {
     background-image: none;
     background-color: #111827;
@@ -979,6 +998,7 @@ listbox.sc-category-list > row:selected {
     min-height: 15px;
 }
 
+.banyux-canvas checkbutton > check:checked,
 .sc-category-list checkbutton > check:checked {
     background-color: #0284C7;
     border-color: #38BDF8;
@@ -1020,6 +1040,13 @@ button.sc-audit-btn {
 button.sc-audit-btn:hover {
     border-color: #38BDF8;
     background-color: #273449;
+}
+
+button.sc-audit-btn:disabled {
+    background-color: #1F2937;
+    border-color: #334155;
+    color: #9CA3AF;
+    opacity: 0.55;
 }
 
 /* Stage 8: Backup & Recovery Controls, Path Pills & Conflict Policy Cards */
@@ -1080,6 +1107,10 @@ button.br-policy-btn.active {
     color: #F9FAFB;
 }
 
+button.br-policy-btn:disabled {
+    opacity: 0.55;
+}
+
 .br-type-pill {
     background-color: #111827;
     color: #C4E7FF;
@@ -1106,6 +1137,10 @@ button.br-row-remove-btn:hover {
     background-color: #450A0A;
     border-color: #EF4444;
     color: #FECACA;
+}
+
+button.br-row-remove-btn:disabled {
+    opacity: 0.50;
 }
 
 /* Stage 9: Settings & Application Configuration Controls */

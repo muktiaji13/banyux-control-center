@@ -567,6 +567,10 @@ impl NetworkMonitorPage {
         self.inner.header.set_refreshing(refreshing);
     }
 
+    pub fn is_refreshing(&self) -> bool {
+        self.inner.header.is_refreshing()
+    }
+
     pub fn select_interface(&self, name: &str) -> bool {
         let pos = {
             let mut st = self.inner.state.borrow_mut();

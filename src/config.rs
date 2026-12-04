@@ -572,11 +572,14 @@ pub fn parse_conf(raw: &str) -> ConfigLoadReport {
 
 fn clean_safe_abs_dir(raw: Option<&OsStr>) -> Option<PathBuf> {
     let os = raw?;
-    let bytes = os.as_bytes();
+    let mut bytes = os.as_bytes();
     if bytes.is_empty() || bytes.contains(&0) {
         return None;
     }
-    let p = PathBuf::from(os);
+    while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    let p = PathBuf::from(OsStr::from_bytes(bytes));
     if !p.is_absolute() || p == Path::new("/") {
         return None;
     }
@@ -1014,48 +1017,51 @@ pub fn save_config_to_dir(
             }
 
             let cur_size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
-            if cur_size <= MAX_CONFIG_FILE_BYTES {
-                let old_fd = unsafe {
-                    libc::openat(
-                        leaf_fd.0,
-                        conf_c.as_ptr(),
-                        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
-                if old_fd < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() != Some(libc::ENOENT) {
-                        return Err(ConfigSaveError::Io(sanitize_display_text(&err.to_string())));
-                    }
-                } else {
-                    let old_file = unsafe { File::from_raw_fd(old_fd) };
-                    let old_st = fstat_raw(old_fd)
-                        .map_err(|e| ConfigSaveError::Io(sanitize_display_text(&e.to_string())))?;
-                    if (old_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                        return Err(ConfigSaveError::UnsafeTarget(
-                            "settings.conf changed to a non-regular file during backup."
-                                .to_string(),
-                        ));
-                    }
-                    let old_size = u64::try_from(old_st.st_size).unwrap_or(u64::MAX);
-                    if old_size <= MAX_CONFIG_FILE_BYTES {
-                        let mut prev_bytes = Vec::with_capacity((old_size as usize).min(4096));
-                        old_file
-                            .take(MAX_CONFIG_FILE_BYTES + 1)
-                            .read_to_end(&mut prev_bytes)
-                            .map_err(|e| {
-                                ConfigSaveError::Io(sanitize_display_text(&e.to_string()))
-                            })?;
-                        if (prev_bytes.len() as u64) <= MAX_CONFIG_FILE_BYTES {
-                            write_atomic_in_dir(
-                                leaf_fd.0,
-                                ".settings.conf.bak.tmp",
-                                bak_c,
-                                &prev_bytes,
-                            )?;
-                        }
-                    }
+            if cur_size > MAX_CONFIG_FILE_BYTES {
+                return Err(ConfigSaveError::Io(
+                    "Existing settings.conf exceeds 64 KiB; refusing to overwrite without backup."
+                        .to_string(),
+                ));
+            }
+            let old_fd = unsafe {
+                libc::openat(
+                    leaf_fd.0,
+                    conf_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if old_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(ConfigSaveError::Io(sanitize_display_text(&err.to_string())));
                 }
+            } else {
+                let old_file = unsafe { File::from_raw_fd(old_fd) };
+                let old_st = fstat_raw(old_fd)
+                    .map_err(|e| ConfigSaveError::Io(sanitize_display_text(&e.to_string())))?;
+                if (old_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Err(ConfigSaveError::UnsafeTarget(
+                        "settings.conf changed to a non-regular file during backup.".to_string(),
+                    ));
+                }
+                let old_size = u64::try_from(old_st.st_size).unwrap_or(u64::MAX);
+                if old_size > MAX_CONFIG_FILE_BYTES {
+                    return Err(ConfigSaveError::Io(
+                        "Existing settings.conf grew past 64 KiB before backup could be preserved."
+                            .to_string(),
+                    ));
+                }
+                let mut prev_bytes = Vec::with_capacity((old_size as usize).min(4096));
+                old_file
+                    .take(MAX_CONFIG_FILE_BYTES + 1)
+                    .read_to_end(&mut prev_bytes)
+                    .map_err(|e| ConfigSaveError::Io(sanitize_display_text(&e.to_string())))?;
+                if (prev_bytes.len() as u64) > MAX_CONFIG_FILE_BYTES {
+                    return Err(ConfigSaveError::Io(
+                        "Existing settings.conf grew past 64 KiB while reading backup.".to_string(),
+                    ));
+                }
+                write_atomic_in_dir(leaf_fd.0, ".settings.conf.bak.tmp", bak_c, &prev_bytes)?;
             }
         }
     }
@@ -1358,11 +1364,23 @@ future_flag = true\u{202E}evil
         let link_dir = sb.join("linked_cfg_dir");
         let real_target_dir = sb.join("real_dir");
         std::fs::create_dir_all(&real_target_dir).unwrap();
+        std::fs::write(
+            real_target_dir.join(CONFIG_FILE_NAME),
+            "schema_version = 1\ntheme = light\n",
+        )
+        .unwrap();
         symlink(&real_target_dir, &link_dir).unwrap();
         assert!(matches!(
             save_config_to_dir(&c1, &link_dir, false),
             Err(ConfigSaveError::UnsafeTarget(_))
         ));
+        // BUG-04: Trailing slash on symlinked config dir must NOT follow symlink on load!
+        let link_dir_slash = PathBuf::from(format!("{}/", link_dir.display()));
+        assert_eq!(
+            load_config_from_dir(&link_dir_slash).status,
+            ConfigLoadStatus::RecoveredDefaults,
+            "BUG-04: trailing slash on symlinked config dir must be rejected on load"
+        );
 
         // 7. Read-only directory save failure cleans up cleanly without crashing
         std::fs::remove_file(&saved_path).unwrap();

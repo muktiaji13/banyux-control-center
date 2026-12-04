@@ -54,13 +54,13 @@ impl MemorySnapshot {
 
 pub fn collect_memory(sys: &mut System) -> MemorySnapshot {
     sys.refresh_memory_specifics(MemoryRefreshKind::new().with_ram().with_swap());
-    MemorySnapshot::from_raw(
-        sys.total_memory(),
-        sys.used_memory(),
-        sys.available_memory(),
-        sys.total_swap(),
-        sys.used_swap(),
-    )
+    let total = sys.total_memory();
+    let avail = sys.available_memory().min(total);
+    let used = total.saturating_sub(avail);
+    let swap_total = sys.total_swap();
+    let swap_free = sys.free_swap().min(swap_total);
+    let swap_used = swap_total.saturating_sub(swap_free);
+    MemorySnapshot::from_raw(total, used, avail, swap_total, swap_used)
 }
 
 #[cfg(test)]

@@ -593,11 +593,14 @@ impl SystemCarePage {
     }
 
     pub fn mark_cleanup_dispatch_failed(&self, message: String) {
-        self.inner.header.set_refreshing(false);
-        {
+        let keep_scanning = {
             let mut st = self.inner.state.borrow_mut();
             st.cleanup_in_flight = false;
             st.feedback = Some((FeedbackTone::Danger, message));
+            st.scanning
+        };
+        if !keep_scanning {
+            self.inner.header.set_refreshing(false);
         }
         refresh_inspector(&self.inner);
         sync_action_sensitivity(&self.inner);
@@ -1363,8 +1366,24 @@ fn show_preview_modal(inner: &SystemCareInner, cat: &CareCategoryReport) {
     close_row.set_halign(gtk4::Align::End);
     let close_btn = gtk4::Button::with_label("Close Preview");
     close_btn.add_css_class("btn-secondary");
-    let modal_close = modal.clone();
-    close_btn.connect_clicked(move |_| modal_close.close());
+    let modal_close = modal.downgrade();
+    close_btn.connect_clicked(move |_| {
+        if let Some(m) = modal_close.upgrade() {
+            m.close();
+        }
+    });
+    let key_ctrl = gtk4::EventControllerKey::new();
+    let modal_esc = modal.downgrade();
+    key_ctrl.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk4::gdk::Key::Escape {
+            if let Some(m) = modal_esc.upgrade() {
+                m.close();
+            }
+            return gtk4::glib::Propagation::Stop;
+        }
+        gtk4::glib::Propagation::Proceed
+    });
+    modal.add_controller(key_ctrl);
     close_row.append(&close_btn);
 
     card.append(&subtitle);
@@ -1449,23 +1468,42 @@ fn show_cleanup_confirmation_modal(inner: &Rc<SystemCareInner>, cat: &CareCatego
 
     let cancel_btn = gtk4::Button::with_label("Cancel");
     cancel_btn.add_css_class("btn-secondary");
-    let modal_cancel = modal.clone();
-    cancel_btn.connect_clicked(move |_| modal_cancel.close());
+    let modal_cancel = modal.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(m) = modal_cancel.upgrade() {
+            m.close();
+        }
+    });
 
     let confirm_btn = gtk4::Button::with_label(&format!(
         "Permanently Clean ({})",
         format_bytes_short(cat.reclaimable_bytes)
     ));
     confirm_btn.add_css_class("btn-primary");
-    let modal_ok = modal.clone();
+    let modal_ok = modal.downgrade();
     let weak_inner: Weak<SystemCareInner> = Rc::downgrade(inner);
     let cat_id = cat.id;
     confirm_btn.connect_clicked(move |_| {
         if let Some(rc) = weak_inner.upgrade() {
             dispatch_confirmed_cleanup(&rc, cat_id);
         }
-        modal_ok.close();
+        if let Some(m) = modal_ok.upgrade() {
+            m.close();
+        }
     });
+
+    let key_ctrl = gtk4::EventControllerKey::new();
+    let modal_esc = modal.downgrade();
+    key_ctrl.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk4::gdk::Key::Escape {
+            if let Some(m) = modal_esc.upgrade() {
+                m.close();
+            }
+            return gtk4::glib::Propagation::Stop;
+        }
+        gtk4::glib::Propagation::Proceed
+    });
+    modal.add_controller(key_ctrl);
 
     btn_row.append(&cancel_btn);
     btn_row.append(&confirm_btn);
@@ -1538,8 +1576,24 @@ fn show_audit_log_modal(inner: &SystemCareInner) {
     close_row.set_halign(gtk4::Align::End);
     let close_btn = gtk4::Button::with_label("Close");
     close_btn.add_css_class("btn-secondary");
-    let modal_close = modal.clone();
-    close_btn.connect_clicked(move |_| modal_close.close());
+    let modal_close = modal.downgrade();
+    close_btn.connect_clicked(move |_| {
+        if let Some(m) = modal_close.upgrade() {
+            m.close();
+        }
+    });
+    let key_ctrl = gtk4::EventControllerKey::new();
+    let modal_esc = modal.downgrade();
+    key_ctrl.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk4::gdk::Key::Escape {
+            if let Some(m) = modal_esc.upgrade() {
+                m.close();
+            }
+            return gtk4::glib::Propagation::Stop;
+        }
+        gtk4::glib::Propagation::Proceed
+    });
+    modal.add_controller(key_ctrl);
     close_row.append(&close_btn);
 
     card.append(&scroller);

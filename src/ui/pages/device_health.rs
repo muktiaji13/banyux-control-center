@@ -152,7 +152,12 @@ impl DeviceHealthPage {
         sub_flow.set_valign(gtk4::Align::Start);
 
         // 1. Processor (CPU)
-        let (cpu_card, cpu_badge, mut cpu_vals, cpu_bar) = build_subsystem_card(
+        let (
+            cpu_card,
+            cpu_badge,
+            [cpu_model_val, cpu_cores_val, cpu_usage_val, cpu_temp_val, cpu_sensor_val],
+            cpu_bar,
+        ) = build_subsystem_card_with_bar(
             IconName::Memory,
             "Processor (CPU)",
             BadgeTone::Success,
@@ -164,17 +169,15 @@ impl DeviceHealthPage {
                 ("CPU Temperature", true),
                 ("Thermal Sensor", true),
             ],
-            true,
         );
-        let cpu_sensor_val = cpu_vals.pop().unwrap();
-        let cpu_temp_val = cpu_vals.pop().unwrap();
-        let cpu_usage_val = cpu_vals.pop().unwrap();
-        let cpu_cores_val = cpu_vals.pop().unwrap();
-        let cpu_model_val = cpu_vals.pop().unwrap();
-        let cpu_bar = cpu_bar.unwrap();
 
         // 2. Memory (RAM & Swap)
-        let (mem_card, mem_badge, mut mem_vals, mem_bar) = build_subsystem_card(
+        let (
+            mem_card,
+            mem_badge,
+            [mem_total_val, mem_used_val, mem_avail_val, mem_pct_val, mem_swap_val],
+            mem_bar,
+        ) = build_subsystem_card_with_bar(
             IconName::DeveloperBoard,
             "Memory (RAM & Swap)",
             BadgeTone::Success,
@@ -186,17 +189,15 @@ impl DeviceHealthPage {
                 ("RAM Usage", true),
                 ("Swap (Used / Total)", true),
             ],
-            true,
         );
-        let mem_swap_val = mem_vals.pop().unwrap();
-        let mem_pct_val = mem_vals.pop().unwrap();
-        let mem_avail_val = mem_vals.pop().unwrap();
-        let mem_used_val = mem_vals.pop().unwrap();
-        let mem_total_val = mem_vals.pop().unwrap();
-        let mem_bar = mem_bar.unwrap();
 
         // 3. Storage Health (Root /)
-        let (storage_card, storage_badge, mut stor_vals, storage_bar) = build_subsystem_card(
+        let (
+            storage_card,
+            storage_badge,
+            [storage_fs_val, storage_total_val, storage_used_val, storage_avail_val, storage_smart_val],
+            storage_bar,
+        ) = build_subsystem_card_with_bar(
             IconName::HardDrive,
             "Storage Health (Root /)",
             BadgeTone::Success,
@@ -208,17 +209,14 @@ impl DeviceHealthPage {
                 ("Available Capacity", true),
                 ("SMART Health", true),
             ],
-            true,
         );
-        let storage_smart_val = stor_vals.pop().unwrap();
-        let storage_avail_val = stor_vals.pop().unwrap();
-        let storage_used_val = stor_vals.pop().unwrap();
-        let storage_total_val = stor_vals.pop().unwrap();
-        let storage_fs_val = stor_vals.pop().unwrap();
-        let storage_bar = storage_bar.unwrap();
 
         // 4. System Information
-        let (sys_card, _sys_badge, mut sys_vals, _) = build_subsystem_card(
+        let (
+            sys_card,
+            _sys_badge,
+            [sys_hostname_val, sys_os_val, sys_kernel_val, sys_arch_val, sys_uptime_val],
+        ) = build_subsystem_card(
             IconName::MonitorHeart,
             "System Information",
             BadgeTone::Info,
@@ -230,13 +228,7 @@ impl DeviceHealthPage {
                 ("CPU Architecture", true),
                 ("System Uptime", true),
             ],
-            false,
         );
-        let sys_uptime_val = sys_vals.pop().unwrap();
-        let sys_arch_val = sys_vals.pop().unwrap();
-        let sys_kernel_val = sys_vals.pop().unwrap();
-        let sys_os_val = sys_vals.pop().unwrap();
-        let sys_hostname_val = sys_vals.pop().unwrap();
 
         sys_hostname_val.set_text(&host.hostname);
         sys_os_val.set_text(&host.os_pretty_name);
@@ -667,19 +659,13 @@ fn build_inset_pill(label_text: &str, initial_val: &str) -> (gtk4::Box, gtk4::La
     (row, val_lbl)
 }
 
-fn build_subsystem_card(
+fn build_subsystem_card<const N: usize>(
     icon: IconName,
     title: &str,
     initial_tone: BadgeTone,
     initial_badge_text: &str,
-    rows: &[(&str, bool)],
-    with_progress: bool,
-) -> (
-    gtk4::Box,
-    StatusBadge,
-    Vec<gtk4::Label>,
-    Option<gtk4::ProgressBar>,
-) {
+    rows: &[(&str, bool); N],
+) -> (gtk4::Box, StatusBadge, [gtk4::Label; N]) {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     card.add_css_class("surface-card");
     card.set_hexpand(true);
@@ -700,9 +686,8 @@ fn build_subsystem_card(
     card.append(&header);
 
     let kv_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    let mut val_labels = Vec::with_capacity(rows.len());
-
-    for &(key, is_mono) in rows {
+    let val_labels: [gtk4::Label; N] = std::array::from_fn(|i| {
+        let (key, is_mono) = rows[i];
         let line = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         let dt = gtk4::Label::new(Some(key));
         dt.add_css_class("body-sm-muted");
@@ -718,20 +703,26 @@ fn build_subsystem_card(
         line.append(&dt);
         line.append(&dd);
         kv_box.append(&line);
-        val_labels.push(dd);
-    }
+        dd
+    });
     card.append(&kv_box);
 
-    let progress = if with_progress {
-        let bar = gtk4::ProgressBar::new();
-        bar.add_css_class("metric-bar");
-        bar.set_margin_top(2);
-        bar.set_fraction(0.0);
-        card.append(&bar);
-        Some(bar)
-    } else {
-        None
-    };
+    (card, badge, val_labels)
+}
 
-    (card, badge, val_labels, progress)
+fn build_subsystem_card_with_bar<const N: usize>(
+    icon: IconName,
+    title: &str,
+    initial_tone: BadgeTone,
+    initial_badge_text: &str,
+    rows: &[(&str, bool); N],
+) -> (gtk4::Box, StatusBadge, [gtk4::Label; N], gtk4::ProgressBar) {
+    let (card, badge, val_labels) =
+        build_subsystem_card(icon, title, initial_tone, initial_badge_text, rows);
+    let bar = gtk4::ProgressBar::new();
+    bar.add_css_class("metric-bar");
+    bar.set_margin_top(2);
+    bar.set_fraction(0.0);
+    card.append(&bar);
+    (card, badge, val_labels, bar)
 }

@@ -1300,6 +1300,7 @@ impl BackupEnvConfig {
             bare_mount_parents: vec![
                 PathBuf::from("/"),
                 PathBuf::from("/home"),
+                PathBuf::from("/var/home"),
                 PathBuf::from("/root"),
                 PathBuf::from("/media"),
                 PathBuf::from("/mnt"),
@@ -1922,7 +1923,16 @@ fn check_role_forbidden_prefixes_with_mounts(
         }
     }
 
+    let allow_var_home = env
+        .home_dir
+        .as_deref()
+        .filter(|h| h.starts_with("/var/home") && *h != Path::new("/var/home"))
+        .is_some_and(|h| path == h || path.starts_with(h));
+
     for forbidden in &env.forbidden_roots {
+        if allow_var_home && forbidden == Path::new("/var") {
+            continue;
+        }
         if path == forbidden || path.starts_with(forbidden) {
             return Err(format!(
                 "Blocked by safety policy: '{}' is inside protected system hierarchy '{}'.",
@@ -2101,6 +2111,8 @@ fn open_validated_root_with_mounts(
     env: &BackupEnvConfig,
     preparsed_mounts: Option<&HashSet<PathBuf>>,
 ) -> Result<PinnedRoot, String> {
+    let clean_raw = normalize_raw_source_path(raw_path);
+    let raw_path = clean_raw.as_path();
     check_role_forbidden_prefixes_with_mounts(raw_path, role, env, preparsed_mounts)?;
 
     let sym = fs::symlink_metadata(raw_path).map_err(|e| {
@@ -12926,6 +12938,29 @@ mod tests {
             std::fs::read_dir(&m3_rst_dir).unwrap().count(),
             0,
             "M3: cancelled RestoreIntoNewDirectory with 0 committed items must remove empty restored-* dir"
+        );
+
+        // BUG-04: Trailing slash on symlinked source, destination, or bundle MUST be rejected by open_validated_root!
+        let real_docs = home.join("real_docs_slash");
+        std::fs::create_dir_all(&real_docs).unwrap();
+        std::fs::write(real_docs.join("doc.txt"), b"hello").unwrap();
+        let sym_src_dir = home.join("sym_docs_slash");
+        symlink(&real_docs, &sym_src_dir).unwrap();
+        let sym_with_slash = PathBuf::from(format!("{}/", sym_src_dir.display()));
+        let slash_bk = execute_backup(&sym_with_slash, &dst, &env, None, None);
+        assert_eq!(
+            slash_bk.status,
+            BackupOpStatus::RejectedSafety,
+            "BUG-04: trailing slash on symlinked backup source must be rejected as symlink"
+        );
+        let sym_bundle = sb.root.join("sym_bundle_slash");
+        symlink(&m3_bundle, &sym_bundle).unwrap();
+        let sym_bundle_slash = PathBuf::from(format!("{}/", sym_bundle.display()));
+        let slash_vf = verify_backup_bundle(&sym_bundle_slash, &env, None, None);
+        assert_eq!(
+            slash_vf.status,
+            IntegrityStatus::Failed,
+            "BUG-04: trailing slash on symlinked bundle directory must be rejected"
         );
     }
 }

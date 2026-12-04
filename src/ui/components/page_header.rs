@@ -98,6 +98,12 @@ impl PageHeader {
             }
         }
     }
+
+    pub fn is_refreshing(&self) -> bool {
+        self.sampled_label
+            .as_ref()
+            .is_some_and(|lbl| lbl.text().as_str() == "Refreshing…")
+    }
 }
 
 fn build_base_header(title: &str, subtitle: &str) -> (gtk4::Box, gtk4::Label) {

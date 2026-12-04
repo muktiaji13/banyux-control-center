@@ -266,6 +266,26 @@ progressbar.metric-bar > trough > progress {
     background-color: #0284C7;
 }
 
+progressbar.metric-bar.bar-warning > trough > progress {
+    background-color: #D97706;
+}
+
+progressbar.metric-bar.bar-danger > trough > progress {
+    background-color: #DC2626;
+}
+
+progressbar.tm-mem-bar > trough > progress {
+    background-color: #0284C7;
+}
+
+progressbar.tm-mem-bar.mem-moderate > trough > progress {
+    background-color: #0369A1;
+}
+
+progressbar.tm-mem-bar.mem-high > trough > progress {
+    background-color: #D97706;
+}
+
 /* Task Manager, Storage Analyzer, Network Monitor, Startup Manager, System Care, Backup */
 entry.tm-search-entry,
 searchentry.tm-search-entry {
@@ -284,6 +304,11 @@ searchentry.tm-search-entry > text > placeholder,
 entry.tm-search-entry > image,
 searchentry.tm-search-entry > image {
     color: #64748B;
+}
+
+entry.tm-search-entry:focus-within,
+searchentry.tm-search-entry:focus-within {
+    border-color: #0284C7;
 }
 
 .tm-scope-bar {
@@ -383,11 +408,13 @@ button.sa-volume-row.active {
     color: #0F172A;
 }
 
+.banyux-canvas checkbutton > check,
 .sc-category-list checkbutton > check {
     background-color: #FFFFFF;
     border-color: #94A3B8;
 }
 
+.banyux-canvas checkbutton > check:checked,
 .sc-category-list checkbutton > check:checked {
     background-color: #0284C7;
     border-color: #0284C7;
@@ -520,6 +547,12 @@ button.sc-audit-btn:hover {
     border-color: #0284C7;
 }
 
+button.sc-audit-btn:disabled {
+    background-color: #F1F5F9;
+    border-color: #E2E8F0;
+    color: #94A3B8;
+}
+
 .br-danger-box {
     background-color: #FEE2E2;
     border-color: #DC2626;
@@ -556,6 +589,12 @@ button.st-theme-btn.active {
     background-color: #E0F2FE;
     border-color: #0284C7;
     color: #0F172A;
+}
+
+button.br-policy-btn:disabled {
+    background-color: #F1F5F9;
+    border-color: #E2E8F0;
+    color: #94A3B8;
 }
 
 .br-type-pill,

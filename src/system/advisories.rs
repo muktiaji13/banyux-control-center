@@ -318,9 +318,34 @@ fn summarize_overall_status(cpu: &CpuSnapshot, advisories: &[SystemAdvisory]) ->
 }
 
 fn sum_apt_deb_cache(dir: &Path) -> Option<u64> {
-    let entries = fs::read_dir(dir).ok()?;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    static LIVE_APT_CACHE: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
+    let is_live_apt = dir == Path::new("/var/cache/apt/archives");
+    if is_live_apt {
+        if let Ok(guard) = LIVE_APT_CACHE.lock() {
+            if let Some((ts, cached)) = *guard {
+                if ts.elapsed() < Duration::from_secs(60) {
+                    return cached;
+                }
+            }
+        }
+    }
+
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => {
+            if is_live_apt {
+                if let Ok(mut guard) = LIVE_APT_CACHE.lock() {
+                    *guard = Some((Instant::now(), None));
+                }
+            }
+            return None;
+        }
+    };
     let mut total = 0u64;
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(512) {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("deb") {
             if let Ok(meta) = entry.metadata() {
@@ -328,6 +353,11 @@ fn sum_apt_deb_cache(dir: &Path) -> Option<u64> {
                     total = total.saturating_add(meta.len());
                 }
             }
+        }
+    }
+    if is_live_apt {
+        if let Ok(mut guard) = LIVE_APT_CACHE.lock() {
+            *guard = Some((Instant::now(), Some(total)));
         }
     }
     Some(total)

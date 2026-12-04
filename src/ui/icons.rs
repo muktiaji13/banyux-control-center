@@ -134,14 +134,95 @@ thread_local! {
     static LIVE_ICONS: RefCell<Vec<LiveIconSlot>> = const { RefCell::new(Vec::new()) };
 }
 
-fn fallback_transparent_texture() -> gdk::Texture {
-    static PIXEL: [u8; 4] = [0, 0, 0, 0];
+fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
+    let raw = hex.strip_prefix('#').unwrap_or(hex);
+    if raw.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&raw[0..2], 16),
+            u8::from_str_radix(&raw[2..4], 16),
+            u8::from_str_radix(&raw[4..6], 16),
+        ) {
+            return (r, g, b);
+        }
+    }
+    (0x38, 0xBD, 0xF8)
+}
+
+pub fn render_fallback_icon_texture(
+    name: IconName,
+    tone: IconTone,
+    theme: ResolvedTheme,
+) -> gdk::Texture {
+    const SIZE: usize = 24;
+    let (r, g, b) = parse_hex_rgb(tone.hex_for_theme(theme));
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let mut put = |x: usize, y: usize, alpha: u8| {
+        if x < SIZE && y < SIZE {
+            let idx = (y * SIZE + x) * 4;
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = rgba[idx + 3].max(alpha);
+        }
+    };
+
+    // Crisp outer geometric frame (rounded square / circle) + distinct inner motif so icons remain visible even without librsvg
+    for y in 3..21 {
+        for x in 3..21 {
+            let on_border = x == 3 || x == 20 || y == 3 || y == 20;
+            let corner = (x == 3 || x == 20) && (y == 3 || y == 20);
+            if on_border && !corner {
+                put(x, y, 220);
+            }
+        }
+    }
+
+    match name {
+        IconName::ChevronRight => {
+            for i in 0..5 {
+                put(9 + i, 7 + i, 255);
+                put(10 + i, 7 + i, 255);
+                put(9 + i, 16 - i, 255);
+                put(10 + i, 16 - i, 255);
+            }
+        }
+        IconName::Warning => {
+            for y in 7..14 {
+                put(11, y, 255);
+                put(12, y, 255);
+            }
+            for y in 16..18 {
+                put(11, y, 255);
+                put(12, y, 255);
+            }
+        }
+        IconName::Dashboard => {
+            for y in 6..11 {
+                for x in 6..11 {
+                    put(x, y, 230);
+                    put(x + 7, y, 230);
+                    put(x, y + 7, 230);
+                    put(x + 7, y + 7, 230);
+                }
+            }
+        }
+        _ => {
+            for y in 8..16 {
+                for x in 8..16 {
+                    if x == 8 || x == 15 || y == 8 || y == 15 || (x == y) {
+                        put(x, y, 240);
+                    }
+                }
+            }
+        }
+    }
+
     gdk::MemoryTexture::new(
-        1,
-        1,
+        SIZE as i32,
+        SIZE as i32,
         gdk::MemoryFormat::R8g8b8a8,
-        &glib::Bytes::from_static(&PIXEL),
-        4,
+        &glib::Bytes::from_owned(rgba),
+        SIZE * 4,
     )
     .upcast::<gdk::Texture>()
 }
@@ -155,14 +236,21 @@ pub fn load_icon_texture_for_theme(
     tone: IconTone,
     theme: ResolvedTheme,
 ) -> gdk::Texture {
+    static SVG_WARN_ONCE: std::sync::Once = std::sync::Once::new();
     TEXTURE_CACHE.with(|cache| {
         if let Some(existing) = cache.borrow().get(&(name, tone, theme)) {
             return existing.clone();
         }
         let svg = render_svg_markup_for_theme(name, tone, theme);
         let bytes = glib::Bytes::from(svg.as_bytes());
-        let texture =
-            gdk::Texture::from_bytes(&bytes).unwrap_or_else(|_| fallback_transparent_texture());
+        let texture = gdk::Texture::from_bytes(&bytes).unwrap_or_else(|err| {
+            SVG_WARN_ONCE.call_once(|| {
+                eprintln!(
+                    "banyux-control-center: SVG loader unavailable ({err}); using built-in geometric icon fallback (install 'librsvg2-common' for full vector icons)."
+                );
+            });
+            render_fallback_icon_texture(name, tone, theme)
+        });
         cache
             .borrow_mut()
             .insert((name, tone, theme), texture.clone());

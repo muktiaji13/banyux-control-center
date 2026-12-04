@@ -7,7 +7,8 @@ Homepage: https://mukutist.my.id
 
 Package: banyux-control-center
 Architecture: amd64
-Depends: ${shlibs:Depends}, ${misc:Depends}, libgtk-4-1 (>= 4.10)
+Depends: ${shlibs:Depends}, ${misc:Depends}, libgtk-4-1 (>= 4.10), librsvg2-common
+Recommends: xdg-desktop-portal-gtk | xdg-desktop-portal, gsettings-desktop-schemas
 Description: Native GTK4 system management utility for BANYUX OS
  BANYUX Control Center consolidates system health overview, hardware
  diagnostics, process inspection, storage analysis, network monitoring,

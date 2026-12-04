@@ -49,11 +49,12 @@ impl CpuCollector {
         let usage = match self.last_sample_at {
             None => {
                 sys.refresh_cpu_specifics(kind);
-                self.last_sample_at = Some(now);
+                self.last_sample_at = Some(Instant::now());
                 CpuUsage::Calibrating
             }
             Some(prev)
-                if now.duration_since(prev) < Duration::from_millis(MIN_CPU_SAMPLE_GAP_MS) =>
+                if now.duration_since(prev)
+                    < Duration::from_millis(MIN_CPU_SAMPLE_GAP_MS.saturating_add(5)) =>
             {
                 self.last_ready_pct
                     .map_or(CpuUsage::Calibrating, CpuUsage::Ready)
@@ -61,7 +62,7 @@ impl CpuCollector {
             Some(_) => {
                 sys.refresh_cpu_specifics(kind);
                 let pct = sys.global_cpu_usage().clamp(0.0, 100.0);
-                self.last_sample_at = Some(now);
+                self.last_sample_at = Some(Instant::now());
                 self.last_ready_pct = Some(pct);
                 CpuUsage::Ready(pct)
             }
@@ -133,9 +134,8 @@ fn read_cached_system_cpu_temperature() -> Option<f32> {
         if let Some(temp) = read_millidegrees_file(path) {
             return Some(temp);
         }
-        return read_cpu_temperature_from_roots(hwmon, thermal);
     }
-    None
+    read_cpu_temperature_from_roots(hwmon, thermal)
 }
 
 fn read_millidegrees_file(path: &Path) -> Option<f32> {
