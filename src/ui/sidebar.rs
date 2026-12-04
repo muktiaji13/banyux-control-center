@@ -37,11 +37,11 @@ impl SidebarView {
 
         let logo_box = gtk4::CenterBox::new();
         logo_box.add_css_class("brand-logo-box");
-        logo_box.set_size_request(32, 32);
+        logo_box.set_size_request(34, 34);
         logo_box.set_hexpand(false);
         logo_box.set_vexpand(false);
         logo_box.set_valign(gtk4::Align::Center);
-        let logo_img = icon_image(IconName::BanyuxLogo, IconTone::Primary, 18);
+        let logo_img = icon_image(IconName::BanyuxLogo, IconTone::Primary, 24);
         logo_box.set_center_widget(Some(&logo_img));
 
         let wordmark = gtk4::Box::new(gtk4::Orientation::Vertical, 1);

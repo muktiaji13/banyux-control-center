@@ -66,9 +66,13 @@ mod tests {
         assert!(copyright.contains("Copyright: 2026 Mukutist"));
         assert!(copyright.contains("License: GPL-3.0+"));
 
-        let desktop = include_str!("../packaging/debian/banyux-control-center.desktop");
+        let desktop = include_str!("../resources/desktop/org.banyux.ControlCenter.desktop");
         assert!(desktop.contains("Name=BANYUX Control Center"));
         assert!(desktop.contains("Icon=org.banyux.ControlCenter"));
         assert!(desktop.contains("StartupWMClass=org.banyux.ControlCenter"));
+        assert!(desktop.contains("Terminal=false"));
+
+        let deb_desktop = include_str!("../packaging/debian/org.banyux.ControlCenter.desktop");
+        assert_eq!(desktop, deb_desktop);
     }
 }

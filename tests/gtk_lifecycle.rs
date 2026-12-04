@@ -48,6 +48,7 @@ fn main() {
     verify_stage8_1_selective_sources_ui_duplicates_overlaps_invalids_modals_and_720p_layout();
     verify_stage9_settings_persistence_live_intervals_themes_and_720p_layout();
     verify_dashboard_and_page_scoped_timers();
+    verify_linux_desktop_identity_icons_and_launcher_metadata();
     println!("gtk_lifecycle: all Stage 0–9 GTK4 UI, virtualization, settings, theme, and lifecycle checks ok");
 }
 
@@ -3050,4 +3051,89 @@ fn verify_stage9_settings_persistence_live_intervals_themes_and_720p_layout() {
     while ctx.iteration(false) {}
 
     let _ = std::fs::remove_dir_all(&sb);
+}
+
+fn verify_linux_desktop_identity_icons_and_launcher_metadata() {
+    use banyux_control_center::app::ensure_application_identity;
+    use banyux_control_center::config::{APP_ID, APP_NAME};
+    use banyux_control_center::ui::window::build_application_window;
+
+    ensure_application_identity();
+    assert_eq!(
+        glib::prgname().as_deref(),
+        Some(APP_ID),
+        "glib::prgname must match org.banyux.ControlCenter for X11 WM_CLASS and Wayland app_id"
+    );
+    assert_eq!(
+        glib::application_name().as_deref(),
+        Some(APP_NAME),
+        "glib::application_name must match BANYUX Control Center"
+    );
+
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let hicolor_dir = manifest_dir.join("resources/icons/hicolor");
+    for sz in [16i32, 24, 32, 48, 64, 128, 256, 512] {
+        let png_path = hicolor_dir
+            .join(format!("{sz}x{sz}/apps"))
+            .join("org.banyux.ControlCenter.png");
+        assert!(
+            png_path.is_file(),
+            "Missing required hicolor PNG icon asset: {}",
+            png_path.display()
+        );
+        let tex = gtk4::gdk::Texture::from_filename(&png_path)
+            .expect("hicolor PNG must decode cleanly via GDK");
+        assert_eq!(
+            (tex.width(), tex.height()),
+            (sz, sz),
+            "Icon {} must have exact {sz}x{sz} dimensions",
+            png_path.display()
+        );
+    }
+
+    let svg_path = hicolor_dir.join("scalable/apps/org.banyux.ControlCenter.svg");
+    assert!(svg_path.is_file(), "Missing scalable SVG master icon");
+    let svg_tex = gtk4::gdk::Texture::from_filename(&svg_path)
+        .expect("scalable SVG master must decode cleanly via GDK");
+    assert!(svg_tex.width() >= 256 && svg_tex.height() >= 256);
+
+    let desktop_path = manifest_dir.join("resources/desktop/org.banyux.ControlCenter.desktop");
+    let desktop_txt = std::fs::read_to_string(&desktop_path)
+        .expect("canonical resources/desktop/org.banyux.ControlCenter.desktop must exist");
+    assert!(desktop_txt.contains("Name=BANYUX Control Center"));
+    assert!(desktop_txt.contains("Icon=org.banyux.ControlCenter"));
+    assert!(desktop_txt.contains("Terminal=false"));
+    assert!(desktop_txt.contains("StartupWMClass=org.banyux.ControlCenter"));
+    assert!(
+        !desktop_txt.contains("/home/"),
+        ".desktop template must never hardcode a developer /home/ path"
+    );
+
+    // Register test icon search path on display and verify ApplicationWindow binds org.banyux.ControlCenter
+    if let Some(display) = gtk4::gdk::Display::default() {
+        let icon_theme = gtk4::IconTheme::for_display(&display);
+        icon_theme.add_search_path(manifest_dir.join("resources/icons"));
+        assert!(
+            icon_theme.has_icon(APP_ID),
+            "IconTheme must resolve org.banyux.ControlCenter from hicolor theme directory"
+        );
+    }
+
+    let app = gtk4::Application::builder()
+        .application_id(APP_ID)
+        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    let _ = app.register(gtk4::gio::Cancellable::NONE);
+    let win = build_application_window(&app, AppConfig::default());
+    assert_eq!(
+        win.icon_name().as_deref(),
+        Some(APP_ID),
+        "ApplicationWindow must explicitly set icon_name to org.banyux.ControlCenter"
+    );
+    assert_eq!(
+        gtk4::Window::default_icon_name().as_deref(),
+        Some(APP_ID),
+        "Default GTK4 Window icon_name must be org.banyux.ControlCenter for child modals"
+    );
+    win.close();
 }

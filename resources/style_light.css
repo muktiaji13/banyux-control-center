@@ -13,10 +13,10 @@ window.banyux-window,
     border-right-color: #CBD5E1;
 }
 
-/* Keep brand-logo-box dark-cyan so hardcoded #38BDF8 cube SVG retains high contrast */
+/* Clean white container in Light mode for the royal-blue & sky-cyan BANYUX emblem */
 .brand-logo-box {
-    background-color: #0C4A6E;
-    border-color: #0284C7;
+    background-color: #FFFFFF;
+    border-color: #CBD5E1;
 }
 
 .brand-title {

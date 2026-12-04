@@ -22,11 +22,11 @@ window.banyux-window {
 }
 
 .brand-logo-box {
-    background-color: #00354A;
+    background-color: #0F172A;
     border: 1px solid #334155;
-    border-radius: 6px;
-    min-width: 32px;
-    min-height: 32px;
+    border-radius: 7px;
+    min-width: 34px;
+    min-height: 34px;
 }
 
 .brand-title {

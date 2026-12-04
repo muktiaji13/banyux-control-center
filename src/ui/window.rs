@@ -2218,6 +2218,8 @@ pub fn build_application_window_with_report(
     app: &gtk4::Application,
     report: ConfigLoadReport,
 ) -> gtk4::ApplicationWindow {
+    crate::app::ensure_application_identity();
+    crate::app::register_installed_icon_theme_paths();
     let shell = BanyuxShell::new_with_load_report(report, None);
 
     let (def_w, def_h) = gdk::Display::default()
@@ -2232,6 +2234,7 @@ pub fn build_application_window_with_report(
     let window = gtk4::ApplicationWindow::builder()
         .application(app)
         .title(APP_NAME)
+        .icon_name(crate::config::APP_ID)
         .default_width(def_w)
         .default_height(def_h)
         .width_request(960)

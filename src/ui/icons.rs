@@ -178,6 +178,20 @@ pub fn render_fallback_icon_texture(
     }
 
     match name {
+        IconName::BanyuxLogo => {
+            for y in 6..18 {
+                put(7, y, 255);
+                put(8, y, 255);
+            }
+            for x in 8..16 {
+                put(x, 6, 255);
+                put(x, 11, 255);
+                put(x, 17, 255);
+            }
+            for y in [7, 8, 9, 10, 12, 13, 14, 15, 16] {
+                put(16, y, 255);
+            }
+        }
         IconName::ChevronRight => {
             for i in 0..5 {
                 put(9 + i, 7 + i, 255);

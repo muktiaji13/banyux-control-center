@@ -1,294 +1,299 @@
-# Panduan Instalasi & Distribusi Lintas Perangkat — BANYUX Control Center
+# Native Linux Installation & Distribution Guide — BANYUX Control Center
 
-Dokumen ini menjelaskan cara memasang, menjalankan, mendistribusikan, dan menghapus **BANYUX Control Center** (`org.banyux.ControlCenter` v0.1.0) pada perangkat Linux lain—baik melalui paket `.deb`, penyalinan *release binary* langsung tanpa kompilasi ulang, maupun kompilasi dari *source code*.
+This guide explains how to build, install, launch, verify, package, and safely uninstall **BANYUX Control Center** (`org.banyux.ControlCenter` v0.1.0) on Ubuntu 24.04 LTS, BANYUX OS, and compatible Linux distributions.
 
-> **Aturan Keamanan Eksekusi:** Selalu jalankan `banyux-control-center` sebagai **pengguna desktop biasa** (bukan `root` dan tanpa `sudo`). Aplikasi secara sengaja menolak berjalan dengan `EUID == 0` demi melindungi direktori sesi pengguna, Trash, dan konfigurasi XDG.
-
----
-
-## Ringkasan Audit Dependensi Lintas Perangkat
-
-Berdasarkan inspeksi langsung simbol ELF (`readelf -d`, `readelf -V`, `ldd`, dan `objdump -T`) terhadap `target/release/banyux-control-center` (`x86_64`, ukuran ~`3,29 MiB`):
-
-### 1. Komponen yang Sudah Menyatu di Dalam Binary (*Statically Linked / Embedded*)
-Tidak perlu disalin sebagai file eksternal saat memindahkan *binary*:
-- Seluruh *crate* Rust (`sysinfo`, *binding* `gtk4-rs`, parser manifest & mesin SHA-256 FIPS 180-4, pemindai `O_NOFOLLOW`).
-- Seluruh **17 ikon vektor SVG** (`resources/icons/*.svg`) dan *fallback* ikon geometris `24×24` bawaan.
-- Seluruh **stylesheet GTK4** mode Gelap (`resources/style.css`) dan Terang (`resources/style_light.css`).
-
-### 2. Pustaka Dinamis Wajib Saat Runtime (`DT_NEEDED`)
-Binary hanya menautkan **7 pustaka sistem standar**:
-- `libgtk-4.so.1` — membutuhkan **GTK >= 4.10** (menggunakan API `GtkFileDialog`).
-- `libcairo.so.2`, `libgio-2.0.so.0`, `libgobject-2.0.so.0`, `libglib-2.0.so.0`.
-- `libgcc_s.so.1` (`GCC_3.0`, `GCC_3.3`, `GCC_4.2.0`).
-- `libc.so.6` — membutuhkan **GNU `glibc >= 2.34`** (simbol `GLIBC_2.39` bersifat *weak* sehingga tidak menggagalkan pemuatan pada `glibc 2.35–2.38`, dan modul `Task Manager` menggunakan *syscall* kernel `pidfd_open`/`pidfd_send_signal` langsung dengan *fallback* aman ke `kill(pid, SIGTERM)`).
-
-### 3. Plugin Runtime & Layanan Sistem (Tidak Muncul di `ldd`)
-| Komponen / Paket Ubuntu | Sifat | Fungsi & Perilaku Jika Tidak Tersedia |
-|---|---|---|
-| `librsvg2-common` (GTK 4.14/4.16) atau `glycin-loaders` (GTK 4.20+) | **Sangat Direkomendasikan** (Wajib di `.deb`) | Memuat ikon vektor SVG tajam melalui `GdkPixbuf`. Jika absen pada instalasi minimal, aplikasi **tidak crash** dan otomatis menggambar ikon geometris bawaan `24×24` sesuai warna tema. |
-| `xdg-desktop-portal` + `xdg-desktop-portal-gtk` (atau `-gnome`/`-kde`) | **Opsional (Direkomendasikan)** | Menampilkan dialog pemilih file/folder native desktop pada **Backup & Recovery**. Jika tidak tersedia, GTK4 menggunakan pemilih file internalnya. |
-| `gsettings-desktop-schemas` | **Opsional** | Mendukung deteksi tema otomatis mode **System Default** (`org.gnome.desktop.interface`). Jika absen, aplikasi jatuh kembali dengan aman ke tema **Dark**. |
-| `systemd` (`systemctl --user`) | **Opsional** | Mengaktifkan/menonaktifkan *user service* pada **Startup Manager**. Pada sesi non-systemd, unit ditandai `Read-Only` secara transparan. |
-
-### 4. Dependensi Khusus Kompilasi (*Build-Only* — Tidak Diperlukan Pengguna Akhir)
-Hanya dibutuhkan saat membangun dari *source code*:
-- Paket sistem: `build-essential`, `pkg-config`, `libgtk-4-dev`.
-- Toolchain Rust: **`rustc >= 1.85` dan `cargo`** (catatan penting: `Cargo.toml` menetapkan `rust-version = "1.75"`, tetapi resolusi terkunci pada `Cargo.lock` menyertakan pustaka pembantu `indexmap 2.14.2` yang mensyaratkan `rustc >= 1.85` saat menjalankan `--locked`).
-
-### 5. Matriks Kompatibilitas Distro Linux (`x86_64`)
-
-| Distribusi Target | Versi `glibc` & `GTK4` | Kompatibilitas Binary Rilis Ubuntu 24.04 | Catatan |
-|---|---|---|---|
-| **BANYUX OS / Ubuntu 24.04 LTS** (Desktop & Minimal) | `glibc 2.39`, `GTK 4.14.2` | **Kompatibel Langsung** | Pastikan `libgtk-4-1` dan `librsvg2-common` terpasang pada varian Minimal/Server. |
-| **Linux Mint 22.x** (Wilma / Xia) | `glibc 2.39`, `GTK 4.14.2` | **Kompatibel Langsung** | Berbasis Ubuntu 24.04 LTS; berjalan tanpa kompilasi ulang. |
-| **Debian 13 (Trixie)** / Ubuntu 24.10+ | `glibc >= 2.40`, `GTK >= 4.16` | **Kompatibel Langsung** | Seluruh simbol `GLIBC_2.34` dan `GTK 4.10` terpenuhi. |
-| **Debian 12 (Bookworm)** / Ubuntu 22.04 LTS | `GTK 4.8.3` / `GTK 4.6` | **Tidak Kompatibel** | Versi GTK4 bawaan masih di bawah `4.10` (`gtk_file_dialog_*` belum tersedia). Gunakan distro dengan `GTK >= 4.10`. |
-| **Fedora 38+ / Arch Linux / openSUSE Tumbleweed** | `glibc >= 2.37`, `GTK >= 4.10` | **Kompatibel (Raw Binary / Source)** | Pasang paket padanan `gtk4` dan `librsvg2` / `glycin-loaders`. |
+> **User-Session Safety Rule:** Always launch `banyux-control-center` as a **standard desktop user** (never as `root` or via `sudo`). Only system-wide installation (`sudo ./scripts/install.sh` or `sudo apt install ...`) uses `sudo`. At runtime, the application intentionally refuses `EUID == 0` so user configuration, Trash, XDG autostart overrides, and personal backups remain owned by your normal user account.
 
 ---
 
-## Bagian A — Instalasi dari Source Code (Perangkat Baru)
+## Quick End-User Installation Commands
 
-Gunakan metode ini jika Anda ingin mengompilasi sendiri di perangkat baru (misalnya pada arsitektur `aarch64` atau distro non-Debian).
+Choose **one** of the following methods depending on your setup:
 
-### 1. Pasang Paket Build Sistem
+### Option A — System-Wide Native Install (`/usr`, Recommended from Repository or Release Bundle)
+Installs the binary, all 8 PNG sizes (`16×16`–`512×512`) + scalable SVG into `/usr/share/icons/hicolor`, and the validated desktop launcher into `/usr/share/applications` for all desktop users on the machine:
 
-**Ubuntu 24.04 LTS / Linux Mint 22 / Debian 13:**
+```bash
+sudo ./scripts/install.sh
+```
+
+*(If `target/release/banyux-control-center` has not been built yet and `cargo` is in `root`'s `PATH`, `install.sh` builds it automatically; if `rustup` is installed under your user account, run `cargo build --release --locked` first as your normal user, then run `sudo ./scripts/install.sh`.)*
+
+### Option B — Per-User Install (`~/.local`, No `sudo` Required)
+Installs into `~/.local/bin`, `~/.local/share/icons/hicolor`, and `~/.local/share/applications` for the current user only:
+
+```bash
+./scripts/install.sh --user
+```
+
+### Option C — Native Debian / Ubuntu `.deb` Package (Recommended for Multi-PC Distribution)
+Build once on Ubuntu 24.04 LTS / Debian 13, then install on any compatible machine with automatic `apt` dependency resolution:
+
+```bash
+# 1. Build the .deb package (outputs target/debian/banyux-control-center_0.1.0-1_amd64.deb)
+./scripts/build-deb.sh
+
+# 2. Install on the target Ubuntu 24.04 LTS / BANYUX OS / Mint 22 / Debian 13 machine
+sudo apt update
+sudo apt install -y ./target/debian/banyux-control-center_0.1.0-1_amd64.deb
+```
+
+---
+
+## 1. Installation Prerequisites
+
+### A. Runtime Prerequisites (Target Machine Running Prebuilt Binary or `.deb`)
+
+**Ubuntu 24.04 LTS / BANYUX OS / Linux Mint 22 / Debian 13:**
 ```bash
 sudo apt update
-sudo apt install -y build-essential pkg-config libgtk-4-dev librsvg2-common xdg-desktop-portal-gtk gsettings-desktop-schemas curl git
+sudo apt install -y libgtk-4-1 librsvg2-common desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
 ```
 
 **Fedora Workstation (38+):**
 ```bash
-sudo dnf install -y gcc pkgconf-pkg-config gtk4-devel librsvg2 xdg-desktop-portal-gtk gsettings-desktop-schemas curl git
+sudo dnf install -y gtk4 librsvg2 desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
 ```
 
 **Arch Linux:**
 ```bash
-sudo pacman -S --needed base-devel pkgconf gtk4 librsvg xdg-desktop-portal-gtk gsettings-desktop-schemas curl git
+sudo pacman -S --needed gtk4 librsvg desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
 ```
 
-### 2. Pasang Toolchain Rust (`rustc >= 1.85`)
-Periksa versi Rust terlebih dahulu:
-```bash
-rustc --version
-```
-Jika `rustc` belum terpasang atau versinya di bawah `1.85.0` (umum terjadi pada paket `apt` bawaan Ubuntu 24.04), pasang toolchain stabil melalui `rustup`:
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-. "$HOME/.cargo/env"
-rustc --version
-```
+### B. Build Prerequisites (Only Needed When Compiling from Source)
 
-### 3. Kompilasi & Verifikasi
-Masuk ke direktori proyek `banyux-control-center`:
+1. **System development headers & linker:**
+   - **Ubuntu 24.04 LTS / Debian 13 / Mint 22:**
+     ```bash
+     sudo apt update
+     sudo apt install -y build-essential pkg-config libgtk-4-dev librsvg2-common desktop-file-utils curl git
+     ```
+   - **Fedora 38+:**
+     ```bash
+     sudo dnf install -y gcc pkgconf-pkg-config gtk4-devel librsvg2 desktop-file-utils curl git
+     ```
+   - **Arch Linux:**
+     ```bash
+     sudo pacman -S --needed base-devel pkgconf gtk4 librsvg desktop-file-utils curl git
+     ```
+   - *(Optional, for building `.deb` archives on Ubuntu/Debian: `sudo apt install -y dpkg-dev`.)*
+
+2. **Rust Toolchain (`rustc >= 1.85` and `cargo`):**
+   Check your installed compiler version:
+   ```bash
+   rustc --version
+   ```
+   While the crate itself targets Rust Edition 2021 (`rust-version = "1.75"`), building with `--locked` against `Cargo.lock` requires `rustc >= 1.85` (used by locked transitive crate `indexmap 2.14.2`). If Ubuntu's apt `rustc` is older than `1.85`, install the stable toolchain via `rustup`:
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+   . "$HOME/.cargo/env"
+   rustc --version
+   ```
+
+---
+
+## 2. Release Build Instructions
+
+From the `banyux-control-center` directory, build an optimized, stripped, path-sanitized release binary:
+
 ```bash
 cd banyux-control-center
 
-# Opsional: jalankan pengujian unit untuk memastikan lingkungan sehat
-cargo test --locked --lib
+RUSTFLAGS="--remap-path-prefix=$(pwd)=. --remap-path-prefix=$HOME=~" \
+  cargo build --release --locked
+```
 
-# Bangun binary release teroptimasi
+- Output binary: `target/release/banyux-control-center` (~`3.29 MiB` stripped `x86_64` ELF with `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`).
+- `--remap-path-prefix` ensures zero developer home-directory paths (`/home/<user>/...`) are embedded inside binary panic/diagnostic strings (`scripts/install.sh --build` and `scripts/build-deb.sh` apply these flags automatically).
+- All in-app stylesheets (`resources/style.css`, `resources/style_light.css`) and all 17 in-app vector icons (`resources/icons/*.svg`) are compiled directly into the binary via `include_str!`, so the binary never reads assets from a source-tree path at runtime.
+
+---
+
+## 3. Native Installation Procedure
+
+`scripts/install.sh` performs pre-flight runtime dependency checks (`ldd` + `librsvg` / `glycin` SVG loader detection), atomically installs the binary, installs all 9 `hicolor` icon assets, renders and validates `org.banyux.ControlCenter.desktop`, removes any legacy duplicate `banyux-control-center.desktop` entry owned by BANYUX, and updates desktop/icon caches.
+
+### System-Wide Installation (`/usr` — Recommended)
+```bash
+# Build as normal user first (especially when Rust is installed via ~/.cargo/bin)
 cargo build --release --locked
+
+# Install into /usr/bin, /usr/share/icons/hicolor, and /usr/share/applications
+sudo ./scripts/install.sh
 ```
-Binary hasil kompilasi akan tersedia di `./target/release/banyux-control-center`.
 
-### 4. Pasang ke Sistem (Pilih Salah Satu)
-
-#### Opsi 1: Instalasi Sistem (`/usr/local` — untuk semua pengguna di PC tersebut)
+### Per-User Installation (`~/.local` — Unprivileged)
 ```bash
-sudo install -Dm755 target/release/banyux-control-center /usr/local/bin/banyux-control-center
-sudo install -Dm644 resources/icons/banyux_logo.svg /usr/local/share/icons/hicolor/scalable/apps/org.banyux.ControlCenter.svg
-sudo mkdir -p /usr/local/share/applications
-sudo sed 's|^Exec=.*|Exec=/usr/local/bin/banyux-control-center|' \
-  packaging/debian/banyux-control-center.desktop \
-  | sudo tee /usr/local/share/applications/org.banyux.ControlCenter.desktop >/dev/null
-sudo chmod 644 /usr/local/share/applications/org.banyux.ControlCenter.desktop
-sudo update-desktop-database /usr/local/share/applications 2>/dev/null || true
+./scripts/install.sh --user
 ```
 
-#### Opsi 2: Instalasi Pengguna Lokal (`~/.local` — tanpa `sudo`)
+### Custom Prefix Installation (e.g., `/opt/banyux-control-center` or `/usr/local`)
 ```bash
-install -Dm755 target/release/banyux-control-center "$HOME/.local/bin/banyux-control-center"
-install -Dm644 resources/icons/banyux_logo.svg "$HOME/.local/share/icons/hicolor/scalable/apps/org.banyux.ControlCenter.svg"
-mkdir -p "$HOME/.local/share/applications"
-sed "s|^Exec=.*|Exec=$HOME/.local/bin/banyux-control-center|" \
-  packaging/debian/banyux-control-center.desktop \
-  > "$HOME/.local/share/applications/org.banyux.ControlCenter.desktop"
-chmod 644 "$HOME/.local/share/applications/org.banyux.ControlCenter.desktop"
-update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+sudo ./scripts/install.sh --prefix /usr/local
 ```
-*(Pastikan `$HOME/.local/bin` sudah masuk ke dalam variabel `$PATH` sesi Anda.)*
+
+### Installed Filesystem Layout (for `--prefix /usr`)
+
+| Installed Path | Mode | Purpose |
+|---|---|---|
+| `/usr/bin/banyux-control-center` | `0755` | Native Rust + GTK4 executable |
+| `/usr/share/applications/org.banyux.ControlCenter.desktop` | `0644` | FreeDesktop launcher (`Exec=` & `TryExec=` bound to installed binary) |
+| `/usr/share/icons/hicolor/16x16/apps/org.banyux.ControlCenter.png` | `0644` | `16×16` RGBA BANYUX emblem icon |
+| `/usr/share/icons/hicolor/24x24/apps/org.banyux.ControlCenter.png` | `0644` | `24×24` RGBA BANYUX emblem icon |
+| `/usr/share/icons/hicolor/32x32/apps/org.banyux.ControlCenter.png` | `0644` | `32×32` RGBA BANYUX emblem icon |
+| `/usr/share/icons/hicolor/48x48/apps/org.banyux.ControlCenter.png` | `0644` | `48×48` RGBA BANYUX emblem icon |
+| `/usr/share/icons/hicolor/64x64/apps/org.banyux.ControlCenter.png` | `0644` | `64×64` RGBA BANYUX emblem icon |
+| `/usr/share/icons/hicolor/128x128/apps/org.banyux.ControlCenter.png` | `0644` | `128×128` RGBA BANYUX emblem icon |
+| `/usr/share/icons/hicolor/256x256/apps/org.banyux.ControlCenter.png` | `0644` | `256×256` RGBA BANYUX emblem icon |
+| `/usr/share/icons/hicolor/512x512/apps/org.banyux.ControlCenter.png` | `0644` | `512×512` RGBA BANYUX emblem icon |
+| `/usr/share/icons/hicolor/scalable/apps/org.banyux.ControlCenter.svg` | `0644` | Pure-vector scalable BANYUX emblem SVG |
+
+*(When `--user` is used, `/usr` is replaced with `~/.local`.)*
 
 ---
 
-## Bagian B — Instalasi Tanpa Compile Ulang (Paket `.deb` atau Release Binary)
+## 4. Desktop Launcher Integration
 
-### Metode 1 (Paling Direkomendasikan): Membangun & Memasang Paket `.deb`
+The canonical FreeDesktop launcher template lives at `resources/desktop/org.banyux.ControlCenter.desktop` and is installed as `<PREFIX>/share/applications/org.banyux.ControlCenter.desktop`:
 
-Pada mesin pembangun Ubuntu 24.04 LTS / BANYUX OS, Anda dapat merakit satu file `.deb` siap sebar dari *release binary* menggunakan `dpkg-deb`:
+- **Display Name (`Name=`):** `BANYUX Control Center`
+- **Application ID & Desktop Filename:** `org.banyux.ControlCenter` (`org.banyux.ControlCenter.desktop`)
+- **Launch Mode:** `Terminal=false` and `StartupNotify=true` — launches directly as a native GUI window without opening a terminal or prompting for root privileges.
+- **Executable Resolution (`Exec=` / `TryExec=`):** Written with the exact installed binary path (`<PREFIX>/bin/banyux-control-center`, properly quoted per the FreeDesktop Desktop Entry Specification if `<PREFIX>` contains spaces), so launching from the desktop menu works even when `~/.local/bin` is not exported in the session's login `PATH`.
+- **Single Menu Entry Guarantee (`Categories=System;Monitor;GTK;`):** Uses a single FreeDesktop main category (`System`) with `Monitor;GTK;` subcategories (`0` errors and `0` hints under `desktop-file-validate`) and automatically cleans up any legacy `banyux-control-center.desktop` file owned by BANYUX so the application never appears twice in menus.
+- **Wayland & X11 Window/Dock Matching:**
+  - `gtk4::Application` registers `application_id = "org.banyux.ControlCenter"`.
+  - `glib::set_prgname(Some("org.banyux.ControlCenter"))` and `glib::set_application_name("BANYUX Control Center")` align the X11 `WM_CLASS` and Wayland `xdg_toplevel` `app_id` with `StartupWMClass=org.banyux.ControlCenter`.
+  - `gtk4::Window::set_default_icon_name("org.banyux.ControlCenter")` and `ApplicationWindow::icon_name("org.banyux.ControlCenter")` bind the window, dock icon, and Alt-Tab switcher to the installed BANYUX `hicolor` icon set.
 
+---
+
+## 5. Application Search Integration (GNOME / Ubuntu Desktop)
+
+Once installed into `/usr/share/applications` or `~/.local/share/applications` and indexed via `update-desktop-database`:
+
+- Pressing the **Super** key in GNOME / Ubuntu Desktop and typing **`banyux`**, **`control center`**, **`system monitor`**, **`health`**, **`storage`**, **`network`**, **`startup`**, **`cleanup`**, or **`backup`** matches `org.banyux.ControlCenter.desktop` via its `Name`, `GenericName`, `Comment`, and `Keywords` fields.
+- Clicking **BANYUX Control Center** in GNOME Activities Overview, Ubuntu App Grid, KDE Application Launcher, Cinnamon Menu, or XFCE Whisker Menu opens the application directly in your normal user session.
+
+---
+
+## 6. Icon Installation & Theme Cache
+
+All icons use the official BANYUX geometric futuristic blue emblem with a clean transparent alpha channel:
+
+- **Raster PNGs (`hicolor/<size>/apps/org.banyux.ControlCenter.png`):** Installed at `16×16`, `24×24`, `32×32`, `48×48`, `64×64`, `128×128`, `256×256`, and `512×512` using premultiplied-alpha Lanczos downsampling for crisp edges on both standard (`1×`) and HiDPI (`2×`) panels, docks, and app grids across Dark and Light desktops.
+- **Vector Master (`hicolor/scalable/apps/org.banyux.ControlCenter.svg`):** Installed into `scalable/apps/` for resolution-independent shell scaling.
+- **Custom-Prefix Icon Discovery:** At startup, `src/app.rs` inspects `std::env::current_exe()` (`<PREFIX>/bin/banyux-control-center`) and dynamically registers `<PREFIX>/share/icons` with `gtk4::IconTheme::for_display` if present, so even custom `--prefix` installations resolve `org.banyux.ControlCenter` cleanly with zero hardcoded paths.
+- **Cache Refresh:** `scripts/install.sh`, `scripts/uninstall.sh`, and `.deb` `postinst`/`postrm` automatically invoke `gtk-update-icon-cache -q -f -t <PREFIX>/share/icons/hicolor` when `index.theme` is present.
+
+---
+
+## 7. Safe Uninstallation Procedure
+
+Uninstalling removes **only** installer-owned files (`banyux-control-center` binary, `org.banyux.ControlCenter.desktop`, and the 9 `org.banyux.ControlCenter.{png,svg}` icon files) and refreshes the desktop and icon caches.
+
+**By default, user configuration (`~/.config/banyux-control-center/settings.conf*`), XDG autostart overrides, and personal backup snapshots (`banyux-backup-*`) are preserved untouched.**
+
+### If Installed System-Wide (`/usr`) via `install.sh`
 ```bash
-# Di mesin pembangun (setelah cargo build --release --locked):
-cd banyux-control-center
-rm -rf pkg-staging
-install -Dm755 target/release/banyux-control-center pkg-staging/usr/bin/banyux-control-center
-install -Dm644 resources/icons/banyux_logo.svg pkg-staging/usr/share/icons/hicolor/scalable/apps/org.banyux.ControlCenter.svg
-install -Dm644 packaging/debian/banyux-control-center.desktop pkg-staging/usr/share/applications/org.banyux.ControlCenter.desktop
-install -Dm644 packaging/debian/copyright pkg-staging/usr/share/doc/banyux-control-center/copyright
-mkdir -p pkg-staging/DEBIAN
-cat << 'EOF' > pkg-staging/DEBIAN/control
-Package: banyux-control-center
-Version: 0.1.0-1
-Section: utils
-Priority: optional
-Architecture: amd64
-Maintainer: Mukutist <banyux-dev@mukutist.my.id>
-Depends: libc6 (>= 2.34), libgtk-4-1 (>= 4.10), libcairo2, libglib2.0-0, librsvg2-common
-Recommends: xdg-desktop-portal-gtk | xdg-desktop-portal, gsettings-desktop-schemas
-Description: Native GTK4 system management utility for BANYUX OS
- Lightweight native GTK4 desktop utility for hardware diagnostics, process
- management, storage analysis, network monitoring, startup control, system
- care, and selective SHA-256 verified backup/restore.
-EOF
-dpkg-deb --root-owner-group --build pkg-staging ../banyux-control-center_0.1.0-1_amd64.deb
-rm -rf pkg-staging
+sudo ./scripts/uninstall.sh
 ```
 
-File paket `../banyux-control-center_0.1.0-1_amd64.deb` kini dapat disalin ke perangkat Ubuntu 24.04 LTS, Linux Mint 22, atau Debian 13 mana pun dan dipasang dengan satu perintah (otomatis mengunduh `libgtk-4-1` dan `librsvg2-common` bila belum ada):
-
+### If Installed Per-User (`~/.local`) via `install.sh --user`
 ```bash
-# Di perangkat target:
-sudo apt update
-sudo apt install -y ./banyux-control-center_0.1.0-1_amd64.deb
+./scripts/uninstall.sh --user
 ```
 
-Jalankan dari menu aplikasi desktop (**BANYUX Control Center**) atau terminal:
+### If Installed Under a Custom Prefix
 ```bash
-banyux-control-center
+sudo ./scripts/uninstall.sh --prefix /usr/local
 ```
 
-### Metode 2: Menyalin `target/release/banyux-control-center` Secara Langsung
-
-Jika Anda menyalin file `banyux-control-center` (dan opsional `resources/icons/banyux_logo.svg`) menggunakan flashdisk atau `scp` ke perangkat Linux `x86_64` lain:
-
-#### 1. Pastikan Syarat Kompatibilitas Terpenuhi
-Periksa arsitektur CPU (`x86_64`) dan versi `glibc` (`>= 2.34`) di perangkat tujuan:
+### If Installed via `.deb` Package (`apt`)
 ```bash
-uname -m
-ldd --version | head -n 1
+sudo apt remove -y banyux-control-center
 ```
 
-#### 2. Pasang Dependensi Runtime di Perangkat Tujuan
-Pada Ubuntu 24.04 LTS / Linux Mint 22 / Debian 13:
+### Optional: Explicitly Purge Application Settings (`settings.conf`)
+If you also want to delete `~/.config/banyux-control-center/settings.conf` and `settings.conf.bak` during uninstallation (**personal backup snapshots `banyux-backup-*` are NEVER deleted**):
 ```bash
-sudo apt update
-sudo apt install -y libgtk-4-1 librsvg2-common xdg-desktop-portal-gtk gsettings-desktop-schemas
-```
+# Per-user install:
+./scripts/uninstall.sh --user --purge-config
 
-#### 3. Beri Izin Eksekusi & Verifikasi Pustaka Dinamis
-```bash
-chmod +x ./banyux-control-center
-ldd ./banyux-control-center | grep "not found" || echo "Semua pustaka dinamis terpenuhi."
-```
-*(Jika tidak ada baris `not found`, binary siap dijalankan.)*
-
-#### 4. Pasang Binary & Buat Shortcut Menu Aplikasi (`.desktop`)
-Salin binary ke `/usr/local/bin` (atau `~/.local/bin`):
-```bash
-sudo install -Dm755 ./banyux-control-center /usr/local/bin/banyux-control-center
-```
-Jika Anda ikut menyalin `banyux_logo.svg`, pasang ikonnya:
-```bash
-sudo install -Dm644 ./banyux_logo.svg /usr/local/share/icons/hicolor/scalable/apps/org.banyux.ControlCenter.svg
-```
-Buat berkas launcher `/usr/local/share/applications/org.banyux.ControlCenter.desktop`:
-```bash
-cat << 'EOF' | sudo tee /usr/local/share/applications/org.banyux.ControlCenter.desktop >/dev/null
-[Desktop Entry]
-Type=Application
-Version=1.0
-Name=BANYUX Control Center
-GenericName=System Monitor and Control Center
-Comment=Lightweight system health, hardware diagnostics, and maintenance center for BANYUX OS
-Exec=/usr/local/bin/banyux-control-center
-Icon=org.banyux.ControlCenter
-Terminal=false
-Categories=System;Monitor;Settings;GTK;
-Keywords=system;monitor;health;cpu;memory;storage;network;startup;backup;banyux;
-StartupNotify=true
-StartupWMClass=org.banyux.ControlCenter
-EOF
-sudo chmod 644 /usr/local/share/applications/org.banyux.ControlCenter.desktop
-sudo update-desktop-database /usr/local/share/applications 2>/dev/null || true
+# System-wide install:
+sudo ./scripts/uninstall.sh --purge-config
 ```
 
 ---
 
-## Bagian C — Prosedur Uninstall yang Aman
+## 8. Runtime Dependency Requirements
 
-Menghapus aplikasi **tidak akan pernah menghapus snapshot cadangan (`banyux-backup-*`)** milik pengguna maupun override autostart sesi Anda.
+Direct ELF inspection (`readelf -d`, `readelf -V`, `ldd`) of `target/release/banyux-control-center` confirms that the binary links against **only 7 standard system shared libraries**:
 
-- **Jika dipasang via paket `.deb`:**
-  ```bash
-  sudo apt remove -y banyux-control-center
-  ```
-- **Jika dipasang ke `/usr/local`:**
-  ```bash
-  sudo rm -f /usr/local/bin/banyux-control-center \
-             /usr/local/share/applications/org.banyux.ControlCenter.desktop \
-             /usr/local/share/icons/hicolor/scalable/apps/org.banyux.ControlCenter.svg
-  sudo update-desktop-database /usr/local/share/applications 2>/dev/null || true
-  ```
-- **Jika dipasang ke `~/.local`:**
-  ```bash
-  rm -f "$HOME/.local/bin/banyux-control-center" \
-        "$HOME/.local/share/applications/org.banyux.ControlCenter.desktop" \
-        "$HOME/.local/share/icons/hicolor/scalable/apps/org.banyux.ControlCenter.svg"
-  update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
-  ```
-- **Opsional — Menghapus hanya file pengaturan aplikasi:**
-  ```bash
-  rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/banyux-control-center"
-  ```
-
----
-
-## Bagian D — Perbandingan & Rekomendasi Metode Distribusi
-
-| Metode Distribusi | Kesesuaian Teknis | Kelebihan | Keterbatasan Nyata |
+| Shared Library / Component | Ubuntu 24.04 Package | Requirement Level | Role & Fallback Behavior |
 |---|---|---|---|
-| **1. Paket `.deb` Native** *(Rekomendasi Utama)* | **Terbaik** untuk BANYUX OS, Ubuntu 24.04 LTS, Linux Mint 22, dan Debian 13+ | Menarik otomatis `libgtk-4-1 (>= 4.10)` & `librsvg2-common`, memasang `.desktop` + ikon dengan rapi, mendukung `apt remove`, dan berjalan tanpa sandbox sehingga seluruh modul sistem berfungsi penuh. | Terikat pada keluarga Debian/Ubuntu dengan `GTK >= 4.10` & `glibc >= 2.34`. |
-| **2. Raw Release Binary + `.desktop`** | **Sangat Baik** untuk pengujian cepat, Fedora 38+, Arch Linux, atau instalasi `~/.local` tanpa `sudo` | Hanya menyalin 1 file `3,29 MiB` (seluruh CSS & SVG sudah tertanam di dalam binary). | Pengguna harus memastikan `gtk4` dan `librsvg` sudah terpasang secara manual. |
-| **3. AppImage** | **Kurang Direkomendasikan** | Satu file portabel. | Bundling GTK4 + Mesa/EGL + GdkPixbuf loader sering memicu konflik driver GPU host, ketidakcocokan tema/font, atau kegagalan portal dialog file lintas distro. |
-| **4. Flatpak** | **Tidak Cocok** untuk aplikasi utilitas sistem ini | Isolasi sandbox tinggi untuk aplikasi dokumen/media biasa. | Namespace sandbox Flatpak menyembunyikan proses host di `/proc` (`Task Manager` tidak melihat proses asli & tidak dapat mengirim `SIGTERM`), membatasi `/sys` & mount poin asli, memutus `systemctl --user` host (`Startup Manager`), serta memisahkan `/tmp` dan `Trash` host (`System Care`). |
+| `libc.so.6` (`glibc >= 2.34`) | `libc6` | **Required** | Standard C library & Linux syscalls (`pidfd_open` / `pidfd_send_signal` invoked via direct kernel syscall numbers with safe `SIGTERM` fallback). |
+| `libgtk-4.so.1` (`GTK >= 4.10`) | `libgtk-4-1` | **Required** | Native GTK4 widget toolkit and `GtkFileDialog` multi-file/folder pickers. |
+| `libgio-2.0.so.0`, `libgobject-2.0.so.0`, `libglib-2.0.so.0` | `libglib2.0-0t64` / `libglib2.0-0` | **Required** | GLib main loop, GApplication single-instance activation, and XDG desktop integration. |
+| `libcairo.so.2` | `libcairo2` | **Required** | Hardware/software 2D rendering for live network throughput charts. |
+| `libgcc_s.so.1` | `libgcc-s1` | **Required** | Stack unwinding/runtime support (`GCC_4.2.0`). |
+| `librsvg-2.so` / `glycin` SVG loader | `librsvg2-common` | **Strongly Recommended** (`Depends` in `.deb`) | Renders embedded crisp vector SVG icons in the sidebar and cards. If absent on minimal setups, the app **does not crash** and renders built-in `24×24` RGBA geometric fallback icons. |
+| XDG Desktop Portal | `xdg-desktop-portal-gtk` | **Recommended** | Provides native desktop file/folder chooser dialogs in **Backup & Recovery** (falls back to GTK4's built-in chooser if absent). |
+| GNOME Desktop Schemas | `gsettings-desktop-schemas` | **Optional** | Enables automatic Dark/Light detection in **System Default** theme mode (falls back cleanly to **Dark** if absent). |
+| `systemd` user manager | `systemd` | **Optional** | Enables toggling user units in **Startup Manager** (marks units `Read-Only` on non-systemd sessions). |
 
-**Kesimpulan Rekomendasi:** Gunakan **paket `.deb` native** (dibangun di Ubuntu 24.04 LTS menggunakan `packaging/debian/`) sebagai jalur distribusi utama ke pengguna BANYUX OS / Ubuntu 24.04 LTS / Linux Mint 22, dan sediakan **arsip `tar.gz` berisi *release binary* + skrip instalasi `~/.local`** untuk pengguna Fedora/Arch.
+> **Portability Note:** Because `banyux-control-center` dynamically links to the host's native `libgtk-4.so.1` and `libc.so.6` (for GPU driver compatibility, native font rendering, and direct host `/proc`, `/sys`, `statvfs`, and `systemctl --user` visibility), it is **not** a statically linked zero-dependency binary. Target machines must provide `glibc >= 2.34` and `GTK4 >= 4.10`.
+
+### Why Native `.deb` + `install.sh` Was Chosen Over Flatpak or AppImage
+- **Native `.deb` + `scripts/install.sh` (Selected):** Runs directly in the user's host session without container namespace isolation, allowing accurate `/proc` process inspection & `SIGTERM` control (`Task Manager`), real host mount capacity (`Storage Analyzer`), host `systemctl --user` inspection (`Startup Manager`), and host `/tmp` & `~/.cache` inspection (`System Care`), while integrating cleanly with `/usr/share/applications` and `/usr/share/icons/hicolor`.
+- **Flatpak (Not Suitable):** Flatpak's PID, filesystem, and D-Bus sandbox hides host processes in `/proc`, virtualizes `/tmp` and `~/.cache`, and blocks standard `systemctl --user` management.
+- **AppImage (Not Recommended):** Bundling `libgtk-4` + Mesa/EGL/Vulkan inside an AppImage frequently breaks against newer host GPU drivers and `xdg-desktop-portal` file choosers across distributions.
 
 ---
 
-## Bagian E — Lokasi Konfigurasi, Data, dan Artefak Runtime
+## 9. Supported Linux Distributions (`x86_64` Release Binary; `aarch64` via Source Build)
 
-BANYUX Control Center tidak memasang *daemon* latar belakang, tidak membuat *service* sistem otomatis, dan tidak menulis ke direktori sistem. Seluruh berkas yang dapat disentuh selama penggunaan normal adalah:
+| Distribution | `glibc` & `GTK4` Version | Support Status | Installation Method |
+|---|---|---|---|
+| **Ubuntu 24.04 LTS (Noble Numbat)** | `glibc 2.39`, `GTK 4.14.2` | **Primary Target — Fully Supported** | `sudo ./scripts/install.sh` or `.deb` (`scripts/build-deb.sh`) |
+| **BANYUX OS** (Ubuntu 24.04 base) | `glibc 2.39`, `GTK 4.14.x` | **Primary Target — Fully Supported** | `sudo ./scripts/install.sh` or `.deb` |
+| **Linux Mint 22.x (Wilma / Xia)** | `glibc 2.39`, `GTK 4.14.2` | **Compatible Out of the Box** | `sudo ./scripts/install.sh` or `.deb` |
+| **Debian 13 (Trixie) / Ubuntu 24.10+** | `glibc >= 2.40`, `GTK >= 4.16` | **Compatible Out of the Box** | `sudo ./scripts/install.sh` or `.deb` |
+| **Fedora Workstation 38+ / Arch Linux / openSUSE Tumbleweed** | `glibc >= 2.37`, `GTK >= 4.10` | **Supported** | `sudo ./scripts/install.sh` or `./scripts/install.sh --user` |
+| **Ubuntu 22.04 LTS / Debian 12 (Bookworm)** | `GTK 4.6` / `GTK 4.8.3` | **Unsupported** | System GTK4 is older than `4.10` (`GtkFileDialog` API unavailable) |
 
-1. **Konfigurasi Aplikasi (`Settings`):**
-   - Path utama: `${XDG_CONFIG_HOME:-~/.config}/banyux-control-center/settings.conf` (izin direktori `0700`, izin berkas `0600`).
-   - Cadangan otomatis konfigurasi rusak: `${XDG_CONFIG_HOME:-~/.config}/banyux-control-center/settings.conf.bak` (dibuat secara atomik saat pengguna menekan **Save & Apply** setelah pemulihan konfigurasi korup).
-   - *Override* direktori konfigurasi untuk pengujian terisolasi: variabel lingkungan `BANYUX_CONFIG_DIR=/path/absolut`.
-   - Aplikasi **tidak pernah** membuat file konfigurasi saat baru dibuka (*startup*); file baru ditulis hanya ketika pengguna mengklik **Save & Apply** atau **Reset to Defaults**.
+---
 
-2. **Snapshot Cadangan & Staging (`Backup & Recovery`):**
-   - Bundle snapshot tersimpan di direktori tujuan pilihan pengguna: `<FolderTujuan>/banyux-backup-YYYYMMDD-HHMMSS-NNNN/` yang berisi:
-     - `manifest.v1.banyux` — manifes teks UTF-8 bersegel SHA-256 (`BANYUX-BACKUP-MANIFEST-V1`).
-     - `payload/` — salinan utuh berkas/direktori biasa tanpa kompresi proprietari (dapat dibuka langsung lewat pengelola berkas Linux standar).
-   - Direktori *staging* sementara saat pencadangan berlangsung: `<FolderTujuan>/.banyux-staging-<timestamp>-<pid>-<seq>/` (dihapus otomatis jika dibatalkan atau gagal; hanya diganti nama menjadi `banyux-backup-*` setelah `fsync` penuh berhasil).
-   - Direktori *staging* sementara saat pemulihan (*restore*): `<TargetRestore>/.banyux-restore-<timestamp>-<pid>-<seq>/` (dihapus otomatis setelah pemulihan selesai atau dibatalkan).
+## 10. Troubleshooting
 
-3. **Konfigurasi Startup Sesi Pengguna (`Startup Manager`):**
-   - Override XDG Autostart pengguna: `${XDG_CONFIG_HOME:-~/.config}/autostart/<nama>.desktop` (berkas vendor di `/etc/xdg/autostart` tidak pernah diubah).
-   - Layanan `systemd --user`: dikelola melalui `systemctl --user enable/disable` di `${XDG_CONFIG_HOME:-~/.config}/systemd/user/`.
+1. **Application does not appear in GNOME / Ubuntu search immediately after `--user` install:**
+   - Ensure `~/.local/share` is included in `XDG_DATA_DIRS` or `~/.local/share/applications` exists prior to login. Run:
+     ```bash
+     update-desktop-database ~/.local/share/applications
+     gtk-update-icon-cache -q -f -t ~/.local/share/icons/hicolor
+     ```
+   - If `~/.local/share/applications` was created for the very first time in your session, log out and log back in once (or on X11 press `Alt+F2`, type `r`, and press `Enter`) so GNOME Shell watches the new directory. System-wide installation (`sudo ./scripts/install.sh` into `/usr`) appears immediately without re-login because `/usr/share/applications` is always watched.
 
-4. **Cakupan Pembersihan Opsional (`System Care`):**
-   - Hanya berjalan atas konfirmasi eksplisit pengguna pada kategori milik pengguna saat ini (`UID` aktif): berkas sementara `/tmp` berusia `>= 24 jam` yang tidak sedang dibuka proses, `~/.cache/thumbnails`, cache developer terizinkan (`pip`, `go-build`, `deno`, `npm`, `yarn`, `pnpm`, `matplotlib`) yang tidak sedang aktif, serta `~/.local/share/Trash/{files,info,expunged}`. Symlink dan batas *mount point* (termasuk *bind mount* satu partisi) selalu dilewati demi keamanan data.
+2. **`Error: Refusing to run BANYUX Control Center as root (EUID 0)` when launching:**
+   - Do **not** run `sudo banyux-control-center`. Launch it from your desktop application menu or run `banyux-control-center` directly as your normal desktop user.
+
+3. **`cargo` not found when running `sudo ./scripts/install.sh --build`:**
+   - `sudo` resets `PATH` and does not include `~/.cargo/bin`. Build first as your normal user (`cargo build --release --locked`), then run `sudo ./scripts/install.sh` (which automatically detects and installs `target/release/banyux-control-center`).
+
+4. **Missing shared libraries (`error while loading shared libraries: libgtk-4.so.1`):**
+   - Install runtime packages on the target machine:
+     ```bash
+     sudo apt update && sudo apt install -y libgtk-4-1 librsvg2-common xdg-desktop-portal-gtk gsettings-desktop-schemas
+     ```
+
+5. **In-app icons look simplified on a minimal server/window-manager install:**
+   - Install `librsvg2-common` (Debian/Ubuntu) or `librsvg` / `glycin-loaders` (Arch/Fedora) so `GdkPixbuf` can rasterize embedded vector SVGs instead of falling back to built-in `24×24` geometric textures.
+
+---
+
+## 11. Known Limitations
+
+1. **Requires `GTK4 >= 4.10` and `glibc >= 2.34`:** Older LTS releases shipping GTK 4.6–4.8 (such as Ubuntu 22.04 LTS and Debian 12) cannot run the binary without a newer GTK4 runtime because Stage 8.1 uses native `GtkFileDialog` multi-selection APIs introduced in GTK 4.10.
+2. **Linux Desktop Environment Only:** BANYUX Control Center reads Linux kernel pseudo-filesystems (`/proc`, `/sys`, `/etc/os-release`, `statvfs`) and is strictly a Linux GTK4 desktop application (Windows, macOS, and BSD are out of scope).
+3. **`.deb` Packaging Requires `dpkg-deb`:** `scripts/build-deb.sh` builds `.deb` packages on Debian/Ubuntu hosts (or any host with `dpkg` installed). On non-Debian distributions (Fedora, Arch, openSUSE), use `sudo ./scripts/install.sh` or `./scripts/install.sh --user`.
+4. **No Privileged Root Daemon (`pkexec`):** By design, all operations run strictly within the current user's privileges (`System Care` cleans current-user caches/Trash/aged `/tmp` items; `Task Manager` sends `SIGTERM` to user-owned processes; `Startup Manager` manages `~/.config/autostart` and `systemctl --user`). System-wide `/etc` services and `apt` caches are inspected or reported safely as read-only advisories.

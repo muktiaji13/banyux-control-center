@@ -1,4 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
-  <path d="M4 7L12 3L20 7V17L12 21L4 17V7Z" stroke="#38BDF8" stroke-width="2" stroke-linejoin="round"/>
-  <path d="M12 12L20 7M12 12V21M12 12L4 7" stroke="#38BDF8" stroke-width="1.5" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="banyux-blue" x1="88" y1="76" x2="446" y2="436" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E8BFF"/>
+      <stop offset="55%" stop-color="#0E6DFB"/>
+      <stop offset="100%" stop-color="#064BF3"/>
+    </linearGradient>
+    <linearGradient id="banyux-cyan" x1="64" y1="168" x2="320" y2="436" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="currentColor"/>
+      <stop offset="100%" stop-color="#4CC3FA"/>
+    </linearGradient>
+  </defs>
+  <path d="M 45.19 66.19 L 353.50 66.00 L 369.97 68.53 L 380.84 71.66 L 397.84 80.16 L 411.12 89.88 L 420.62 98.38 L 434.12 112.38 L 448.34 129.66 L 453.34 137.16 L 459.34 149.16 L 461.97 156.03 L 464.47 167.53 L 465.00 180.00 L 463.97 187.47 L 461.34 197.34 L 453.84 211.84 L 441.12 227.12 L 400.06 269.00 L 422.84 273.66 L 430.84 276.66 L 444.34 284.16 L 450.62 288.88 L 459.62 297.88 L 466.84 307.66 L 472.34 318.16 L 475.97 328.53 L 477.97 339.03 L 477.97 344.97 L 475.97 355.97 L 472.84 364.84 L 466.84 376.84 L 452.62 397.12 L 436.12 414.12 L 425.84 422.34 L 414.34 429.84 L 396.34 438.34 L 386.47 441.47 L 372.47 444.47 L 355.50 446.00 L 113.69 445.81 L 133.38 425.38 L 187.03 374.03 L 353.50 374.00 L 358.84 372.84 L 362.84 370.84 L 372.62 362.62 L 388.62 346.62 L 399.12 334.62 L 400.97 331.03 L 398.97 329.03 L 248.69 328.12 L 373.62 202.12 L 395.12 179.62 L 396.47 176.53 L 385.62 163.88 L 367.62 145.88 L 357.34 138.16 L 350.47 136.03 L 113.53 135.97 L 64.38 86.62 Z" fill="url(#banyux-blue)" fill-rule="evenodd"/>
+  <path d="M 64.19 123.19 L 66.12 122.88 L 77.62 133.88 L 153.97 210.03 L 147.12 218.12 L 64.97 298.97 L 63.50 297.50 Z" fill="url(#banyux-blue)" fill-rule="evenodd"/>
+  <path d="M 187.38 167.88 L 191.16 164.66 L 194.03 163.53 L 198.47 163.53 L 201.84 164.66 L 242.12 203.88 L 243.47 207.03 L 242.12 211.62 L 203.12 250.62 L 198.97 252.47 L 194.03 252.47 L 190.38 250.62 L 185.66 244.84 L 185.06 242.00 L 185.66 239.16 L 186.88 236.88 L 215.94 207.50 L 187.16 178.84 L 185.53 175.47 L 185.50 172.00 Z" fill="url(#banyux-cyan)" fill-rule="evenodd"/>
+  <path d="M 249.88 225.38 L 254.50 223.50 L 313.47 224.03 L 315.12 224.88 L 317.47 228.03 L 317.47 237.97 L 316.62 240.12 L 313.47 242.47 L 252.53 242.47 L 249.38 240.12 L 248.03 236.97 L 248.03 229.03 Z" fill="url(#banyux-cyan)" fill-rule="evenodd"/>
+  <path d="M 45.38 371.38 L 147.16 270.16 L 150.00 269.50 L 243.50 269.50 L 246.81 270.12 L 72.34 445.34 L 34.50 445.50 L 33.16 444.84 L 33.03 384.03 Z" fill="url(#banyux-cyan)" fill-rule="evenodd"/>
 </svg>
