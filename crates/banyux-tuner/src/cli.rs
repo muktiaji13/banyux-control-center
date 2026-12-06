@@ -2,18 +2,24 @@
 // Copyright (C) 2026 Mukutist
 
 use crate::analyzer::{analysis_report_to_json, analyze_system, format_analysis_report};
+use crate::benchmark::{
+    compare_benchmarks, comparison_to_json, format_benchmark_comparison, format_benchmark_snapshot,
+    load_benchmark_snapshot, run_benchmark, save_benchmark_snapshot, snapshot_to_json,
+};
 use crate::error::TunerError;
 use crate::fs_safe::json_escape;
 use crate::inspector::{format_system_profile, inspect_system, system_profile_to_json};
 use crate::metrics::collect_metrics_window;
 use crate::paths::TunerPaths;
 use crate::planner::{create_plan_from_selector, format_plan, plan_to_json};
+use crate::profiles::{evaluate_all_profiles, format_profiles_report, profiles_to_json};
 use crate::recommender::{
     format_recommendation_report, generate_recommendations, recommendation_report_to_json,
 };
 use crate::rollback::{rollback_report_to_json, rollback_transaction};
 use crate::transaction::{apply_plan, list_transactions, transaction_to_json, ApplyOptions};
 use std::io::Write;
+use std::path::Path;
 
 pub fn run_cli_with_paths<W1: Write, W2: Write>(
     args: &[String],
@@ -48,11 +54,39 @@ fn parse_flag_u64(args: &[String], flag: &str, default_val: u64) -> Result<u64, 
     Ok(default_val)
 }
 
+fn parse_flag_str<'a>(args: &'a [String], flag: &str) -> Result<Option<&'a str>, TunerError> {
+    let mut i = 2usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let Some(val) = args.get(i + 1) else {
+                return Err(TunerError::Validation(format!(
+                    "Flag '{flag}' requires a value."
+                )));
+            };
+            return Ok(Some(val.as_str()));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
 fn first_positional(args: &[String]) -> Option<&str> {
-    args.iter()
-        .skip(2)
-        .find(|a| !a.starts_with('-'))
-        .map(|s| s.as_str())
+    let mut i = 2usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(
+            a,
+            "--samples" | "--interval-ms" | "--save" | "--compare" | "--baseline"
+        ) {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-') {
+            return Some(a);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn dispatch_cli<W: Write>(
@@ -112,6 +146,18 @@ fn dispatch_cli<W: Write>(
                     .map_err(|e| TunerError::Io(e.to_string()))?;
             } else {
                 write!(stdout, "{}", format_recommendation_report(&recs))
+                    .map_err(|e| TunerError::Io(e.to_string()))?;
+            }
+            Ok(())
+        }
+        "profiles" => {
+            let profile = inspect_system(paths)?;
+            let evals = evaluate_all_profiles(paths, &profile);
+            if json {
+                writeln!(stdout, "{}", profiles_to_json(&evals))
+                    .map_err(|e| TunerError::Io(e.to_string()))?;
+            } else {
+                write!(stdout, "{}", format_profiles_report(&evals))
                     .map_err(|e| TunerError::Io(e.to_string()))?;
             }
             Ok(())
@@ -274,6 +320,37 @@ fn dispatch_cli<W: Write>(
                     )
                     .map_err(|e| TunerError::Io(e.to_string()))?;
                 }
+            }
+            Ok(())
+        }
+        "benchmark" => {
+            let samples = parse_flag_u64(args, "--samples", 3)? as usize;
+            let interval_ms = parse_flag_u64(args, "--interval-ms", 150)?;
+            let save_path = parse_flag_str(args, "--save")?;
+            let compare_path =
+                parse_flag_str(args, "--compare")?.or(parse_flag_str(args, "--baseline")?);
+
+            let current = run_benchmark(paths, samples, interval_ms, true)?;
+            if let Some(sp) = save_path {
+                save_benchmark_snapshot(Path::new(sp), &current)?;
+            }
+
+            if let Some(cp) = compare_path {
+                let baseline = load_benchmark_snapshot(Path::new(cp))?;
+                let cmp = compare_benchmarks(&baseline, &current);
+                if json {
+                    writeln!(stdout, "{}", comparison_to_json(&cmp))
+                        .map_err(|e| TunerError::Io(e.to_string()))?;
+                } else {
+                    write!(stdout, "{}", format_benchmark_comparison(&cmp))
+                        .map_err(|e| TunerError::Io(e.to_string()))?;
+                }
+            } else if json {
+                writeln!(stdout, "{}", snapshot_to_json(&current))
+                    .map_err(|e| TunerError::Io(e.to_string()))?;
+            } else {
+                write!(stdout, "{}", format_benchmark_snapshot(&current))
+                    .map_err(|e| TunerError::Io(e.to_string()))?;
             }
             Ok(())
         }

@@ -3,6 +3,7 @@
 
 pub mod analyzer;
 pub mod backup;
+pub mod benchmark;
 pub mod cli;
 pub mod compatibility;
 pub mod error;
@@ -13,6 +14,7 @@ pub mod inspector;
 pub mod metrics;
 pub mod paths;
 pub mod planner;
+pub mod profiles;
 pub mod recommender;
 pub mod rollback;
 pub mod rules;

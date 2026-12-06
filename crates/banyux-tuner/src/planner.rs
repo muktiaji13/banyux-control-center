@@ -176,6 +176,28 @@ pub fn create_plan_from_selector(
     selector: &str,
 ) -> Result<TuningPlan, TunerError> {
     let trimmed = selector.trim();
+    if let Some(prof_id) = crate::profiles::ProfileId::parse_str(trimmed) {
+        let profile = inspect_system(paths)?;
+        let eval = crate::profiles::evaluate_profile(paths, &profile, prof_id);
+        let targets: Vec<TuningTarget> = eval
+            .applicable_changes
+            .into_iter()
+            .map(|c| c.target)
+            .collect();
+        let mut plan = create_plan_from_targets(paths, prof_id.slug(), targets)?;
+        for sk in eval.skipped_changes {
+            if !plan
+                .skipped_changes
+                .iter()
+                .any(|e| e.target_spec == sk.target_spec)
+            {
+                plan.skipped_changes.push(sk);
+            }
+        }
+        save_plan(paths, &plan)?;
+        return Ok(plan);
+    }
+
     if let Some(target) = TuningTarget::from_spec_string(trimmed) {
         return create_plan_from_targets(paths, trimmed, vec![target]);
     }
