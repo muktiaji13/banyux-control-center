@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
+use crate::analyzer::{analysis_report_to_json, analyze_system, format_analysis_report};
 use crate::error::TunerError;
 use crate::inspector::{format_system_profile, inspect_system, system_profile_to_json};
+use crate::metrics::collect_metrics_window;
 use crate::paths::TunerPaths;
 use std::io::Write;
 
@@ -19,6 +21,24 @@ pub fn run_cli_with_paths<W1: Write, W2: Write>(
             err.exit_code()
         }
     }
+}
+
+fn parse_flag_u64(args: &[String], flag: &str, default_val: u64) -> Result<u64, TunerError> {
+    let mut i = 2usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let Some(val_str) = args.get(i + 1) else {
+                return Err(TunerError::Validation(format!(
+                    "Flag '{flag}' requires an integer value."
+                )));
+            };
+            return val_str.parse::<u64>().map_err(|_| {
+                TunerError::Validation(format!("Invalid numeric value '{val_str}' for '{flag}'."))
+            });
+        }
+        i += 1;
+    }
+    Ok(default_val)
 }
 
 fn dispatch_cli<W: Write>(
@@ -46,6 +66,21 @@ fn dispatch_cli<W: Write>(
                     .map_err(|e| TunerError::Io(e.to_string()))?;
             } else {
                 write!(stdout, "{}", format_system_profile(&profile))
+                    .map_err(|e| TunerError::Io(e.to_string()))?;
+            }
+            Ok(())
+        }
+        "analyze" => {
+            let samples = parse_flag_u64(args, "--samples", 3)? as usize;
+            let interval_ms = parse_flag_u64(args, "--interval-ms", 200)?;
+            let profile = inspect_system(paths)?;
+            let window = collect_metrics_window(paths, samples, interval_ms)?;
+            let report = analyze_system(&profile, &window);
+            if json {
+                writeln!(stdout, "{}", analysis_report_to_json(&report))
+                    .map_err(|e| TunerError::Io(e.to_string()))?;
+            } else {
+                write!(stdout, "{}", format_analysis_report(&report))
                     .map_err(|e| TunerError::Io(e.to_string()))?;
             }
             Ok(())
