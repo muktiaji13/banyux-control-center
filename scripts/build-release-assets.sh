@@ -89,18 +89,37 @@ build_remapped_release() {
     local cargo_home="${CARGO_HOME:-${home_dir}/.cargo}"
     local rustup_home="${RUSTUP_HOME:-${home_dir}/.rustup}"
     RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_home}=~/.cargo --remap-path-prefix=${rustup_home}=~/.rustup --remap-path-prefix=${REPO_ROOT}=." \
-        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
+        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --workspace --release --locked
+}
+
+is_clean_elf() {
+    local f="$1"
+    [[ -f "${f}" ]] || return 1
+    if command -v strings >/dev/null 2>&1; then
+        ! strings "${f}" 2>/dev/null | grep -q "/home/"
+    else
+        return 0
+    fi
 }
 
 BINARY_SRC=""
 if [[ -n "${EXPLICIT_BINARY}" ]]; then
     [[ -f "${EXPLICIT_BINARY}" ]] || die "Specified binary '${EXPLICIT_BINARY}' does not exist."
     BINARY_SRC="${EXPLICIT_BINARY}"
-elif [[ "${FORCE_BUILD}" -eq 0 && -f "${REPO_ROOT}/target/release/banyux-control-center" ]] && ! strings "${REPO_ROOT}/target/release/banyux-control-center" 2>/dev/null | grep -q "/home/"; then
+    if ! is_clean_elf "${REPO_ROOT}/target/release/banyux-tuner" || ! is_clean_elf "${REPO_ROOT}/target/release/banyux-tuner-helper"; then
+        if command -v cargo >/dev/null 2>&1; then
+            info "Building path-remapped System Tuner companion binaries..."
+            build_remapped_release
+        fi
+    fi
+elif [[ "${FORCE_BUILD}" -eq 0 ]] \
+    && is_clean_elf "${REPO_ROOT}/target/release/banyux-control-center" \
+    && is_clean_elf "${REPO_ROOT}/target/release/banyux-tuner" \
+    && is_clean_elf "${REPO_ROOT}/target/release/banyux-tuner-helper"; then
     BINARY_SRC="${REPO_ROOT}/target/release/banyux-control-center"
 else
-    command -v cargo >/dev/null 2>&1 || die "'cargo' is required to build the path-remapped release binary."
-    info "Building path-remapped release binary with Cargo..."
+    command -v cargo >/dev/null 2>&1 || die "'cargo' is required to build the path-remapped release binaries."
+    info "Building path-remapped workspace release binaries with Cargo..."
     build_remapped_release
     BINARY_SRC="${REPO_ROOT}/target/release/banyux-control-center"
 fi
@@ -147,19 +166,32 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 
 BUNDLE_DIR_NAME="banyux-control-center-${VERSION}-linux-${ARCH_LABEL}"
 BUNDLE_ROOT="${WORK_DIR}/${BUNDLE_DIR_NAME}"
-mkdir -p "${BUNDLE_ROOT}/scripts" "${BUNDLE_ROOT}/resources/desktop" "${BUNDLE_ROOT}/resources/icons"
+mkdir -p "${BUNDLE_ROOT}/scripts" "${BUNDLE_ROOT}/resources/desktop" "${BUNDLE_ROOT}/resources/icons" "${BUNDLE_ROOT}/packaging/polkit"
 
 install -m 0755 "${BINARY_SRC}" "${BUNDLE_ROOT}/banyux-control-center"
-if command -v strip >/dev/null 2>&1; then
-    strip --strip-unneeded "${BUNDLE_ROOT}/banyux-control-center"
+if [[ -f "${REPO_ROOT}/target/release/banyux-tuner" ]]; then
+    install -m 0755 "${REPO_ROOT}/target/release/banyux-tuner" "${BUNDLE_ROOT}/banyux-tuner"
 fi
-chmod 0755 "${BUNDLE_ROOT}/banyux-control-center"
+if [[ -f "${REPO_ROOT}/target/release/banyux-tuner-helper" ]]; then
+    install -m 0755 "${REPO_ROOT}/target/release/banyux-tuner-helper" "${BUNDLE_ROOT}/banyux-tuner-helper"
+fi
+if [[ -f "${REPO_ROOT}/packaging/polkit/org.banyux.SystemTuner.policy" ]]; then
+    install -m 0644 "${REPO_ROOT}/packaging/polkit/org.banyux.SystemTuner.policy" "${BUNDLE_ROOT}/packaging/polkit/org.banyux.SystemTuner.policy"
+fi
 
-if command -v strings >/dev/null 2>&1; then
-    if strings "${BUNDLE_ROOT}/banyux-control-center" | grep -q "/home/"; then
-        die "Refusing to bundle binary containing hardcoded '/home/' paths."
+for bundled_elf in "${BUNDLE_ROOT}/banyux-control-center" "${BUNDLE_ROOT}/banyux-tuner" "${BUNDLE_ROOT}/banyux-tuner-helper"; do
+    if [[ -f "${bundled_elf}" ]]; then
+        if command -v strip >/dev/null 2>&1; then
+            strip --strip-unneeded "${bundled_elf}"
+        fi
+        chmod 0755 "${bundled_elf}"
+        if command -v strings >/dev/null 2>&1; then
+            if strings "${bundled_elf}" | grep -q "/home/"; then
+                die "Refusing to bundle '${bundled_elf}' containing hardcoded '/home/' paths."
+            fi
+        fi
     fi
-fi
+done
 
 install -m 0755 "${REPO_ROOT}/scripts/install.sh" "${BUNDLE_ROOT}/scripts/install.sh"
 install -m 0755 "${REPO_ROOT}/scripts/uninstall.sh" "${BUNDLE_ROOT}/scripts/uninstall.sh"

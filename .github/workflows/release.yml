@@ -68,13 +68,14 @@ jobs:
           cargo clippy --version
 
       - name: Check formatting (cargo fmt)
-        run: cargo fmt -- --check
+        run: cargo fmt --all -- --check
 
       - name: Run strict Clippy lints
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Run unit and telemetry integration tests
         run: |
+          cargo test --locked -p banyux-tuner
           cargo test --locked --lib
           cargo test --locked --bins
           cargo test --locked --test telemetry_integration
@@ -87,12 +88,12 @@ jobs:
           NO_AT_BRIDGE: "1"
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" cargo test --locked --test gtk_lifecycle
 
-      - name: Build path-remapped optimized release binary
+      - name: Build path-remapped optimized release binaries
         run: |
           CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
           RUSTUP_HOME_DIR="${RUSTUP_HOME:-${HOME}/.rustup}"
           RUSTFLAGS="--remap-path-prefix=${HOME}=~ --remap-path-prefix=${CARGO_HOME_DIR}=~/.cargo --remap-path-prefix=${RUSTUP_HOME_DIR}=~/.rustup --remap-path-prefix=${GITHUB_WORKSPACE}=." \
-            cargo build --release --locked
+            cargo build --workspace --release --locked
 
       - name: Run end-to-end installer and release packaging tests
         env:
@@ -126,6 +127,10 @@ jobs:
           sudo apt-get install -y "./${DEB_FILE}"
           dpkg --verify banyux-control-center
           test -x /usr/bin/banyux-control-center
+          test -x /usr/bin/banyux-tuner
+          test -x /usr/libexec/banyux-tuner-helper
+          test -f /usr/share/polkit-1/actions/org.banyux.SystemTuner.policy
+          /usr/bin/banyux-tuner inspect >/dev/null
           desktop-file-validate /usr/share/applications/org.banyux.ControlCenter.desktop
           sudo apt-get remove -y banyux-control-center
 

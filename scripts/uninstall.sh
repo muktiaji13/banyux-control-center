@@ -112,6 +112,9 @@ remove_owned_file() {
 }
 
 remove_owned_file "${BIN_FILE}"
+remove_owned_file "${PREFIX}/bin/banyux-tuner"
+remove_owned_file "${PREFIX}/libexec/banyux-tuner-helper"
+remove_owned_file "${PREFIX}/share/polkit-1/actions/org.banyux.SystemTuner.policy"
 remove_owned_file "${DESKTOP_FILE}"
 
 if [[ -f "${LEGACY_DESKTOP}" && ! -L "${LEGACY_DESKTOP}" ]]; then

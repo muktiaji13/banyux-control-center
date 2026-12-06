@@ -150,7 +150,7 @@ build_remapped_release() {
     local cargo_home="${CARGO_HOME:-${home_dir}/.cargo}"
     local rustup_home="${RUSTUP_HOME:-${home_dir}/.rustup}"
     RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_home}=~/.cargo --remap-path-prefix=${rustup_home}=~/.rustup --remap-path-prefix=${REPO_ROOT}=." \
-        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
+        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --workspace --release --locked
 }
 
 # Resolve or build release binary
@@ -247,6 +247,40 @@ install_atomic() {
 
 info "Installing binary to ${BIN_DIR}/${BIN_NAME}..."
 install_atomic 0755 "${BINARY_SRC}" "${BIN_DIR}/${BIN_NAME}"
+
+# Install companion BANYUX System Tuner CLI, narrowly-scoped helper, and Polkit policy when present
+BIN_SRC_DIR="$(cd "$(dirname "${BINARY_SRC}")" && pwd)"
+TUNER_CLI_SRC=""
+for cand in "${BIN_SRC_DIR}/banyux-tuner" "${REPO_ROOT}/banyux-tuner" "${REPO_ROOT}/target/release/banyux-tuner"; do
+    if [[ -f "${cand}" && -x "${cand}" ]]; then
+        TUNER_CLI_SRC="${cand}"
+        break
+    fi
+done
+if [[ -n "${TUNER_CLI_SRC}" ]]; then
+    info "Installing System Tuner CLI to ${BIN_DIR}/banyux-tuner..."
+    install_atomic 0755 "${TUNER_CLI_SRC}" "${BIN_DIR}/banyux-tuner"
+fi
+
+if [[ "${USER_MODE}" -eq 0 ]]; then
+    TUNER_HELPER_SRC=""
+    for cand in "${BIN_SRC_DIR}/banyux-tuner-helper" "${REPO_ROOT}/banyux-tuner-helper" "${REPO_ROOT}/target/release/banyux-tuner-helper"; do
+        if [[ -f "${cand}" && -x "${cand}" ]]; then
+            TUNER_HELPER_SRC="${cand}"
+            break
+        fi
+    done
+    if [[ -n "${TUNER_HELPER_SRC}" ]]; then
+        info "Installing System Tuner privileged helper to ${PREFIX}/libexec/banyux-tuner-helper..."
+        install_atomic 0755 "${TUNER_HELPER_SRC}" "${PREFIX}/libexec/banyux-tuner-helper"
+    fi
+
+    POLICY_SRC="${REPO_ROOT}/packaging/polkit/org.banyux.SystemTuner.policy"
+    if [[ -f "${POLICY_SRC}" ]]; then
+        info "Installing Polkit policy to ${PREFIX}/share/polkit-1/actions/org.banyux.SystemTuner.policy..."
+        install_atomic 0644 "${POLICY_SRC}" "${PREFIX}/share/polkit-1/actions/org.banyux.SystemTuner.policy"
+    fi
+fi
 
 info "Installing hicolor PNG (16x16..512x512) and scalable SVG icons to ${ICON_BASE}..."
 for sz in "${ICON_SIZES[@]}"; do

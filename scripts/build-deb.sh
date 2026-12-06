@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Mukutist
 #
-# Builds a native Debian/Ubuntu .deb package (banyux-control-center_0.1.0_amd64.deb)
-# bundling the stripped release binary, 8 PNG hicolor icons, scalable SVG, and .desktop launcher.
+# Builds a native Debian/Ubuntu .deb package (banyux-control-center_0.2.0_amd64.deb)
+# bundling stripped release binaries (banyux-control-center, banyux-tuner, banyux-tuner-helper),
+# Polkit policy, 8 PNG hicolor icons, scalable SVG, and .desktop launcher.
 # Uses dpkg-deb when available (Ubuntu/Debian CI) and falls back to a deterministic
 # spec-compliant deb(5) v2.0 builder (ar + GNU tar) on non-Debian Linux hosts.
 
@@ -96,18 +97,36 @@ build_remapped_release() {
     local cargo_home="${CARGO_HOME:-${home_dir}/.cargo}"
     local rustup_home="${RUSTUP_HOME:-${home_dir}/.rustup}"
     RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${home_dir}=~ --remap-path-prefix=${cargo_home}=~/.cargo --remap-path-prefix=${rustup_home}=~/.rustup --remap-path-prefix=${REPO_ROOT}=." \
-        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --locked
+        cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --workspace --release --locked
+}
+
+is_clean_elf() {
+    local f="$1"
+    [[ -f "${f}" ]] || return 1
+    if command -v strings >/dev/null 2>&1; then
+        ! strings "${f}" 2>/dev/null | grep -q "/home/"
+    else
+        return 0
+    fi
 }
 
 BINARY_SRC=""
 if [[ -n "${EXPLICIT_BINARY}" ]]; then
     [[ -f "${EXPLICIT_BINARY}" ]] || die "Specified binary '${EXPLICIT_BINARY}' does not exist."
     BINARY_SRC="${EXPLICIT_BINARY}"
-elif [[ -f "${REPO_ROOT}/target/release/banyux-control-center" ]] && ! strings "${REPO_ROOT}/target/release/banyux-control-center" 2>/dev/null | grep -q "/home/"; then
+    if ! is_clean_elf "${REPO_ROOT}/target/release/banyux-tuner" || ! is_clean_elf "${REPO_ROOT}/target/release/banyux-tuner-helper"; then
+        if command -v cargo >/dev/null 2>&1; then
+            info "Building path-remapped System Tuner companion binaries..."
+            build_remapped_release
+        fi
+    fi
+elif is_clean_elf "${REPO_ROOT}/target/release/banyux-control-center" \
+    && is_clean_elf "${REPO_ROOT}/target/release/banyux-tuner" \
+    && is_clean_elf "${REPO_ROOT}/target/release/banyux-tuner-helper"; then
     BINARY_SRC="${REPO_ROOT}/target/release/banyux-control-center"
 else
-    command -v cargo >/dev/null 2>&1 || die "Path-remapped release binary missing and 'cargo' is not installed."
-    info "Building path-remapped release binary with Cargo..."
+    command -v cargo >/dev/null 2>&1 || die "Path-remapped release binaries missing and 'cargo' is not installed."
+    info "Building path-remapped workspace release binaries with Cargo..."
     build_remapped_release
     BINARY_SRC="${REPO_ROOT}/target/release/banyux-control-center"
 fi
@@ -147,16 +166,22 @@ rm -f \
     "${STAGE_DIR}/usr/share/applications/intent.cache" \
     "${STAGE_DIR}/usr/share/icons/hicolor/icon-theme.cache"
 
-if command -v strip >/dev/null 2>&1; then
-    strip --strip-unneeded "${STAGE_DIR}/usr/bin/banyux-control-center"
-fi
-chmod 0755 "${STAGE_DIR}/usr/bin/banyux-control-center"
-
-if command -v strings >/dev/null 2>&1; then
-    if strings "${STAGE_DIR}/usr/bin/banyux-control-center" | grep -q "/home/"; then
-        die "Refusing to package binary containing hardcoded '/home/' developer paths."
+for staged_bin in \
+    "${STAGE_DIR}/usr/bin/banyux-control-center" \
+    "${STAGE_DIR}/usr/bin/banyux-tuner" \
+    "${STAGE_DIR}/usr/libexec/banyux-tuner-helper"; do
+    if [[ -f "${staged_bin}" ]]; then
+        if command -v strip >/dev/null 2>&1; then
+            strip --strip-unneeded "${staged_bin}"
+        fi
+        chmod 0755 "${staged_bin}"
+        if command -v strings >/dev/null 2>&1; then
+            if strings "${staged_bin}" | grep -q "/home/"; then
+                die "Refusing to package '${staged_bin}' containing hardcoded '/home/' developer paths."
+            fi
+        fi
     fi
-fi
+done
 
 install -Dm0644 "${REPO_ROOT}/packaging/debian/copyright" \
     "${STAGE_DIR}/usr/share/doc/banyux-control-center/copyright"
@@ -179,12 +204,13 @@ Installed-Size: ${INSTALLED_KB}
 Maintainer: Mukutist <banyux-dev@mukutist.my.id>
 Homepage: https://mukutist.my.id
 Depends: libc6 (>= 2.34), libgtk-4-1 (>= 4.10), libcairo2, libglib2.0-0t64 (>= 2.76) | libglib2.0-0 (>= 2.76), libgcc-s1 (>= 4.2), librsvg2-common
-Recommends: desktop-file-utils, xdg-desktop-portal-gtk | xdg-desktop-portal, gsettings-desktop-schemas
-Description: Native GTK4 system management utility for BANYUX OS
+Recommends: desktop-file-utils, xdg-desktop-portal-gtk | xdg-desktop-portal, gsettings-desktop-schemas, pkexec | policykit-1
+Description: Native GTK4 system management and hardware-aware tuning utility for BANYUX OS
  BANYUX Control Center consolidates system health overview, hardware
  diagnostics, process inspection, storage analysis, network monitoring,
- startup management, system care, and selective SHA-256 verified backup
- utilities into a single lightweight native GTK4 desktop application.
+ startup management, system care, selective SHA-256 verified backup,
+ and hardware-aware reversible system tuning (BANYUX System Tuner)
+ into a single lightweight native GTK4 desktop application.
 EOF
 chmod 0644 "${STAGE_DIR}/DEBIAN/control"
 

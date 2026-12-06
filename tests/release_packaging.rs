@@ -56,7 +56,7 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
     let release_script = root.join("scripts/build-release-assets.sh");
     let deb_script = root.join("scripts/build-deb.sh");
     let workflow_file = root.join(".github/workflows/release.yml");
-    let release_notes_file = root.join("packaging/release/RELEASE_NOTES_v0.1.0.md");
+    let release_notes_file = root.join("packaging/release/RELEASE_NOTES_v0.2.0.md");
 
     assert!(
         release_script.is_file(),
@@ -69,7 +69,7 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
     );
     assert!(
         release_notes_file.is_file(),
-        "packaging/release/RELEASE_NOTES_v0.1.0.md must exist"
+        "packaging/release/RELEASE_NOTES_v0.2.0.md must exist"
     );
 
     let sandbox = std::env::temp_dir().join(format!("banyux_release_pkg_{}", std::process::id()));
@@ -98,7 +98,7 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
         String::from_utf8_lossy(&build_out.stderr)
     );
 
-    let deb_path = out_dir.join("banyux-control-center_0.1.0_amd64.deb");
+    let deb_path = out_dir.join("banyux-control-center_0.2.0_amd64.deb");
     let tar_path = out_dir.join("banyux-control-center-linux-amd64.tar.gz");
     let sums_path = out_dir.join("SHA256SUMS");
     let install_md_path = out_dir.join("INSTALL.md");
@@ -119,7 +119,7 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
         3,
         "SHA256SUMS must list the 3 downloadable payload files (.deb, .tar.gz, INSTALL.md), got:\n{sums_txt}"
     );
-    assert!(sums_txt.contains("  banyux-control-center_0.1.0_amd64.deb"));
+    assert!(sums_txt.contains("  banyux-control-center_0.2.0_amd64.deb"));
     assert!(sums_txt.contains("  banyux-control-center-linux-amd64.tar.gz"));
     assert!(sums_txt.contains("  INSTALL.md"));
     assert!(
@@ -228,7 +228,7 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
 
     let control_txt = fs::read_to_string(ctrl_dir.join("control")).unwrap();
     assert!(control_txt.contains("Package: banyux-control-center\n"));
-    assert!(control_txt.contains("Version: 0.1.0\n"));
+    assert!(control_txt.contains("Version: 0.2.0\n"));
     assert!(control_txt.contains("Architecture: amd64\n"));
     assert!(control_txt.contains("libc6 (>= 2.34)"));
     assert!(control_txt.contains("libgtk-4-1 (>= 4.10)"));
@@ -253,10 +253,22 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
     }
 
     let deb_bin = data_dir.join("usr/bin/banyux-control-center");
+    let deb_tuner = data_dir.join("usr/bin/banyux-tuner");
+    let deb_helper = data_dir.join("usr/libexec/banyux-tuner-helper");
+    let deb_policy = data_dir.join("usr/share/polkit-1/actions/org.banyux.SystemTuner.policy");
     let deb_desktop = data_dir.join("usr/share/applications/org.banyux.ControlCenter.desktop");
     assert!(
         deb_bin.is_file(),
         ".deb missing usr/bin/banyux-control-center"
+    );
+    assert!(deb_tuner.is_file(), ".deb missing usr/bin/banyux-tuner");
+    assert!(
+        deb_helper.is_file(),
+        ".deb missing usr/libexec/banyux-tuner-helper"
+    );
+    assert!(
+        deb_policy.is_file(),
+        ".deb missing usr/share/polkit-1/actions/org.banyux.SystemTuner.policy"
     );
     assert!(
         deb_desktop.is_file(),
@@ -292,12 +304,15 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
     }
 
     if Command::new("strings").arg("--version").output().is_ok() {
-        let str_out = Command::new("strings").arg(&deb_bin).output().unwrap();
-        let all_strings = String::from_utf8_lossy(&str_out.stdout);
-        assert!(
-            !all_strings.contains("/home/"),
-            "packaged binary must not contain any '/home/' developer path"
-        );
+        for elf_p in [&deb_bin, &deb_tuner, &deb_helper] {
+            let str_out = Command::new("strings").arg(elf_p).output().unwrap();
+            let all_strings = String::from_utf8_lossy(&str_out.stdout);
+            assert!(
+                !all_strings.contains("/home/"),
+                "packaged binary {} must not contain any '/home/' developer path",
+                elf_p.display()
+            );
+        }
     }
 
     // 4. Verify portable .tar.gz bundle installs & uninstalls standalone without Cargo or source repo
@@ -323,13 +338,16 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
         .unwrap()
         .success());
 
-    let bundle_root = tar_extract_dir.join("banyux-control-center-0.1.0-linux-amd64");
+    let bundle_root = tar_extract_dir.join("banyux-control-center-0.2.0-linux-amd64");
     assert!(
         bundle_root.is_dir(),
-        "expected top-level folder banyux-control-center-0.1.0-linux-amd64 inside tar.gz"
+        "expected top-level folder banyux-control-center-0.2.0-linux-amd64 inside tar.gz"
     );
     for expected_rel in [
         "banyux-control-center",
+        "banyux-tuner",
+        "banyux-tuner-helper",
+        "packaging/polkit/org.banyux.SystemTuner.policy",
         "install.sh",
         "uninstall.sh",
         "scripts/install.sh",
@@ -378,10 +396,10 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
     assert!(standalone_uninstall.status.success());
     assert!(!standalone_prefix.join("bin/banyux-control-center").exists());
 
-    // 5. Verify INSTALL.md, RELEASE_NOTES_v0.1.0.md, and .github/workflows/release.yml content
+    // 5. Verify INSTALL.md, RELEASE_NOTES_v0.2.0.md, and .github/workflows/release.yml content
     let install_doc = fs::read_to_string(&install_md_path).unwrap();
     for topic in [
-        "banyux-control-center_0.1.0_amd64.deb",
+        "banyux-control-center_0.2.0_amd64.deb",
         "banyux-control-center-linux-amd64.tar.gz",
         "SHA256SUMS",
         "libgtk-4-1",
@@ -397,9 +415,9 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
 
     let notes_doc = fs::read_to_string(&release_notes_file).unwrap();
     for required_note in [
-        "BANYUX Control Center v0.1.0",
-        "v0.1.0",
-        "banyux-control-center_0.1.0_amd64.deb",
+        "BANYUX Control Center v0.2.0",
+        "v0.2.0",
+        "banyux-control-center_0.2.0_amd64.deb",
         "banyux-control-center-linux-amd64.tar.gz",
         "SHA256SUMS",
         "sha256sum -c SHA256SUMS",
@@ -407,7 +425,7 @@ fn release_assets_deb_tarball_checksums_docs_and_ci_workflow_are_valid() {
     ] {
         assert!(
             notes_doc.contains(required_note),
-            "RELEASE_NOTES_v0.1.0.md missing required section/item: {required_note}"
+            "RELEASE_NOTES_v0.2.0.md missing required section/item: {required_note}"
         );
     }
 

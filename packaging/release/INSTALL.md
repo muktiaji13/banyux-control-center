@@ -1,6 +1,6 @@
-# BANYUX Control Center v0.1.0 — End-User Installation Guide
+# BANYUX Control Center v0.2.0 — End-User Installation Guide
 
-This guide covers installing, verifying, launching, and uninstalling prebuilt **BANYUX Control Center** (`org.banyux.ControlCenter` v0.1.0) release packages on `x86_64` (`amd64`) Linux systems—no Rust compiler or source repository clone required.
+This guide covers installing, verifying, launching, and uninstalling prebuilt **BANYUX Control Center** (`org.banyux.ControlCenter` v0.2.0, including **BANYUX System Tuner** `banyux-tuner`) release packages on `x86_64` (`amd64`) Linux systems—no Rust compiler or source repository clone required.
 
 > **Important:** Always run `banyux-control-center` as your **normal desktop user** (never via `sudo` or as `root`). Only system-wide installation/removal commands use `sudo`.
 
@@ -32,7 +32,7 @@ Choose **Option A** (Debian/Ubuntu `.deb` package) or **Option B** (portable `.t
 
 ```bash
 sudo apt update
-sudo apt install -y ./banyux-control-center_0.1.0_amd64.deb
+sudo apt install -y ./banyux-control-center_0.2.0_amd64.deb
 ```
 
 ### Option B — Portable Linux Bundle (`banyux-control-center-linux-amd64.tar.gz`)
@@ -43,7 +43,7 @@ Use this archive on Fedora Workstation 38+, Arch Linux, openSUSE Tumbleweed, or 
 2. **Extract and run the installer:**
    ```bash
    tar -xzf banyux-control-center-linux-amd64.tar.gz
-   cd banyux-control-center-0.1.0-linux-amd64
+   cd banyux-control-center-0.2.0-linux-amd64
 
    # System-wide install into /usr (recommended):
    sudo ./install.sh
@@ -103,12 +103,12 @@ Uninstalling removes only application binaries, icons, and the `.desktop` launch
   ```
 - **If installed system-wide (`/usr`) via `.tar.gz`:**
   ```bash
-  cd banyux-control-center-0.1.0-linux-amd64
+  cd banyux-control-center-0.2.0-linux-amd64
   sudo ./uninstall.sh
   ```
 - **If installed per-user (`~/.local`) via `.tar.gz`:**
   ```bash
-  cd banyux-control-center-0.1.0-linux-amd64
+  cd banyux-control-center-0.2.0-linux-amd64
   ./uninstall.sh --user
   ```
 - **Optional — also delete saved application settings (`settings.conf`):**
