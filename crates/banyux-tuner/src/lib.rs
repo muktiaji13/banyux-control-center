@@ -3,10 +3,12 @@
 
 pub mod analyzer;
 pub mod cli;
+pub mod compatibility;
 pub mod error;
 pub mod fs_safe;
 pub mod hash;
 pub mod inspector;
 pub mod metrics;
 pub mod paths;
+pub mod recommender;
 pub mod rules;

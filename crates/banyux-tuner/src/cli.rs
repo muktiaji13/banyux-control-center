@@ -6,6 +6,9 @@ use crate::error::TunerError;
 use crate::inspector::{format_system_profile, inspect_system, system_profile_to_json};
 use crate::metrics::collect_metrics_window;
 use crate::paths::TunerPaths;
+use crate::recommender::{
+    format_recommendation_report, generate_recommendations, recommendation_report_to_json,
+};
 use std::io::Write;
 
 pub fn run_cli_with_paths<W1: Write, W2: Write>(
@@ -81,6 +84,22 @@ fn dispatch_cli<W: Write>(
                     .map_err(|e| TunerError::Io(e.to_string()))?;
             } else {
                 write!(stdout, "{}", format_analysis_report(&report))
+                    .map_err(|e| TunerError::Io(e.to_string()))?;
+            }
+            Ok(())
+        }
+        "recommend" => {
+            let samples = parse_flag_u64(args, "--samples", 2)? as usize;
+            let interval_ms = parse_flag_u64(args, "--interval-ms", 150)?;
+            let profile = inspect_system(paths)?;
+            let window = collect_metrics_window(paths, samples, interval_ms)?;
+            let analysis = analyze_system(&profile, &window);
+            let recs = generate_recommendations(paths, &profile, &analysis);
+            if json {
+                writeln!(stdout, "{}", recommendation_report_to_json(&recs))
+                    .map_err(|e| TunerError::Io(e.to_string()))?;
+            } else {
+                write!(stdout, "{}", format_recommendation_report(&recs))
                     .map_err(|e| TunerError::Io(e.to_string()))?;
             }
             Ok(())
