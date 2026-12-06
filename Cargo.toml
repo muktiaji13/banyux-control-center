@@ -20,3 +20,7 @@ harness = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[workspace]
+members = [".", "crates/banyux-tuner"]
+resolver = "2"

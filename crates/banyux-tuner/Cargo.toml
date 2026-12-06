@@ -1,0 +1,20 @@
+[package]
+name = "banyux-tuner"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Hardware-aware Linux system analysis and safe configuration tuning engine for BANYUX OS"
+homepage = "https://mukutist.my.id"
+license = "GPL-3.0-or-later"
+authors = ["Mukutist <banyux-dev@mukutist.my.id>"]
+
+[lib]
+name = "banyux_tuner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "banyux-tuner"
+path = "src/bin/banyux-tuner.rs"
+
+[dependencies]
+libc = "0.2"
