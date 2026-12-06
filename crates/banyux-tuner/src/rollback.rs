@@ -58,6 +58,15 @@ pub fn rollback_transaction(
     }
 
     let mut tx = load_transaction(paths, tx_id)?;
+    if !matches!(
+        tx.state,
+        TransactionState::AppliedVerified | TransactionState::PartiallyRolledBack
+    ) {
+        return Err(TunerError::Validation(format!(
+            "Transaction '{tx_id}' cannot be rolled back from state '{}'",
+            tx.state.as_str()
+        )));
+    }
     let backups = load_backup_bundle(paths, tx_id)?;
     if backups.is_empty() {
         return Err(TunerError::Validation(format!(
@@ -185,16 +194,11 @@ fn detect_external_conflict(
             previous_profile,
             applied_profile,
         } => {
-            if paths.is_synthetic_sysroot {
-                if let Ok(raw) =
-                    fs::read_to_string(paths.sys_dir.join("firmware/acpi/platform_profile"))
-                {
-                    let c = raw.trim();
-                    if !c.is_empty() && c != applied_profile && c != previous_profile {
-                        return Ok(Some(format!(
-                            "Power profile changed externally to '{c}' (expected '{applied_profile}')"
-                        )));
-                    }
+            if let Some(c) = crate::inspector::read_active_power_profile(paths) {
+                if c != *applied_profile && c != *previous_profile {
+                    return Ok(Some(format!(
+                        "Power profile changed externally to '{c}' (expected '{applied_profile}')"
+                    )));
                 }
             }
             Ok(None)

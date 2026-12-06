@@ -200,9 +200,9 @@ impl Drop for SystemTunerWorker {
 
 fn collect_full_snapshot(paths: &TunerPaths) -> Result<Box<TunerUiSnapshot>, String> {
     let profile = inspect_system(paths).map_err(|e| e.to_string())?;
-    let sample_ms = if paths.is_synthetic_sysroot { 50 } else { 150 };
+    let sample_ms = if paths.is_synthetic_sysroot { 35 } else { 150 };
     let window = if paths.proc_dir.join("stat").is_file() {
-        collect_metrics_window(paths, 2, sample_ms).map_err(|e| e.to_string())?
+        collect_metrics_window(paths, 3, sample_ms).map_err(|e| e.to_string())?
     } else {
         banyux_tuner::metrics::MetricsWindow::from_samples(Vec::new())
     };

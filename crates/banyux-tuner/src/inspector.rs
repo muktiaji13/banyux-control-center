@@ -1012,28 +1012,28 @@ fn inspect_power(paths: &TunerPaths) -> PowerInfo {
     let ppctl_bin = paths.usr_bin_dir.join("powerprofilesctl");
     let has_powerprofilesctl = ppctl_bin.is_file();
 
-    let mut active_profile = read_trimmed(&paths.sys_dir.join("firmware/acpi/platform_profile"));
+    let active_profile = read_active_power_profile_raw(paths, has_powerprofilesctl);
     let mut available_profiles: Vec<String> =
         read_trimmed(&paths.sys_dir.join("firmware/acpi/platform_profile_choices"))
-            .map(|s| s.split_whitespace().map(String::from).collect())
+            .map(|s| {
+                s.split_whitespace()
+                    .map(|tok| {
+                        if has_powerprofilesctl && tok == "low-power" {
+                            "power-saver".to_string()
+                        } else {
+                            tok.to_string()
+                        }
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
 
-    if has_powerprofilesctl && !paths.is_synthetic_sysroot {
-        if let Ok(out) = Command::new(&ppctl_bin).arg("get").output() {
-            if out.status.success() {
-                let got = sanitize_text(String::from_utf8_lossy(&out.stdout).trim());
-                if !got.is_empty() {
-                    active_profile = Some(got);
-                }
-            }
-        }
-        if available_profiles.is_empty() {
-            available_profiles = vec![
-                "power-saver".to_string(),
-                "balanced".to_string(),
-                "performance".to_string(),
-            ];
-        }
+    if has_powerprofilesctl && available_profiles.is_empty() {
+        available_profiles = vec![
+            "power-saver".to_string(),
+            "balanced".to_string(),
+            "performance".to_string(),
+        ];
     }
 
     PowerInfo {
@@ -1045,6 +1045,36 @@ fn inspect_power(paths: &TunerPaths) -> PowerInfo {
         available_profiles,
         has_powerprofilesctl,
     }
+}
+
+pub fn normalize_power_profile_for_daemon(raw: &str) -> Option<String> {
+    match raw.trim() {
+        "low-power" | "power-saver" => Some("power-saver".to_string()),
+        "balanced" => Some("balanced".to_string()),
+        "performance" => Some("performance".to_string()),
+        _ => None,
+    }
+}
+
+pub fn read_active_power_profile(paths: &TunerPaths) -> Option<String> {
+    let ppctl_bin = paths.usr_bin_dir.join("powerprofilesctl");
+    let raw = read_active_power_profile_raw(paths, ppctl_bin.is_file())?;
+    normalize_power_profile_for_daemon(&raw)
+}
+
+fn read_active_power_profile_raw(paths: &TunerPaths, has_powerprofilesctl: bool) -> Option<String> {
+    if has_powerprofilesctl && !paths.is_synthetic_sysroot {
+        let ppctl_bin = paths.usr_bin_dir.join("powerprofilesctl");
+        if let Ok(out) = Command::new(&ppctl_bin).arg("get").output() {
+            if out.status.success() {
+                let got = sanitize_text(String::from_utf8_lossy(&out.stdout).trim());
+                if !got.is_empty() {
+                    return Some(got);
+                }
+            }
+        }
+    }
+    read_trimmed(&paths.sys_dir.join("firmware/acpi/platform_profile"))
 }
 
 fn inspect_startup(paths: &TunerPaths) -> StartupSummary {

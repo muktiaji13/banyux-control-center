@@ -7,6 +7,12 @@ use std::io::{self, Read};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Normalize umask so root-created /etc/sysctl.d/90-banyux-tuner.conf is readable (0644)
+    // SAFETY: `umask` is async-signal-safe and always succeeds.
+    unsafe {
+        libc::umask(0o022);
+    }
+
     let mut raw = Vec::new();
     if let Err(e) = io::stdin()
         .take((MAX_HELPER_REQ_BYTES as u64).saturating_add(1))

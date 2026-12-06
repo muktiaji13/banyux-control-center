@@ -215,10 +215,7 @@ pub fn capture_pre_apply_backup(
             })
         }
         TuningTarget::PowerProfileDaemon { profile } => {
-            let prev = fs::read_to_string(paths.sys_dir.join("firmware/acpi/platform_profile"))
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let prev = crate::inspector::read_active_power_profile(paths)
                 .unwrap_or_else(|| "balanced".to_string());
             Ok(EntryBackup::PowerProfile {
                 previous_profile: prev,

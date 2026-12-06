@@ -3,7 +3,7 @@
 
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunerPaths {
@@ -19,7 +19,9 @@ pub struct TunerPaths {
 
 impl TunerPaths {
     pub fn real_system() -> Self {
-        let home = resolve_user_home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+        let uid = unsafe { libc::geteuid() };
+        let home =
+            resolve_user_home_dir().unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
         let user_config_dir = std::env::var_os("XDG_CONFIG_HOME")
             .and_then(|v| clean_abs_dir(&v))
             .unwrap_or_else(|| home.join(".config"));
@@ -88,27 +90,28 @@ impl TunerPaths {
 
 pub fn clean_abs_dir(raw: &OsStr) -> Option<PathBuf> {
     let mut bytes = raw.as_bytes();
-    if bytes.is_empty() || bytes.contains(&0) {
+    if bytes.is_empty() || bytes.contains(&0) || bytes[0] != b'/' {
         return None;
     }
     while bytes.len() > 1 && bytes.last() == Some(&b'/') {
         bytes = &bytes[..bytes.len() - 1];
     }
-    let path = PathBuf::from(OsStr::from_bytes(bytes));
-    if !path.is_absolute() {
-        return None;
+    if bytes == b"/" {
+        return Some(PathBuf::from("/"));
     }
-    for comp in path.components() {
-        if matches!(comp, Component::CurDir | Component::ParentDir) {
+    for seg in bytes[1..].split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." || seg == b".." {
             return None;
         }
     }
-    Some(path)
+    Some(PathBuf::from(OsStr::from_bytes(bytes)))
 }
 
 fn resolve_user_home_dir() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("HOME").and_then(|v| clean_abs_dir(&v)) {
-        return Some(h);
+        if h != Path::new("/") {
+            return Some(h);
+        }
     }
     // SAFETY: `geteuid` and `getpwuid_r` are thread-safe POSIX interfaces writing into stack/vec memory.
     unsafe {
@@ -131,6 +134,6 @@ fn resolve_user_home_dir() -> Option<PathBuf> {
             return None;
         }
         let c_dir = CStr::from_ptr(pwd.pw_dir);
-        clean_abs_dir(OsStr::from_bytes(c_dir.to_bytes()))
+        clean_abs_dir(OsStr::from_bytes(c_dir.to_bytes())).filter(|p| p != Path::new("/"))
     }
 }

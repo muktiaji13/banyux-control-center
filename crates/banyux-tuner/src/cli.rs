@@ -135,7 +135,7 @@ fn dispatch_cli<W: Write>(
             Ok(())
         }
         "recommend" => {
-            let samples = parse_flag_u64(args, "--samples", 2)? as usize;
+            let samples = parse_flag_u64(args, "--samples", 3)? as usize;
             let interval_ms = parse_flag_u64(args, "--interval-ms", 150)?;
             let profile = inspect_system(paths)?;
             let window = collect_metrics_window(paths, samples, interval_ms)?;

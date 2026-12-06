@@ -19,7 +19,8 @@
 | **Milestone 3:** Compatibility Checker & Recommendation Engine | `08c56c8` | Implemented `evaluate_target_compatibility` (gating `CpuEnergyPerformancePreference` on passive `intel_cpufreq`, `PowerProfileDaemon` when `powerprofilesctl` is absent, sysctl numeric bounds, and valid XDG `.desktop` IDs) and `generate_recommendations` with explicit `RiskLevel`, `RequiredPrivilege`, `Reversibility`, `reboot_required`, and uncertainty notes + `banyux-tuner recommend`. | `cargo test -p banyux-tuner` (`11/11` passed in `0.18s`); `clippy -D warnings`: `0` warnings. |
 | **Milestone 4:** Safe Tuning Transactions, Entry Backup, Rollback & Helper | `61b1def` | Implemented `planner.rs`, `backup.rs` (entry-level key/SHA-256 backup), `transaction.rs` (confirmation gate, post-apply live verification, automatic reverse emergency rollback on verification failure), `rollback.rs` (concurrent external-edit conflict detection preserving user edits), `helper_proto.rs` + `banyux-tuner-helper` (`BANYUX-TUNER-HELPER-V1`, zero shell execution), Polkit policy `packaging/polkit/org.banyux.SystemTuner.policy`, and CLI `plan`, `apply`, `status`, `history`, `rollback`. | `cargo test -p banyux-tuner` (`16/16` passed in `0.01s` including symlink directory `ENOTDIR`/`ELOOP`, symlink file, path traversal, command injection, verification failure auto-rollback, and external conflict preservation); `clippy`: `0` warnings. |
 | **Milestone 5:** Optimization Profiles & Benchmark Engine | `0073bb8` | Implemented `Balanced`, `LowMemory`, `PowerSaving`, and `Performance` profiles (automatically skipping unsupported hardware targets with explanations; zero `drop_caches`, zero app killing, zero thermal disabling), honest `BenchmarkEngine` (`SystemWide` + bounded `WorkloadSpecific` micro-workload + AC/battery/load drift warnings, zero fake scores), CLI `profiles` & `benchmark`, and static `0` `.unwrap()`/`.expect()` + overhead assertions. | `cargo test -p banyux-tuner` (`19/19` passed); `clippy`: `0` warnings. |
-| **Milestone 6:** GTK4 Control Center Integration & Docs | *(HEAD commit)* | Implemented off-thread `SystemTunerWorker` (`src/system/tuner_worker.rs`), responsive GTK4 `SystemTunerPage` (`src/ui/pages/system_tuner.rs`) with 4 summary cards, 4 sub-views, preview panel, and confirmation modals (`Escape` + weak-ref safe), wired `PageId::SystemTuner` into `src/ui/mod.rs` & `src/ui/window.rs` (`0` idle timers), added `scripts/install-tuner.sh`, `docs/SYSTEM_TUNER.md`, and `docs/SYSTEM_TUNER_DEV.md`. | `83/83` Control Center unit tests, `4/4` telemetry integration tests, `19/19` `banyux-tuner` tests, and full Xvfb `gtk_lifecycle` suite (`exit 0`, including 30 full 10-page cycles with `0` timer leaks); `clippy --workspace`: `0` warnings. |
+| **Milestone 6:** GTK4 Control Center Integration & Docs | `eeb3b3e` | Implemented off-thread `SystemTunerWorker` (`src/system/tuner_worker.rs`), responsive GTK4 `SystemTunerPage` (`src/ui/pages/system_tuner.rs`) with 4 summary cards, 4 sub-views, preview panel, and confirmation modals (`Escape` + weak-ref safe), wired `PageId::SystemTuner` into `src/ui/mod.rs` & `src/ui/window.rs` (`0` idle timers), added `scripts/install-tuner.sh`, `docs/SYSTEM_TUNER.md`, and `docs/SYSTEM_TUNER_DEV.md`. | `83/83` Control Center unit tests, `4/4` telemetry integration tests, `19/19` `banyux-tuner` tests, and full Xvfb `gtk_lifecycle` suite (`exit 0`, including 30 full 10-page cycles with `0` timer leaks); `clippy --workspace`: `0` warnings. |
+| **Final Security & Architecture Review Pass** | *(HEAD commit)* | Performed independent whole-diff security & architecture review across `9c1b3a5..eeb3b3e` (`0` Critical, `7` Important, `7` Minor). Fixed all `7` Important findings with strict RED → GREEN regression tests (`tests/review_regressions_tests.rs`). | `23/23` `banyux-tuner` tests (`4/4` new review regressions), `83/83` Control Center unit tests, full Xvfb `gtk_lifecycle` suite (`exit 0`), `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings). |
 
 ---
 
@@ -29,7 +30,7 @@
 - `crates/banyux-tuner/Cargo.toml`
 - `crates/banyux-tuner/src/{lib,error,paths,hash,fs_safe,inspector,metrics,rules,analyzer,compatibility,recommender,profiles,planner,backup,transaction,rollback,benchmark,cli,helper_proto}.rs`
 - `crates/banyux-tuner/src/bin/{banyux-tuner,banyux-tuner-helper}.rs`
-- `crates/banyux-tuner/tests/{inspector_tests,analyzer_tests,recommender_tests,transaction_safety_tests,profiles_and_benchmark_tests}.rs`
+- `crates/banyux-tuner/tests/{inspector_tests,analyzer_tests,recommender_tests,transaction_safety_tests,profiles_and_benchmark_tests,review_regressions_tests}.rs`
 - `packaging/polkit/org.banyux.SystemTuner.policy`
 - `src/system/tuner_worker.rs`
 - `src/ui/pages/system_tuner.rs`
@@ -55,13 +56,15 @@
 
 ## 3. Security Findings & Hardening Verified
 
-1. **Linux `O_NOFOLLOW | O_DIRECTORY` Kernel `ENOTDIR` Nuance Caught & Fixed (`fs_safe.rs`):**
-   - During Milestone 4 adversarial testing on Linux 7.3, opening a symlinked `~/.config/autostart` directory with `O_RDONLY | O_NOFOLLOW | O_DIRECTORY` returned `ENOTDIR` (`errno 20`) rather than `ELOOP`. Hardened `open_dir_nofollow` with both `symlink_metadata` pre-validation and `ELOOP | ENOTDIR` handling so symlinked directories always raise `TunerError::SafetyViolation`.
-2. **Zero Command Injection Surface:**
-   - `banyux-tuner-helper` rejects any token outside `[A-Za-z0-9_.-]`, enforces `schema = BANYUX-TUNER-HELPER-V1`, validates numeric ranges (`vm.swappiness` `10..=100`, `vm.vfs_cache_pressure` `50..=150`), and checks kernel-advertised `scaling_available_governors` / `energy_performance_available_preferences` before writing.
-3. **Zero Silent Overwrite of Concurrent User Edits:**
-   - Verified via `rollback_detects_concurrent_external_modifications_and_refuses_to_clobber_them` that post-apply edits to `/etc/sysctl.d/90-banyux-tuner.conf` or `~/.config/autostart/*.desktop` are preserved intact while non-conflicting entries in the same transaction roll back cleanly (`PartialConflictBlocked`).
-4. **Zero `.unwrap()` / `.expect()` & Zero `/home/` Leakage:**
+1. **Component-by-Component `openat(..., O_NOFOLLOW | O_DIRECTORY)` & Raw Byte-Segment Validation (`fs_safe.rs`, `paths.rs`):**
+   - Rejects `ENOTDIR` and `ELOOP` on symlinked leaf and intermediate directories, strips trailing slashes, and rejects raw `//`, `.`, and `..` byte segments before `std::path::Path` normalizes away `/.` (preventing `"/tmp/sym/."` `O_NOFOLLOW` bypasses). Kernel `/proc/sys` and `/sys` leaves open via `O_WRONLY | O_NOFOLLOW | O_CLOEXEC` + `fstat` without `O_CREAT`.
+2. **Locale-Independent `ENOENT` Handling & `umask`-Proof Atomic Writes (`fs_safe.rs`, `banyux-tuner-helper.rs`):**
+   - Replaced English-only error string checks with structured `TunerError::NotFound` so non-English GTK4 sessions (`id_ID`, `de_DE`, etc.) behave identically. Enforced `umask(0o022)` in `banyux-tuner-helper` plus explicit `libc::fchmod` before `renameat` so `/etc/sysctl.d/90-banyux-tuner.conf` is guaranteed `0644` even under `umask 0077`.
+3. **Zero Command Injection & Pinned Root Helper Resolution (`helper_proto.rs`, `org.banyux.SystemTuner.policy`):**
+   - `resolve_helper_binary()` prioritizes root-owned `/usr/libexec/banyux-tuner-helper` over sibling binaries, handles `BrokenPipe` cleanly without leaving zombie `pkexec` processes, validates tuning ranges (`10..=100` / `50..=150`) separately from pre-existing kernel restore ranges (`0..=200` / `0..=10000`), and performs internal mid-op rollback across multi-policy `cpufreq` updates.
+4. **Power Profile Normalization, Double-Rollback Guard & Concurrent Edit Protection (`backup.rs`, `transaction.rs`, `rollback.rs`):**
+   - Shared `read_active_power_profile` normalizes ACPI `"low-power"` -> `"power-saver"` across backup, verification, and conflict checks; checked `emergency_restore_all` prevents masking rollback errors; double-rollback on already `RolledBack`/`Failed` transactions is rejected; and concurrent external edits to `90-banyux-tuner.conf` or `~/.config/autostart/*.desktop` are preserved intact (`PartialConflictBlocked`).
+5. **Zero `.unwrap()` / `.expect()` & Zero `/home/` Leakage:**
    - Statically verified across every `.rs` source file in both `src/` and `crates/banyux-tuner/src/`.
 
 ---

@@ -178,16 +178,26 @@ where
             pre_verify_hook(idx, paths).and_then(|()| verify_single_target(paths, &change.target));
 
         if let Err(v_err) = verify_res {
-            let _ = emergency_restore_all(paths, &applied_backups);
+            let rb_res = emergency_restore_all(paths, &applied_backups);
             let _ = save_backup_bundle(paths, &tx_id, &applied_backups);
+            let (final_state, final_note) = match rb_res {
+                Ok(()) => (
+                    TransactionState::RolledBackAfterVerificationFailure,
+                    v_err.to_string(),
+                ),
+                Err(rb_err) => (
+                    TransactionState::Failed,
+                    format!("{v_err}; emergency rollback failed: {rb_err}"),
+                ),
+            };
             let rec = TransactionRecord {
                 tx_id: tx_id.clone(),
                 plan_id: plan.plan_id.clone(),
                 timestamp_unix_secs: ts,
                 source_label: plan.source_label.clone(),
-                state: TransactionState::RolledBackAfterVerificationFailure,
+                state: final_state,
                 entries: entry_records,
-                error_note: Some(v_err.to_string()),
+                error_note: Some(final_note),
             };
             let _ = save_transaction_record(paths, &rec);
             return Err(v_err);
@@ -392,17 +402,11 @@ pub fn verify_single_target(paths: &TunerPaths, target: &TuningTarget) -> Result
             Ok(())
         }
         TuningTarget::PowerProfileDaemon { profile } => {
-            if paths.is_synthetic_sysroot {
-                let acpi = paths.sys_dir.join("firmware/acpi/platform_profile");
-                if acpi.is_file() {
-                    let actual = fs::read_to_string(acpi)
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default();
-                    if actual != *profile {
-                        return Err(TunerError::VerificationFailed(format!(
-                            "Verification mismatch for power profile: expected '{profile}', got '{actual}'"
-                        )));
-                    }
+            if let Some(actual) = crate::inspector::read_active_power_profile(paths) {
+                if actual != *profile {
+                    return Err(TunerError::VerificationFailed(format!(
+                        "Verification mismatch for power profile: expected '{profile}', got '{actual}'"
+                    )));
                 }
             }
             Ok(())

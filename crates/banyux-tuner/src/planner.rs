@@ -205,7 +205,7 @@ pub fn create_plan_from_selector(
     // Check matching recommendation ID
     let profile = inspect_system(paths)?;
     let window = if paths.proc_dir.join("stat").is_file() {
-        collect_metrics_window(paths, 2, 80)?
+        collect_metrics_window(paths, 3, 80)?
     } else {
         crate::metrics::MetricsWindow::from_samples(Vec::new())
     };

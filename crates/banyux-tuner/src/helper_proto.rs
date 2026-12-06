@@ -7,13 +7,14 @@ use crate::compatibility::{
 };
 use crate::error::TunerError;
 use crate::fs_safe::{
-    read_regular_file_nofollow, sanitize_text, unlink_regular_file_nofollow,
-    write_regular_file_atomic,
+    open_existing_regular_write_nofollow, read_regular_file_nofollow, sanitize_text,
+    unlink_regular_file_nofollow, write_regular_file_atomic,
 };
 use crate::paths::TunerPaths;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -52,24 +53,38 @@ impl SysctlKey {
         }
     }
 
+    /// Strict policy bounds enforced when applying NEW optimizations.
     pub fn validate_value(self, val: u32) -> Result<(), TunerError> {
         match self {
             Self::VmSwappiness => {
                 if !(MIN_SAFE_SWAPPINESS..=MAX_SAFE_SWAPPINESS).contains(&val) {
                     return Err(TunerError::SafetyViolation(format!(
-                        "vm.swappiness={val} out of allowed bounds ({MIN_SAFE_SWAPPINESS}..={MAX_SAFE_SWAPPINESS})"
+                        "vm.swappiness={val} out of allowed tuning bounds ({MIN_SAFE_SWAPPINESS}..={MAX_SAFE_SWAPPINESS})"
                     )));
                 }
             }
             Self::VmVfsCachePressure => {
                 if !(MIN_SAFE_VFS_CACHE_PRESSURE..=MAX_SAFE_VFS_CACHE_PRESSURE).contains(&val) {
                     return Err(TunerError::SafetyViolation(format!(
-                        "vm.vfs_cache_pressure={val} out of allowed bounds ({MIN_SAFE_VFS_CACHE_PRESSURE}..={MAX_SAFE_VFS_CACHE_PRESSURE})"
+                        "vm.vfs_cache_pressure={val} out of allowed tuning bounds ({MIN_SAFE_VFS_CACHE_PRESSURE}..={MAX_SAFE_VFS_CACHE_PRESSURE})"
                     )));
                 }
             }
         }
         Ok(())
+    }
+
+    /// Kernel-valid bounds allowed when rolling back a user's pre-existing system configuration
+    /// (e.g., `vm.swappiness` in `0..=200`, `vm.vfs_cache_pressure` in `0..=10_000`).
+    pub fn validate_restore_value(self, val: u32) -> Result<(), TunerError> {
+        match self {
+            Self::VmSwappiness if val <= 200 => Ok(()),
+            Self::VmVfsCachePressure if val <= 10_000 => Ok(()),
+            _ => Err(TunerError::SafetyViolation(format!(
+                "{}={val} exceeds Linux kernel restore bounds",
+                self.as_str()
+            ))),
+        }
     }
 }
 
@@ -219,7 +234,7 @@ pub fn parse_helper_request(raw: &str) -> Result<HelperOp, TunerError> {
                     let v = num.parse::<u32>().map_err(|_| {
                         TunerError::SafetyViolation("Invalid dropin_prev value".to_string())
                     })?;
-                    key.validate_value(v)?;
+                    key.validate_restore_value(v)?;
                     Some(v)
                 }
             };
@@ -232,7 +247,7 @@ pub fn parse_helper_request(raw: &str) -> Result<HelperOp, TunerError> {
                 .map_err(|_| {
                     TunerError::SafetyViolation("Invalid runtime_prev value".to_string())
                 })?;
-            key.validate_value(runtime_prev)?;
+            key.validate_restore_value(runtime_prev)?;
             Ok(HelperOp::RestoreSysctl {
                 key,
                 dropin_prev,
@@ -300,11 +315,19 @@ pub fn execute_helper_op(paths: &TunerPaths, op: &HelperOp) -> Result<(), TunerE
     match op {
         HelperOp::SetSysctl { key, value } => {
             key.validate_value(*value)?;
+            let (existed_before, prev_dropin) = read_sysctl_dropin_key(paths, *key)?;
             upsert_sysctl_dropin_key(paths, *key, *value)?;
-            write_kernel_attr_leaf(
+            if let Err(rt_err) = write_kernel_attr_leaf(
                 &paths.proc_dir.join(key.proc_rel_path()),
                 &value.to_string(),
-            )?;
+            ) {
+                // Roll back drop-in on mid-operation runtime write failure
+                let _ = match prev_dropin {
+                    Some(pv) => upsert_sysctl_dropin_key(paths, *key, pv),
+                    None => remove_sysctl_dropin_key(paths, *key, existed_before),
+                };
+                return Err(rt_err);
+            }
             Ok(())
         }
         HelperOp::RestoreSysctl {
@@ -313,10 +336,10 @@ pub fn execute_helper_op(paths: &TunerPaths, op: &HelperOp) -> Result<(), TunerE
             dropin_existed_before,
             runtime_prev,
         } => {
-            key.validate_value(*runtime_prev)?;
+            key.validate_restore_value(*runtime_prev)?;
             match dropin_prev {
                 Some(prev_v) => {
-                    key.validate_value(*prev_v)?;
+                    key.validate_restore_value(*prev_v)?;
                     upsert_sysctl_dropin_key(paths, *key, *prev_v)?;
                 }
                 None => {
@@ -341,6 +364,7 @@ pub fn execute_helper_op(paths: &TunerPaths, op: &HelperOp) -> Result<(), TunerE
                     "No cpufreq policy directories present".to_string(),
                 ));
             }
+            let mut prev_per_policy: Vec<(PathBuf, String)> = Vec::with_capacity(policies.len());
             for pdir in &policies {
                 let avail = fs::read_to_string(pdir.join("scaling_available_governors"))
                     .map_err(|e| TunerError::Io(format!("Cannot read available governors: {e}")))?;
@@ -349,9 +373,21 @@ pub fn execute_helper_op(paths: &TunerPaths, op: &HelperOp) -> Result<(), TunerE
                         "Governor '{governor}' is not advertised in scaling_available_governors"
                     )));
                 }
+                let prev = fs::read_to_string(pdir.join("scaling_governor"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                prev_per_policy.push((pdir.clone(), prev));
             }
-            for pdir in &policies {
-                write_kernel_attr_leaf(&pdir.join("scaling_governor"), governor)?;
+            for (applied_count, (pdir, _)) in prev_per_policy.iter().enumerate() {
+                if let Err(err) = write_kernel_attr_leaf(&pdir.join("scaling_governor"), governor) {
+                    for (done_dir, old_val) in prev_per_policy.iter().take(applied_count).rev() {
+                        if !old_val.is_empty() {
+                            let _ =
+                                write_kernel_attr_leaf(&done_dir.join("scaling_governor"), old_val);
+                        }
+                    }
+                    return Err(err);
+                }
             }
             Ok(())
         }
@@ -367,6 +403,7 @@ pub fn execute_helper_op(paths: &TunerPaths, op: &HelperOp) -> Result<(), TunerE
                     "No cpufreq policy directories present".to_string(),
                 ));
             }
+            let mut prev_per_policy: Vec<(PathBuf, String)> = Vec::with_capacity(policies.len());
             for pdir in &policies {
                 let avail =
                     fs::read_to_string(pdir.join("energy_performance_available_preferences"))
@@ -381,9 +418,25 @@ pub fn execute_helper_op(paths: &TunerPaths, op: &HelperOp) -> Result<(), TunerE
                         "EPP '{preference}' is not supported by hardware"
                     )));
                 }
+                let prev = fs::read_to_string(pdir.join("energy_performance_preference"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                prev_per_policy.push((pdir.clone(), prev));
             }
-            for pdir in &policies {
-                write_kernel_attr_leaf(&pdir.join("energy_performance_preference"), preference)?;
+            for (applied_count, (pdir, _)) in prev_per_policy.iter().enumerate() {
+                if let Err(err) =
+                    write_kernel_attr_leaf(&pdir.join("energy_performance_preference"), preference)
+                {
+                    for (done_dir, old_val) in prev_per_policy.iter().take(applied_count).rev() {
+                        if !old_val.is_empty() {
+                            let _ = write_kernel_attr_leaf(
+                                &done_dir.join("energy_performance_preference"),
+                                old_val,
+                            );
+                        }
+                    }
+                    return Err(err);
+                }
             }
             Ok(())
         }
@@ -425,13 +478,11 @@ pub fn execute_helper_op(paths: &TunerPaths, op: &HelperOp) -> Result<(), TunerE
 }
 
 pub fn dispatch_privileged_op(paths: &TunerPaths, op: &HelperOp) -> Result<(), TunerError> {
-    // SAFETY: `geteuid` is async-signal-safe with no arguments.
     let euid = unsafe { libc::geteuid() };
     if paths.is_synthetic_sysroot || euid == 0 {
         return execute_helper_op(paths, op);
     }
 
-    // For powerprofilesctl on an active desktop seat, Polkit often permits direct unprivileged invocation first
     if let HelperOp::SetPowerProfile { .. } = op {
         if execute_helper_op(paths, op).is_ok() {
             return Ok(());
@@ -455,15 +506,24 @@ pub fn dispatch_privileged_op(paths: &TunerPaths, op: &HelperOp) -> Result<(), T
         .map_err(|e| TunerError::HelperFailed(format!("Failed launching pkexec helper: {e}")))?;
 
     let payload = op.serialize_request();
+    let mut write_err = None;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(payload.as_bytes())
-            .map_err(|e| TunerError::HelperFailed(format!("Failed writing helper request: {e}")))?;
+        if let Err(e) = stdin.write_all(payload.as_bytes()) {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                write_err = Some(e);
+            }
+        }
     }
 
+    // Always reap child so a denied/cancelled pkexec never leaves a <defunct> zombie!
     let out = child
         .wait_with_output()
         .map_err(|e| TunerError::HelperFailed(format!("Failed waiting for helper: {e}")))?;
+    if let Some(we) = write_err {
+        return Err(TunerError::HelperFailed(format!(
+            "Failed sending request to helper: {we}"
+        )));
+    }
     if !out.status.success() {
         return Err(TunerError::HelperFailed(format!(
             "Privileged helper rejected or failed operation: {}",
@@ -473,27 +533,32 @@ pub fn dispatch_privileged_op(paths: &TunerPaths, op: &HelperOp) -> Result<(), T
     Ok(())
 }
 
-fn resolve_helper_binary() -> Result<PathBuf, TunerError> {
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(parent) = cur.parent() {
-            let sibling = parent.join("banyux-tuner-helper");
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
-        }
-    }
+pub fn resolve_helper_binary() -> Result<PathBuf, TunerError> {
+    // Prioritize canonical root-owned system helper paths matching Polkit policy first!
     for candidate in [
         "/usr/libexec/banyux-tuner-helper",
         "/usr/lib/banyux/banyux-tuner-helper",
         "/usr/bin/banyux-tuner-helper",
     ] {
         let p = Path::new(candidate);
-        if p.is_file() {
-            return Ok(p.to_path_buf());
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.uid() == 0 {
+                return Ok(p.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(parent) = cur.parent() {
+            let sibling = parent.join("banyux-tuner-helper");
+            if let Ok(meta) = fs::symlink_metadata(&sibling) {
+                if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                    return Ok(sibling);
+                }
+            }
         }
     }
     Err(TunerError::HelperFailed(
-        "Installed 'banyux-tuner-helper' binary was not found".to_string(),
+        "Installed root-owned 'banyux-tuner-helper' binary was not found".to_string(),
     ))
 }
 
@@ -632,38 +697,20 @@ fn list_cpufreq_policy_dirs(sys_dir: &Path) -> Result<Vec<PathBuf>, TunerError> 
 }
 
 fn write_kernel_attr_leaf(leaf_path: &Path, value: &str) -> Result<(), TunerError> {
-    let meta = fs::symlink_metadata(leaf_path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            TunerError::PermissionDenied(format!(
-                "Permission denied accessing '{}'",
-                sanitize_text(&leaf_path.display().to_string())
-            ))
-        } else {
-            TunerError::Io(format!(
-                "Target '{}' unavailable: {}",
-                sanitize_text(&leaf_path.display().to_string()),
-                e
-            ))
-        }
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(TunerError::SafetyViolation(format!(
-            "Kernel attribute target '{}' is not a regular file",
-            sanitize_text(&leaf_path.display().to_string())
-        )));
-    }
-    fs::write(leaf_path, format!("{value}\n")).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::PermissionDenied {
-            TunerError::PermissionDenied(format!(
-                "Permission denied writing '{}'",
-                sanitize_text(&leaf_path.display().to_string())
-            ))
-        } else {
-            TunerError::Io(format!(
-                "Failed writing '{}': {}",
-                sanitize_text(&leaf_path.display().to_string()),
-                e
-            ))
-        }
-    })
+    let mut file = open_existing_regular_write_nofollow(leaf_path)?;
+    file.write_all(format!("{value}\n").as_bytes())
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                TunerError::PermissionDenied(format!(
+                    "Permission denied writing '{}'",
+                    sanitize_text(&leaf_path.display().to_string())
+                ))
+            } else {
+                TunerError::Io(format!(
+                    "Failed writing '{}': {}",
+                    sanitize_text(&leaf_path.display().to_string()),
+                    e
+                ))
+            }
+        })
 }
