@@ -175,6 +175,20 @@ pub fn ensure_safe_dir_chain(dir: &Path, dir_mode: u32) -> Result<OwnedFd, Tuner
 
 pub fn open_dir_nofollow(dir: &Path) -> Result<OwnedFd, TunerError> {
     let clean = strip_trailing_slashes_path(dir)?;
+    if let Ok(meta) = fs::symlink_metadata(&clean) {
+        if meta.file_type().is_symlink() {
+            return Err(TunerError::SafetyViolation(format!(
+                "Refusing symlink directory '{}'",
+                sanitize_text(&clean.display().to_string())
+            )));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(TunerError::SafetyViolation(format!(
+                "Target '{}' is not a directory",
+                sanitize_text(&clean.display().to_string())
+            )));
+        }
+    }
     let c_dir = CString::new(clean.as_os_str().as_bytes())
         .map_err(|_| TunerError::SafetyViolation("Directory path contains NUL".to_string()))?;
     // SAFETY: `c_dir` is a valid NUL-terminated C string.
@@ -186,9 +200,9 @@ pub fn open_dir_nofollow(dir: &Path) -> Result<OwnedFd, TunerError> {
     };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) {
+        if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
             return Err(TunerError::SafetyViolation(format!(
-                "Refusing symlink directory '{}'",
+                "Refusing symlink or non-directory '{}'",
                 sanitize_text(&clean.display().to_string())
             )));
         }

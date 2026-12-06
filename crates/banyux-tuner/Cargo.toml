@@ -16,5 +16,9 @@ path = "src/lib.rs"
 name = "banyux-tuner"
 path = "src/bin/banyux-tuner.rs"
 
+[[bin]]
+name = "banyux-tuner-helper"
+path = "src/bin/banyux-tuner-helper.rs"
+
 [dependencies]
 libc = "0.2"
