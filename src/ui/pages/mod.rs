@@ -9,4 +9,5 @@ pub mod settings;
 pub mod startup_manager;
 pub mod storage_analyzer;
 pub mod system_care;
+pub mod system_tuner;
 pub mod task_manager;

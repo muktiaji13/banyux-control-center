@@ -17,6 +17,7 @@ use crate::system::startup::{StartupActionRequest, StartupWorker, StartupWorkerE
 use crate::system::storage::collect_mounted_volumes;
 use crate::system::storage_scan::{ScanOptions, ScanWorkerEvent, StorageScanWorker};
 use crate::system::system_care::{CareCategoryId, SystemCareWorker, SystemCareWorkerEvent};
+use crate::system::tuner_worker::{SystemTunerWorker, TunerWorkerEvent};
 use crate::system::DashboardCollector;
 use crate::ui::pages::{
     backup_recovery::{BackupPageCallbacks, BackupRecoveryPage},
@@ -27,6 +28,7 @@ use crate::ui::pages::{
     startup_manager::StartupManagerPage,
     storage_analyzer::StorageAnalyzerPage,
     system_care::SystemCarePage,
+    system_tuner::{SystemTunerPage, TunerPageCallbacks},
     task_manager::TaskManagerPage,
 };
 use crate::ui::sidebar::SidebarView;
@@ -93,6 +95,7 @@ struct LazyPageRegistry {
     startup_worker: Rc<StartupWorker>,
     system_care_worker: Rc<SystemCareWorker>,
     backup_recovery_worker: Rc<BackupRecoveryWorker>,
+    tuner_worker: Rc<SystemTunerWorker>,
     net_ctrl: Rc<RefCell<NetControlState>>,
     timers_weak: Weak<RefCell<ActiveTimers>>,
     stack_weak: glib::WeakRef<gtk4::Stack>,
@@ -104,6 +107,7 @@ struct LazyPageRegistry {
     startup_manager: Rc<RefCell<Option<StartupManagerPage>>>,
     system_care: Rc<RefCell<Option<SystemCarePage>>>,
     backup_recovery: Rc<RefCell<Option<BackupRecoveryPage>>>,
+    system_tuner: Rc<RefCell<Option<SystemTunerPage>>>,
     settings: Rc<RefCell<Option<SettingsPage>>>,
     containers: HashMap<PageId, gtk4::Box>,
     built: HashMap<PageId, bool>,
@@ -620,6 +624,74 @@ impl LazyPageRegistry {
                 slot_box.append(br_page.widget());
                 *self.backup_recovery.borrow_mut() = Some(br_page);
             }
+            PageId::SystemTuner => {
+                let wk_ref = Rc::downgrade(&self.tuner_worker);
+                let st_ref = Rc::downgrade(&self.system_tuner);
+                let on_refresh: Rc<dyn Fn()> = Rc::new(move || {
+                    let Some(w) = wk_ref.upgrade() else {
+                        return;
+                    };
+                    if let Some(p_rc) = st_ref.upgrade() {
+                        if let Some(p) = p_rc.borrow().as_ref() {
+                            p.set_refreshing(true);
+                        }
+                    }
+                    if !w.request_refresh() {
+                        if let Some(p_rc) = st_ref.upgrade() {
+                            if let Some(p) = p_rc.borrow().as_ref() {
+                                p.set_refreshing(false);
+                            }
+                        }
+                    }
+                });
+
+                let wk_plan = Rc::downgrade(&self.tuner_worker);
+                let on_request_plan: Rc<dyn Fn(String)> = Rc::new(move |selector| {
+                    if let Some(w) = wk_plan.upgrade() {
+                        let _ = w.request_plan(selector);
+                    }
+                });
+
+                let wk_app = Rc::downgrade(&self.tuner_worker);
+                let on_confirm_apply: Rc<dyn Fn(String)> = Rc::new(move |plan_id| {
+                    if let Some(w) = wk_app.upgrade() {
+                        let _ = w.request_apply_confirmed(plan_id);
+                    }
+                });
+
+                let wk_rb = Rc::downgrade(&self.tuner_worker);
+                let on_confirm_rollback: Rc<dyn Fn(String)> = Rc::new(move |tx_id| {
+                    if let Some(w) = wk_rb.upgrade() {
+                        let _ = w.request_rollback_confirmed(tx_id);
+                    }
+                });
+
+                let wk_cap = Rc::downgrade(&self.tuner_worker);
+                let on_capture_baseline: Rc<dyn Fn()> = Rc::new(move || {
+                    if let Some(w) = wk_cap.upgrade() {
+                        let _ = w.request_capture_baseline();
+                    }
+                });
+
+                let wk_cmp = Rc::downgrade(&self.tuner_worker);
+                let on_compare_benchmark: Rc<dyn Fn(banyux_tuner::benchmark::BenchmarkSnapshot)> =
+                    Rc::new(move |base| {
+                        if let Some(w) = wk_cmp.upgrade() {
+                            let _ = w.request_compare_benchmark(base);
+                        }
+                    });
+
+                let tuner_page = SystemTunerPage::new(TunerPageCallbacks {
+                    on_refresh,
+                    on_request_plan,
+                    on_confirm_apply,
+                    on_confirm_rollback,
+                    on_capture_baseline,
+                    on_compare_benchmark,
+                });
+                slot_box.append(tuner_page.widget());
+                *self.system_tuner.borrow_mut() = Some(tuner_page);
+            }
             PageId::Settings => {
                 let cfg_path_display = self
                     .config_dir_override
@@ -831,12 +903,14 @@ pub struct BanyuxShell {
     startup_worker: Rc<StartupWorker>,
     system_care_worker: Rc<SystemCareWorker>,
     backup_recovery_worker: Rc<BackupRecoveryWorker>,
+    tuner_worker: Rc<SystemTunerWorker>,
     net_ctrl: Rc<RefCell<NetControlState>>,
     storage_analyzer_slot: Rc<RefCell<Option<StorageAnalyzerPage>>>,
     network_monitor_slot: Rc<RefCell<Option<NetworkMonitorPage>>>,
     startup_manager_slot: Rc<RefCell<Option<StartupManagerPage>>>,
     system_care_slot: Rc<RefCell<Option<SystemCarePage>>>,
     backup_recovery_slot: Rc<RefCell<Option<BackupRecoveryPage>>>,
+    system_tuner_slot: Rc<RefCell<Option<SystemTunerPage>>>,
     settings_slot: Rc<RefCell<Option<SettingsPage>>>,
 }
 
@@ -908,6 +982,7 @@ impl BanyuxShell {
         let system_care_slot: Rc<RefCell<Option<SystemCarePage>>> = Rc::new(RefCell::new(None));
         let backup_recovery_slot: Rc<RefCell<Option<BackupRecoveryPage>>> =
             Rc::new(RefCell::new(None));
+        let system_tuner_slot: Rc<RefCell<Option<SystemTunerPage>>> = Rc::new(RefCell::new(None));
         let settings_slot: Rc<RefCell<Option<SettingsPage>>> = Rc::new(RefCell::new(None));
         let net_ctrl = Rc::new(RefCell::new(NetControlState {
             live_enabled: true,
@@ -1012,6 +1087,18 @@ impl BanyuxShell {
             br_rx,
         );
 
+        // Non-blocking System Tuner worker marshaling analysis, plans, transactions, and benchmarks onto GTK main thread
+        let tuner_for_worker = Rc::downgrade(&system_tuner_slot);
+        let (tu_tx, tu_rx) = std::sync::mpsc::channel::<TunerWorkerEvent>();
+        let tu_rx = Rc::new(RefCell::new(tu_rx));
+
+        let tuner_worker = Rc::new(SystemTunerWorker::new(move |event| {
+            let _ = tu_tx.send(event);
+            glib::MainContext::default().invoke(dispatch_pending_worker_snapshots);
+        }));
+
+        let tu_drain_id = register_tuner_receiver(tuner_for_worker, tu_rx);
+
         let collector_dash_manual = collector.clone();
         let dash_manual = Rc::downgrade(&dashboard_slot);
         let cfg_dash_manual = Rc::downgrade(&config_rc);
@@ -1059,6 +1146,7 @@ impl BanyuxShell {
             startup_worker: startup_worker.clone(),
             system_care_worker: system_care_worker.clone(),
             backup_recovery_worker: backup_recovery_worker.clone(),
+            tuner_worker: tuner_worker.clone(),
             net_ctrl: net_ctrl.clone(),
             timers_weak: Rc::downgrade(&timers),
             stack_weak: stack.downgrade(),
@@ -1070,6 +1158,7 @@ impl BanyuxShell {
             startup_manager: startup_manager_slot.clone(),
             system_care: system_care_slot.clone(),
             backup_recovery: backup_recovery_slot.clone(),
+            system_tuner: system_tuner_slot.clone(),
             settings: settings_slot.clone(),
             containers,
             built,
@@ -1109,6 +1198,8 @@ impl BanyuxShell {
         let sm_for_notify = startup_manager_slot.clone();
         let sc_for_notify = system_care_slot.clone();
         let br_for_notify = backup_recovery_slot.clone();
+        let tuner_worker_for_notify = tuner_worker.clone();
+        let tuner_for_notify = system_tuner_slot.clone();
         let init_dashboard_interval = clean_cfg.refresh.dashboard_secs.max(1);
 
         stack.connect_visible_child_name_notify(move |stk| {
@@ -1119,6 +1210,7 @@ impl BanyuxShell {
                 &sm_drain_id,
                 &sc_drain_id,
                 &br_drain_id,
+                &tu_drain_id,
                 &theme_guard,
             );
             let Some(timers_rc) = timers_weak.upgrade() else {
@@ -1260,6 +1352,17 @@ impl BanyuxShell {
                         }
                     }
                 }
+                PageId::SystemTuner if !tuner_worker_for_notify.is_busy() => {
+                    // Strictly on-demand asynchronous inspection (0 periodic timers, 0 daemons)
+                    if let Some(p) = tuner_for_notify.borrow().as_ref() {
+                        p.set_refreshing(true);
+                    }
+                    if !tuner_worker_for_notify.request_refresh() {
+                        if let Some(p) = tuner_for_notify.borrow().as_ref() {
+                            p.set_refreshing(false);
+                        }
+                    }
+                }
                 _ => {}
             }
         });
@@ -1288,12 +1391,14 @@ impl BanyuxShell {
             startup_worker,
             system_care_worker,
             backup_recovery_worker,
+            tuner_worker,
             net_ctrl,
             storage_analyzer_slot,
             network_monitor_slot,
             startup_manager_slot,
             system_care_slot,
             backup_recovery_slot,
+            system_tuner_slot,
             settings_slot,
         }
     }
@@ -1356,6 +1461,14 @@ impl BanyuxShell {
 
     pub fn backup_recovery_page(&self) -> Option<BackupRecoveryPage> {
         self.backup_recovery_slot.borrow().clone()
+    }
+
+    pub fn system_tuner_page(&self) -> Option<SystemTunerPage> {
+        self.system_tuner_slot.borrow().clone()
+    }
+
+    pub fn set_tuner_paths_for_test(&self, custom: banyux_tuner::paths::TunerPaths) {
+        self.tuner_worker.set_paths(custom);
     }
 
     pub fn request_system_care_scan_once(&self) {
@@ -1485,12 +1598,16 @@ impl BanyuxShell {
         if let Some(p) = self.backup_recovery_slot.borrow().as_ref() {
             p.cancel_open_dialogs();
         }
+        if let Some(p) = self.system_tuner_slot.borrow().as_ref() {
+            p.cancel_open_dialogs();
+        }
         self.proc_worker.deactivate_and_reset();
         self.storage_worker.clear_active_scan();
         self.net_worker.deactivate_and_reset();
         self.startup_worker.shutdown();
         self.system_care_worker.shutdown();
         self.backup_recovery_worker.shutdown();
+        self.tuner_worker.shutdown();
     }
 
     pub fn debug_weak_stack(&self) -> glib::WeakRef<gtk4::Stack> {
@@ -1899,6 +2016,42 @@ fn register_backup_recovery_receiver(
 
                 if let Some(res) = latest_rst_prev {
                     page.apply_restore_preview_result(res.map(|opt| opt.map(|b| *b)));
+                }
+            }),
+        );
+    });
+
+    DrainGuard(id)
+}
+
+fn register_tuner_receiver(
+    tuner_weak: Weak<RefCell<Option<SystemTunerPage>>>,
+    rx: Rc<RefCell<std::sync::mpsc::Receiver<TunerWorkerEvent>>>,
+) -> DrainGuard {
+    let id = next_drain_handler_id();
+
+    DRAIN_HANDLERS.with(|map| {
+        map.borrow_mut().insert(
+            id,
+            Rc::new(move || {
+                let mut events = Vec::new();
+                {
+                    let rx_guard = rx.borrow();
+                    while let Ok(ev) = rx_guard.try_recv() {
+                        events.push(ev);
+                    }
+                }
+                if events.is_empty() {
+                    return;
+                }
+                let Some(tu_rc) = tuner_weak.upgrade() else {
+                    return;
+                };
+                let Some(page) = tu_rc.borrow().as_ref().cloned() else {
+                    return;
+                };
+                for ev in events {
+                    page.handle_worker_event(ev);
                 }
             }),
         );

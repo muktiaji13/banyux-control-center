@@ -14,6 +14,7 @@ pub mod startup;
 pub mod storage;
 pub mod storage_scan;
 pub mod system_care;
+pub mod tuner_worker;
 
 use crate::config::HealthThresholds;
 use advisories::{

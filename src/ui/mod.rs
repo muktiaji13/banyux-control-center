@@ -20,11 +20,12 @@ pub enum PageId {
     StartupManager,
     SystemCare,
     BackupRecovery,
+    SystemTuner,
     Settings,
 }
 
 impl PageId {
-    pub const CORE_MODULES: [PageId; 8] = [
+    pub const CORE_MODULES: [PageId; 9] = [
         PageId::Dashboard,
         PageId::DeviceHealth,
         PageId::TaskManager,
@@ -33,9 +34,10 @@ impl PageId {
         PageId::StartupManager,
         PageId::SystemCare,
         PageId::BackupRecovery,
+        PageId::SystemTuner,
     ];
 
-    pub const ALL_NAV: [PageId; 9] = [
+    pub const ALL_NAV: [PageId; 10] = [
         PageId::Dashboard,
         PageId::DeviceHealth,
         PageId::TaskManager,
@@ -44,6 +46,7 @@ impl PageId {
         PageId::StartupManager,
         PageId::SystemCare,
         PageId::BackupRecovery,
+        PageId::SystemTuner,
         PageId::Settings,
     ];
 
@@ -57,6 +60,7 @@ impl PageId {
             Self::StartupManager => "startup-manager",
             Self::SystemCare => "system-care",
             Self::BackupRecovery => "backup-recovery",
+            Self::SystemTuner => "system-tuner",
             Self::Settings => "settings",
         }
     }
@@ -75,6 +79,7 @@ impl PageId {
             Self::StartupManager => "Startup Manager",
             Self::SystemCare => "System Care",
             Self::BackupRecovery => "Backup & Recovery",
+            Self::SystemTuner => "System Tuner",
             Self::Settings => "Settings",
         }
     }
@@ -89,6 +94,7 @@ impl PageId {
             Self::StartupManager => IconName::RocketLaunch,
             Self::SystemCare => IconName::Build,
             Self::BackupRecovery => IconName::Backup,
+            Self::SystemTuner => IconName::DeveloperBoard,
             Self::Settings => IconName::Settings,
         }
     }
@@ -111,11 +117,11 @@ mod tests {
     use crate::ui::icons::{render_svg_markup, IconName, IconTone};
 
     #[test]
-    fn page_ids_preserve_eight_core_modules_plus_separate_settings_route() {
-        assert_eq!(PageId::CORE_MODULES.len(), 8);
+    fn page_ids_preserve_core_modules_plus_separate_settings_route() {
+        assert_eq!(PageId::CORE_MODULES.len(), 9);
         assert!(PageId::CORE_MODULES.iter().all(|p| p.is_core_module()));
-        assert_eq!(PageId::ALL_NAV.len(), 9);
-        assert_eq!(PageId::ALL_NAV[8], PageId::Settings);
+        assert_eq!(PageId::ALL_NAV.len(), 10);
+        assert_eq!(PageId::ALL_NAV[9], PageId::Settings);
         assert!(!PageId::Settings.is_core_module());
 
         for page in PageId::ALL_NAV {
@@ -152,8 +158,7 @@ mod tests {
                 None,
                 Some(true)
             ),
-            ResolvedTheme::Dark,
-            "M4: non-GNOME desktop dark hint from GtkSettings/portal is honored when schema keys are default"
+            ResolvedTheme::Dark
         );
         assert_eq!(
             resolve_theme_from_system_values(Some("prefer-light"), Some("Yaru-dark"), None),
@@ -173,8 +178,7 @@ mod tests {
         );
         assert_eq!(
             resolve_theme_from_system_values(None, None, None),
-            ResolvedTheme::Dark,
-            "missing desktop schema defaults safely to BANYUX Dark"
+            ResolvedTheme::Dark
         );
 
         let dark_refresh = render_svg_markup_for_theme(

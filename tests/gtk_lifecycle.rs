@@ -53,8 +53,9 @@ fn main() {
     verify_stage8_1_selective_sources_ui_duplicates_overlaps_invalids_modals_and_720p_layout();
     verify_stage9_settings_persistence_live_intervals_themes_and_720p_layout();
     verify_dashboard_and_page_scoped_timers();
+    verify_system_tuner_page_async_workflow_profiles_preview_rollback_and_benchmark();
     verify_linux_desktop_identity_icons_and_launcher_metadata();
-    println!("gtk_lifecycle: all Stage 0–9 GTK4 UI, virtualization, settings, theme, and lifecycle checks ok");
+    println!("gtk_lifecycle: all Stage 0–9 + System Tuner GTK4 UI, virtualization, settings, theme, and lifecycle checks ok");
 }
 
 fn verify_stylesheet_and_icons() {
@@ -142,8 +143,9 @@ fn verify_sidebar_and_placeholders() {
     sidebar.set_active(PageId::Settings);
     sidebar.set_active(PageId::Dashboard);
 
-    assert_eq!(PageId::CORE_MODULES.len(), 8);
-    assert_eq!(PageId::ALL_NAV.len(), 9);
+    assert_eq!(PageId::CORE_MODULES.len(), 9);
+    assert_eq!(PageId::ALL_NAV.len(), 10);
+    assert!(PageId::CORE_MODULES.contains(&PageId::SystemTuner));
     assert!(!PageId::Settings.is_core_module());
 }
 
@@ -3141,4 +3143,141 @@ fn verify_linux_desktop_identity_icons_and_launcher_metadata() {
         "Default GTK4 Window icon_name must be org.banyux.ControlCenter for child modals"
     );
     win.close();
+}
+
+fn verify_system_tuner_page_async_workflow_profiles_preview_rollback_and_benchmark() {
+    use std::fs;
+
+    let sb = std::env::temp_dir().join(format!("banyux_gtk_tuner_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sb);
+    let write_rel = |rel: &str, content: &str| {
+        let p = sb.join(rel);
+        if let Some(par) = p.parent() {
+            fs::create_dir_all(par).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    };
+
+    write_rel(
+        "etc/os-release",
+        "PRETTY_NAME=\"BANYUX OS 24.04 LTS\"\nID=banyux\nID_LIKE=\"ubuntu debian\"\n",
+    );
+    write_rel("proc/cpuinfo", "processor\t: 0\nmodel name\t: Intel Celeron N4020\n\nprocessor\t: 1\nmodel name\t: Intel Celeron N4020\n");
+    write_rel("proc/stat", "cpu  1200 0 300 9500 20 0 0 0 0 0\n");
+    write_rel("proc/loadavg", "0.35 0.25 0.20 1/180 999\n");
+    write_rel("proc/meminfo", "MemTotal: 8000000 kB\nMemFree: 900000 kB\nMemAvailable: 4100000 kB\nSwapTotal: 2097152 kB\nSwapFree: 2000000 kB\n");
+    write_rel("proc/sys/vm/swappiness", "60\n");
+    write_rel("proc/sys/vm/vfs_cache_pressure", "100\n");
+    write_rel("sys/block/zram0/disksize", "2147483648\n");
+    write_rel("sys/block/zram0/comp_algorithm", "[zstd]\n");
+    write_rel(
+        "sys/devices/system/cpu/cpufreq/policy0/scaling_driver",
+        "intel_cpufreq\n",
+    );
+    write_rel(
+        "sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
+        "powersave\n",
+    );
+    write_rel(
+        "sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors",
+        "powersave performance schedutil\n",
+    );
+    write_rel("sys/class/power_supply/AC0/type", "Mains\n");
+    write_rel("sys/class/power_supply/AC0/online", "1\n");
+
+    let custom_paths = banyux_tuner::paths::TunerPaths::from_sysroot(&sb);
+    let shell = BanyuxShell::new(AppConfig::default());
+    shell.set_tuner_paths_for_test(custom_paths);
+    shell.navigate_to(PageId::SystemTuner);
+    assert_eq!(shell.active_page(), PageId::SystemTuner);
+    assert_eq!(
+        shell.active_timer_count(),
+        0,
+        "System Tuner must be strictly on-demand with 0 periodic polling timers"
+    );
+
+    let ctx = glib::MainContext::default();
+    let page = shell
+        .system_tuner_page()
+        .expect("SystemTunerPage built lazily");
+
+    // Wait for initial asynchronous off-thread analysis snapshot
+    let wait_deadline = Instant::now() + Duration::from_secs(4);
+    while !page.has_snapshot_for_test() && Instant::now() < wait_deadline {
+        let _ = ctx.iteration(false);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        page.has_snapshot_for_test(),
+        "Expected async System Tuner snapshot to arrive"
+    );
+    assert!(page.diagnostic_count_for_test() >= 1);
+
+    // Request dry-run plan for 'low-memory' profile asynchronously
+    page.request_plan_for_test("low-memory");
+    let plan_deadline = Instant::now() + Duration::from_secs(4);
+    while page.pending_plan_id_for_test().is_none() && Instant::now() < plan_deadline {
+        let _ = ctx.iteration(false);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let plan_id = page.pending_plan_id_for_test().expect("pending plan id");
+    assert!(!plan_id.is_empty());
+
+    // Confirm apply asynchronously -> swappiness in synthetic sysroot becomes 90 and history has 1 tx
+    page.confirm_apply_pending_plan_for_test();
+    let tx_deadline = Instant::now() + Duration::from_secs(4);
+    while page.transaction_count_for_test() == 0 && Instant::now() < tx_deadline {
+        let _ = ctx.iteration(false);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(page.transaction_count_for_test(), 1);
+    assert_eq!(
+        fs::read_to_string(sb.join("proc/sys/vm/swappiness"))
+            .unwrap()
+            .trim(),
+        "90"
+    );
+
+    // Capture baseline & run benchmark comparison asynchronously
+    page.capture_baseline_for_test();
+    let bench_deadline = Instant::now() + Duration::from_secs(4);
+    while !page.has_baseline_for_test() && Instant::now() < bench_deadline {
+        let _ = ctx.iteration(false);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(page.has_baseline_for_test());
+
+    page.compare_benchmark_for_test();
+    let cmp_deadline = Instant::now() + Duration::from_secs(4);
+    while !page.has_benchmark_comparison_for_test() && Instant::now() < cmp_deadline {
+        let _ = ctx.iteration(false);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(page.has_benchmark_comparison_for_test());
+
+    // Roll back the applied transaction asynchronously -> swappiness restored to 60!
+    let latest_tx_id = page.latest_tx_id_for_test().expect("latest tx_id");
+    page.confirm_rollback_tx_for_test(&latest_tx_id);
+    let rb_deadline = Instant::now() + Duration::from_secs(4);
+    while fs::read_to_string(sb.join("proc/sys/vm/swappiness"))
+        .unwrap()
+        .trim()
+        != "60"
+        && Instant::now() < rb_deadline
+    {
+        let _ = ctx.iteration(false);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        fs::read_to_string(sb.join("proc/sys/vm/swappiness"))
+            .unwrap()
+            .trim(),
+        "60"
+    );
+
+    shell.shutdown();
+    drop(page);
+    drop(shell);
+    while ctx.iteration(false) {}
+    let _ = fs::remove_dir_all(&sb);
 }

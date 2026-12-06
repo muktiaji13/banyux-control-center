@@ -12,6 +12,7 @@ authors = ["Mukutist <banyux-dev@mukutist.my.id>"]
 gtk4 = { version = "0.9", features = ["v4_10"] }
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 libc = "0.2"
+banyux-tuner = { path = "crates/banyux-tuner" }
 
 [[test]]
 name = "gtk_lifecycle"
