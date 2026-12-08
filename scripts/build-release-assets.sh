@@ -142,12 +142,14 @@ esac
 
 DEB_FILENAME="banyux-control-center_${VERSION}_${ARCH_LABEL}.deb"
 TAR_FILENAME="banyux-control-center-linux-${ARCH_LABEL}.tar.gz"
+INSTALL_SH_FILENAME="install.sh"
 INSTALL_FILENAME="INSTALL.md"
 SUMS_FILENAME="SHA256SUMS"
 
 rm -f \
     "${OUT_DIR}/${DEB_FILENAME}" \
     "${OUT_DIR}/${TAR_FILENAME}" \
+    "${OUT_DIR}/${INSTALL_SH_FILENAME}" \
     "${OUT_DIR}/${INSTALL_FILENAME}" \
     "${OUT_DIR}/${SUMS_FILENAME}"
 
@@ -229,17 +231,76 @@ GZIP=-n tar --format=gnu --owner=root:0 --group=root:0 --sort=name \
     -C "${WORK_DIR}" -czf "${OUT_DIR}/${TAR_FILENAME}" "${BUNDLE_DIR_NAME}"
 chmod 0644 "${OUT_DIR}/${TAR_FILENAME}"
 
-# 3. Copy standalone INSTALL.md release asset
+# 3. Copy standalone INSTALL.md & generate standalone hybrid install.sh release assets
 install -m 0644 "${RELEASE_INSTALL_MD}" "${OUT_DIR}/${INSTALL_FILENAME}"
+
+cat > "${OUT_DIR}/${INSTALL_SH_FILENAME}" <<EOF
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Standalone & Local Hybrid Installer for BANYUX Control Center v${VERSION}
+set -euo pipefail
+umask 022
+
+SELF_DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "\${SELF_DIR}/scripts/install.sh" && ( -f "\${SELF_DIR}/banyux-control-center" || -d "\${SELF_DIR}/target/release" ) ]]; then
+  exec bash "\${SELF_DIR}/scripts/install.sh" "\$@"
+fi
+
+REPO_SLUG="muktiaji13/banyux-control-center"
+VER="${VERSION}"
+TAG="v\${VER}"
+DEB_NAME="banyux-control-center_\${VER}_${ARCH_LABEL}.deb"
+TAR_NAME="banyux-control-center-linux-${ARCH_LABEL}.tar.gz"
+BASE_URL="https://github.com/\${REPO_SLUG}/releases/download/\${TAG}"
+
+fetch_file() {
+  local url="\$1" dst="\$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 3 -o "\${dst}" "\${url}"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -O "\${dst}" "\${url}"
+  else
+    echo "Error: curl or wget is required to download release assets." >&2
+    exit 1
+  fi
+}
+
+WORK_TMP="\$(mktemp -d "\${TMPDIR:-/tmp}/banyux-cc-install.XXXXXX")"
+trap 'rm -rf "\${WORK_TMP}"' EXIT
+
+fetch_file "\${BASE_URL}/SHA256SUMS" "\${WORK_TMP}/SHA256SUMS"
+
+if [[ \$# -eq 0 && "\${EUID:-\$(id -u)}" -eq 0 ]] && command -v apt-get >/dev/null 2>&1; then
+  if [[ -f "\${SELF_DIR}/\${DEB_NAME}" ]]; then
+    cp "\${SELF_DIR}/\${DEB_NAME}" "\${WORK_TMP}/\${DEB_NAME}"
+  else
+    fetch_file "\${BASE_URL}/\${DEB_NAME}" "\${WORK_TMP}/\${DEB_NAME}"
+  fi
+  (cd "\${WORK_TMP}" && grep "  \${DEB_NAME}\$" SHA256SUMS | sha256sum -c -)
+  apt-get update -y || true
+  apt-get install -y "\${WORK_TMP}/\${DEB_NAME}"
+  exit 0
+fi
+
+if [[ -f "\${SELF_DIR}/\${TAR_NAME}" ]]; then
+  cp "\${SELF_DIR}/\${TAR_NAME}" "\${WORK_TMP}/\${TAR_NAME}"
+else
+  fetch_file "\${BASE_URL}/\${TAR_NAME}" "\${WORK_TMP}/\${TAR_NAME}"
+fi
+(cd "\${WORK_TMP}" && grep "  \${TAR_NAME}\$" SHA256SUMS | sha256sum -c -)
+tar -xzf "\${WORK_TMP}/\${TAR_NAME}" -C "\${WORK_TMP}"
+exec bash "\${WORK_TMP}/${BUNDLE_DIR_NAME}/install.sh" "\$@"
+EOF
+chmod 0755 "${OUT_DIR}/${INSTALL_SH_FILENAME}"
 
 # 4. Generate and self-verify SHA256SUMS (bare filenames only)
 info "Generating and verifying ${SUMS_FILENAME}..."
 (
     cd "${OUT_DIR}"
-    sha256sum "${DEB_FILENAME}" "${TAR_FILENAME}" "${INSTALL_FILENAME}" > "${SUMS_FILENAME}"
+    sha256sum "${DEB_FILENAME}" "${TAR_FILENAME}" "${INSTALL_SH_FILENAME}" "${INSTALL_FILENAME}" > "${SUMS_FILENAME}"
     chmod 0644 "${SUMS_FILENAME}"
     sha256sum -c "${SUMS_FILENAME}"
 )
 
 info "All release assets prepared in ${OUT_DIR}:"
-ls -lh "${OUT_DIR}/${DEB_FILENAME}" "${OUT_DIR}/${TAR_FILENAME}" "${OUT_DIR}/${INSTALL_FILENAME}" "${OUT_DIR}/${SUMS_FILENAME}"
+ls -lh "${OUT_DIR}/${DEB_FILENAME}" "${OUT_DIR}/${TAR_FILENAME}" "${OUT_DIR}/${INSTALL_SH_FILENAME}" "${OUT_DIR}/${INSTALL_FILENAME}" "${OUT_DIR}/${SUMS_FILENAME}"

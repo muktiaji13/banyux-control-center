@@ -1,8 +1,86 @@
-# BANYUX Control Center
+# BANYUX Control Center (`org.banyux.ControlCenter`)
 
-**BANYUX Control Center** (`org.banyux.ControlCenter`) is the native GTK4 desktop system-management utility for **BANYUX OS**, an Ubuntu-based Linux distribution developed by **Mukutist**.
+**BANYUX Control Center** (`org.banyux.ControlCenter` `v0.2.1`, termasuk **BANYUX System Tuner** `banyux-tuner`) is the native GTK4 desktop system-management utility for **BANYUX OS**, **Ubuntu/Debian**, **Arch Linux**, and mainstream Linux desktops developed by **Mukutist**.
 
 Engineered for entry-level and mainstream desktop/laptop hardware (such as Intel Celeron N4020 dual-core systems with 4–8 GB RAM and integrated graphics), it consolidates system monitoring and maintenance into a single native Rust + `gtk4-rs` binary with **zero permanent background daemons**, **zero automatic startup hooks**, and **zero polling on inactive pages**.
+
+---
+
+# ⚠️ REQUIREMENTS (WAJIB ADA SEBELUM PASANG!)
+
+> [!IMPORTANT]
+> **PASTIKAN PAKET & RUNTIME WAJIB DI BAWAH INI SUDAH TERPASANG DI LINUX KAMU:**
+
+| No | Komponen / Aplikasi | Status | Keterangan & Fungsi |
+| :-: | :--- | :---: | :--- |
+| **1** | **GTK 4 Runtime (`libgtk-4-1 >= 4.10` & `librsvg2-common`)** | **WAJIB** | Library grafis utama (`x86_64`, `glibc >= 2.34`, berjalan di X11 maupun Wayland) + SVG icon loader. |
+| **2** | **PolicyKit (`polkit` / `policykit-1` + Auth Agent)** | **WAJIB** *(untuk Apply System Tuner)* | Dipakai hanya saat kamu menekan tombol **Apply / Rollback** profil **BANYUX System Tuner** (`org.banyux.SystemTuner.policy`). Semua tab lain berjalan 100% user biasa tanpa `sudo`. |
+| **3** | **`xdg-desktop-portal-gtk` & `gsettings-desktop-schemas`** | **Disarankan** | Untuk dialog pilih file/folder native pada **Backup & Recovery** serta sinkronisasi tema *Dark / Light* sistem. |
+| **4** | **`desktop-file-utils` & `gtk-update-icon-cache`** | **Opsional** | Memperbarui menu aplikasi desktop & cache ikon `hicolor` secara instan saat instalasi. |
+
+### Perintah Pasang Paket Wajib per Distro:
+
+- **Ubuntu 24.04 / BANYUX OS / Debian 13+ / Linux Mint 22** *(otomatis ditarik jika pasang lewat `.deb`!)*:
+  ```bash
+  sudo apt update
+  sudo apt install -y libgtk-4-1 librsvg2-common policykit-1 desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
+  ```
+- **Arch Linux**:
+  ```bash
+  sudo pacman -Sy --needed gtk4 librsvg polkit desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
+  ```
+- **Fedora Workstation (38+)**:
+  ```bash
+  sudo dnf install -y gtk4 librsvg2 polkit desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
+  ```
+
+---
+
+# 📦 TUTORIAL PASANG & CARA PAKAI
+
+Unduh file rilis dari halaman **[GitHub Releases](https://github.com/muktiaji13/banyux-control-center/releases/latest)**:
+- **`banyux-control-center_0.2.1_amd64.deb`** -> Ubuntu 24.04 / BANYUX OS / Debian 13+ / Linux Mint 22
+- **`install.sh`** atau **`banyux-control-center-linux-amd64.tar.gz`** -> Arch Linux / Fedora / semua distro `x86_64`
+
+### 1. Cara Pasang
+
+- **Cara A: Pakai File `.deb` (Ubuntu / BANYUX OS / Debian / Mint — Direkomendasikan)**
+  ```bash
+  sudo apt update
+  sudo apt install -y ./banyux-control-center_0.2.1_amd64.deb
+  ```
+
+- **Cara B: Pakai Script `install.sh` Otomatis (Arch Linux / Ubuntu / Semua Distro)**
+  ```bash
+  curl -fsSLO https://github.com/muktiaji13/banyux-control-center/releases/latest/download/install.sh
+  chmod +x install.sh
+  sudo ./install.sh
+  ```
+
+- **Cara C: Pakai Bundle `.tar.gz` Portable (System-wide `/usr` atau Tanpa Root `~/.local`)**
+  ```bash
+  tar -xzf banyux-control-center-linux-amd64.tar.gz
+  cd banyux-control-center-0.2.1-linux-amd64
+  sudo ./install.sh          # Pasang ke /usr (termasuk Polkit helper System Tuner)
+  # atau tanpa sudo:
+  ./install.sh --user        # Pasang ke ~/.local
+  ```
+
+### 2. Cara Jalankan
+
+> [!WARNING]
+> **JANGAN jalankan `banyux-control-center` pakai `sudo`!** Aplikasi wajib dijalankan sebagai user desktop biasa.
+
+```bash
+# Buka GUI BANYUX Control Center (atau cari "BANYUX Control Center" di menu aplikasi):
+banyux-control-center
+
+# Atau cek diagnostik hardware & bottleneck lewat CLI System Tuner:
+banyux-tuner inspect
+banyux-tuner analyze
+```
+
+---
 
 ## Project Identity
 
@@ -60,7 +138,7 @@ sudo ./scripts/install.sh
 
 # Or build & install a native Ubuntu/Debian .deb package
 ./scripts/build-deb.sh
-sudo apt install -y ./target/debian/banyux-control-center_0.1.0_amd64.deb
+sudo apt install -y ./target/debian/banyux-control-center_0.2.1_amd64.deb
 ```
 
 Once installed, launch **BANYUX Control Center** directly from GNOME Application Search / Ubuntu's Application Menu, or run `banyux-control-center` as a standard desktop user (do **not** launch as `root`).

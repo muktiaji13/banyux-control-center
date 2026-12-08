@@ -86,7 +86,7 @@ jobs:
           GSK_RENDERER: cairo
           GTK_A11Y: none
           NO_AT_BRIDGE: "1"
-        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" cargo test --locked --test gtk_lifecycle
+        run: dbus-run-session -- xvfb-run -a -s "-noreset -screen 0 1280x800x24" cargo test --locked --test gtk_lifecycle
 
       - name: Build path-remapped optimized release binaries
         run: |
@@ -117,6 +117,7 @@ jobs:
           TAR_FILE="target/release-assets/banyux-control-center-linux-amd64.tar.gz"
           test -f "${DEB_FILE}"
           test -f "${TAR_FILE}"
+          test -x "target/release-assets/install.sh"
           test -f "target/release-assets/INSTALL.md"
           test -f "target/release-assets/SHA256SUMS"
 
@@ -141,6 +142,7 @@ jobs:
           path: |
             target/release-assets/banyux-control-center_${{ env.APP_VERSION }}_amd64.deb
             target/release-assets/banyux-control-center-linux-amd64.tar.gz
+            target/release-assets/install.sh
             target/release-assets/SHA256SUMS
             target/release-assets/INSTALL.md
           if-no-files-found: error
@@ -164,6 +166,7 @@ jobs:
 
       - name: Re-verify SHA256SUMS before publishing
         run: |
+          chmod +x dist-assets/install.sh
           ls -lh dist-assets/
           (cd dist-assets && sha256sum -c SHA256SUMS)
 
@@ -182,6 +185,7 @@ jobs:
             gh release upload "${TAG_NAME}" \
               dist-assets/*.deb \
               dist-assets/*.tar.gz \
+              dist-assets/install.sh \
               dist-assets/SHA256SUMS \
               dist-assets/INSTALL.md \
               --repo "${GITHUB_REPOSITORY}" \
@@ -190,6 +194,7 @@ jobs:
             gh release create "${TAG_NAME}" \
               dist-assets/*.deb \
               dist-assets/*.tar.gz \
+              dist-assets/install.sh \
               dist-assets/SHA256SUMS \
               dist-assets/INSTALL.md \
               --repo "${GITHUB_REPOSITORY}" \
@@ -201,6 +206,7 @@ jobs:
             gh release create "${TAG_NAME}" \
               dist-assets/*.deb \
               dist-assets/*.tar.gz \
+              dist-assets/install.sh \
               dist-assets/SHA256SUMS \
               dist-assets/INSTALL.md \
               --repo "${GITHUB_REPOSITORY}" \
