@@ -47,6 +47,9 @@ pub fn register_installed_icon_theme_paths() {
 }
 
 pub fn run() -> glib::ExitCode {
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
     ensure_application_identity();
     let app = gtk4::Application::builder().application_id(APP_ID).build();
 
@@ -58,6 +61,7 @@ pub fn run() -> glib::ExitCode {
         }
         let report = load_config();
         let win = build_application_window_with_report(app, report);
+        win.maximize();
         win.present();
     });
 
