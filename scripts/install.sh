@@ -31,7 +31,8 @@ Installs BANYUX Control Center (binary, hicolor icons, and desktop launcher).
 
 Options:
   --user               Install for current user under ~/.local (no sudo needed)
-  --prefix <DIR>       Install under explicit prefix (default: /usr when root)
+  --prefix <DIR>       Runtime/install prefix (default: /usr when root)
+  --destdir <DIR>      Stage files under <DIR>/<PREFIX> without baking <DIR> into .desktop
   --binary <PATH>      Use a specific prebuilt banyux-control-center binary
   --build              Force 'cargo build --release --locked' before installing
   --skip-dep-check     Skip runtime shared-library verification (staging only)
@@ -54,6 +55,7 @@ warn() {
 }
 
 PREFIX=""
+DESTDIR=""
 USER_MODE=0
 FORCE_BUILD=0
 SKIP_DEP_CHECK=0
@@ -73,6 +75,15 @@ while [[ $# -gt 0 ]]; do
             ;;
         --prefix=*)
             PREFIX="${1#*=}"
+            shift
+            ;;
+        --destdir)
+            [[ $# -ge 2 ]] || die "--destdir requires a directory argument."
+            DESTDIR="$2"
+            shift 2
+            ;;
+        --destdir=*)
+            DESTDIR="${1#*=}"
             shift
             ;;
         --binary)
@@ -134,6 +145,22 @@ case "/${PREFIX}/" in
 esac
 if [[ "${PREFIX}" == *$'\n'* || "${PREFIX}" == *$'\r'* || "${PREFIX}" == *'"'* || "${PREFIX}" == *'\'* || "${PREFIX}" == *'$'* || "${PREFIX}" == *'`'* ]]; then
     die "Refusing installation prefix '${PREFIX}' containing control characters or unsafe metacharacters."
+fi
+
+if [[ -n "${DESTDIR}" ]]; then
+    [[ "${DESTDIR}" == /* ]] || die "Staging --destdir '${DESTDIR}' must be an absolute path."
+    while [[ "${DESTDIR}" != "/" && "${DESTDIR}" == */ ]]; do
+        DESTDIR="${DESTDIR%/}"
+    done
+    [[ -n "${DESTDIR}" && "${DESTDIR}" != "/" ]] || die "Refusing to use bare '/' as --destdir."
+    case "/${DESTDIR}/" in
+        *"/../"*|*"/./"*)
+            die "Refusing --destdir '${DESTDIR}' containing '.' or '..' segments."
+            ;;
+    esac
+    if [[ "${DESTDIR}" == *$'\n'* || "${DESTDIR}" == *$'\r'* || "${DESTDIR}" == *'"'* || "${DESTDIR}" == *'\'* || "${DESTDIR}" == *'$'* || "${DESTDIR}" == *'`'* ]]; then
+        die "Refusing --destdir '${DESTDIR}' containing unsafe metacharacters."
+    fi
 fi
 
 # Locate icon and desktop assets inside repository/bundle
@@ -222,9 +249,10 @@ if [[ "${SKIP_DEP_CHECK}" -eq 0 ]]; then
     fi
 fi
 
-BIN_DIR="${PREFIX}/bin"
-APP_DIR="${PREFIX}/share/applications"
-ICON_BASE="${PREFIX}/share/icons/hicolor"
+STAGE_PREFIX="${DESTDIR}${PREFIX}"
+BIN_DIR="${STAGE_PREFIX}/bin"
+APP_DIR="${STAGE_PREFIX}/share/applications"
+ICON_BASE="${STAGE_PREFIX}/share/icons/hicolor"
 
 install_atomic() {
     local mode="$1"
@@ -271,14 +299,14 @@ if [[ "${USER_MODE}" -eq 0 ]]; then
         fi
     done
     if [[ -n "${TUNER_HELPER_SRC}" ]]; then
-        info "Installing System Tuner privileged helper to ${PREFIX}/libexec/banyux-tuner-helper..."
-        install_atomic 0755 "${TUNER_HELPER_SRC}" "${PREFIX}/libexec/banyux-tuner-helper"
+        info "Installing System Tuner privileged helper to ${STAGE_PREFIX}/libexec/banyux-tuner-helper..."
+        install_atomic 0755 "${TUNER_HELPER_SRC}" "${STAGE_PREFIX}/libexec/banyux-tuner-helper"
     fi
 
     POLICY_SRC="${REPO_ROOT}/packaging/polkit/org.banyux.SystemTuner.policy"
     if [[ -f "${POLICY_SRC}" ]]; then
-        info "Installing Polkit policy to ${PREFIX}/share/polkit-1/actions/org.banyux.SystemTuner.policy..."
-        install_atomic 0644 "${POLICY_SRC}" "${PREFIX}/share/polkit-1/actions/org.banyux.SystemTuner.policy"
+        info "Installing Polkit policy to ${STAGE_PREFIX}/share/polkit-1/actions/org.banyux.SystemTuner.policy..."
+        install_atomic 0644 "${POLICY_SRC}" "${STAGE_PREFIX}/share/polkit-1/actions/org.banyux.SystemTuner.policy"
     fi
 fi
 
@@ -301,8 +329,8 @@ if [[ -f "${LEGACY_DESKTOP}" && ! -L "${LEGACY_DESKTOP}" ]]; then
     fi
 fi
 
-# Render and validate canonical org.banyux.ControlCenter.desktop pointing to installed binary
-INSTALLED_BIN_PATH="${BIN_DIR}/${BIN_NAME}"
+# Render and validate canonical org.banyux.ControlCenter.desktop pointing to runtime binary
+INSTALLED_BIN_PATH="${PREFIX}/bin/${BIN_NAME}"
 DESKTOP_DST="${APP_DIR}/${APP_ID}.desktop"
 mkdir -p "${APP_DIR}"
 [[ ! -L "${DESKTOP_DST}" ]] || die "Refusing to overwrite symlinked desktop file '${DESKTOP_DST}'."

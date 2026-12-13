@@ -8,6 +8,14 @@ use banyux_control_center::app::{is_running_as_root, run};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("banyux-control-center {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
     // SAFETY: `geteuid` is an async-signal-safe POSIX syscall taking no arguments.
     let euid = unsafe { libc::geteuid() };
     if is_running_as_root(euid) {

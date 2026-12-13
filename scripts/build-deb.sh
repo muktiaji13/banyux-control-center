@@ -155,16 +155,21 @@ mkdir -p "${STAGE_DIR}"
 chmod 00755 "${STAGE_DIR}"
 
 bash "${SCRIPT_DIR}/install.sh" \
-    --prefix "${STAGE_DIR}/usr" \
+    --prefix /usr \
+    --destdir "${STAGE_DIR}" \
     --binary "${BINARY_SRC}" \
     --skip-dep-check \
     --no-cache-update
 
-# Defensively ensure zero generated desktop/icon cache files exist in package payload
+# Defensively ensure zero generated desktop/icon cache files or /tmp paths exist in package payload
 rm -f \
     "${STAGE_DIR}/usr/share/applications/mimeinfo.cache" \
     "${STAGE_DIR}/usr/share/applications/intent.cache" \
     "${STAGE_DIR}/usr/share/icons/hicolor/icon-theme.cache"
+
+if grep -rn '/tmp/' "${STAGE_DIR}/usr/share" 2>/dev/null; then
+    die "Refusing to package files containing staged '/tmp/' paths under usr/share."
+fi
 
 for staged_bin in \
     "${STAGE_DIR}/usr/bin/banyux-control-center" \

@@ -463,6 +463,8 @@ pub fn execute_helper_op(paths: &TunerPaths, op: &HelperOp) -> Result<(), TunerE
                 ));
             }
             let out = Command::new(&ppctl)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
                 .args(["set", profile.as_str()])
                 .output()
                 .map_err(|e| TunerError::HelperFailed(format!("powerprofilesctl failed: {e}")))?;
@@ -551,7 +553,7 @@ pub fn resolve_helper_binary() -> Result<PathBuf, TunerError> {
         if let Some(parent) = cur.parent() {
             let sibling = parent.join("banyux-tuner-helper");
             if let Ok(meta) = fs::symlink_metadata(&sibling) {
-                if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                if !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.uid() == 0 {
                     return Ok(sibling);
                 }
             }
