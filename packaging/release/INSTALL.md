@@ -1,6 +1,6 @@
-# BANYUX Control Center v0.2.1: End-User Installation Guide
+# BANYUX Control Center v0.2.2: End-User Installation Guide
 
-This guide covers installing, verifying, launching, and uninstalling prebuilt **BANYUX Control Center** (`org.banyux.ControlCenter` v0.2.1, including **BANYUX System Tuner** `banyux-tuner`) release packages on `x86_64` (`amd64`) Linux systems, without needing a Rust compiler or source checkout.
+This guide covers installing, verifying, launching, and uninstalling prebuilt **BANYUX Control Center** (`org.banyux.ControlCenter` v0.2.2, including **BANYUX System Tuner** `banyux-tuner`) release packages on `x86_64` (`amd64`) Linux systems, without needing a Rust compiler or source checkout.
 
 > **Important:** Always run `banyux-control-center` as your **normal desktop user** (never via `sudo` or as `root`). Only system-wide installation and removal commands use `sudo`.
 
@@ -32,7 +32,7 @@ Choose **Option A** (Debian/Ubuntu `.deb` package), **Option B** (standalone `in
 
 ```bash
 sudo apt update
-sudo apt install -y ./banyux-control-center_0.2.1_amd64.deb
+sudo apt install -y ./banyux-control-center_0.2.2_amd64.deb
 ```
 
 ### Option B: Standalone `install.sh` Script (Arch Linux / Ubuntu / Fedora / Any `x86_64` Distro)
@@ -55,7 +55,7 @@ Use this archive on Fedora Workstation 38+, Arch Linux, openSUSE Tumbleweed, or 
 2. **Extract and run the installer:**
    ```bash
    tar -xzf banyux-control-center-linux-amd64.tar.gz
-   cd banyux-control-center-0.2.1-linux-amd64
+   cd banyux-control-center-0.2.2-linux-amd64
 
    # System-wide install into /usr (recommended):
    sudo ./install.sh
@@ -112,11 +112,11 @@ Uninstalling removes only application binaries, icons, Polkit policy, and the `.
   ```
 - **If installed system-wide (`/usr`) via `install.sh` / `.tar.gz`:**
   ```bash
-  cd banyux-control-center-0.2.1-linux-amd64
+  cd banyux-control-center-0.2.2-linux-amd64
   sudo ./uninstall.sh
   ```
 - **If installed per-user (`~/.local`) via `install.sh --user` / `.tar.gz`:**
   ```bash
-  cd banyux-control-center-0.2.1-linux-amd64
+  cd banyux-control-center-0.2.2-linux-amd64
   ./uninstall.sh --user
   ```

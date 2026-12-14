@@ -1,6 +1,6 @@
 # BANYUX Control Center (`org.banyux.ControlCenter`)
 
-**BANYUX Control Center** (`org.banyux.ControlCenter` `v0.2.1`, including **BANYUX System Tuner** `banyux-tuner`) is a native GTK4 system management app for **BANYUX OS**, **Ubuntu/Debian**, **Arch Linux**, and other mainstream Linux desktops developed by **Mukutist**.
+**BANYUX Control Center** (`org.banyux.ControlCenter` `v0.2.2`, including **BANYUX System Tuner** `banyux-tuner`) is a native GTK4 system management app for **BANYUX OS**, **Ubuntu/Debian**, **Arch Linux**, and other mainstream Linux desktops developed by **Mukutist**.
 
 Built for entry-level laptops and standard desktops (such as Intel Celeron N4020 dual-core systems with 4-8 GB RAM and integrated graphics), it packs system monitoring and maintenance into one Rust + `gtk4-rs` binary with **no permanent background daemons**, **no automatic startup hooks**, and **no polling on inactive pages**.
 
@@ -39,7 +39,7 @@ Built for entry-level laptops and standard desktops (such as Intel Celeron N4020
 # 📦 TUTORIAL PASANG & CARA PAKAI
 
 Download file rilis dari halaman **[GitHub Releases](https://github.com/muktiaji13/banyux-control-center/releases/latest)**:
-- **`banyux-control-center_0.2.1_amd64.deb`** -> Ubuntu 24.04 / BANYUX OS / Debian 13+ / Linux Mint 22
+- **`banyux-control-center_0.2.2_amd64.deb`** -> Ubuntu 24.04 / BANYUX OS / Debian 13+ / Linux Mint 22
 - **`install.sh`** atau **`banyux-control-center-linux-amd64.tar.gz`** -> Arch Linux / Fedora / semua distro `x86_64`
 
 ### 1. Cara Install
@@ -47,7 +47,7 @@ Download file rilis dari halaman **[GitHub Releases](https://github.com/muktiaji
 - **Cara A: Pakai File `.deb` (Ubuntu / BANYUX OS / Debian / Mint, Direkomendasikan)**
   ```bash
   sudo apt update
-  sudo apt install -y ./banyux-control-center_0.2.1_amd64.deb
+  sudo apt install -y ./banyux-control-center_0.2.2_amd64.deb
   ```
 
 - **Cara B: Pakai Script `install.sh` (Arch Linux / Ubuntu / Semua Distro)**
@@ -60,7 +60,7 @@ Download file rilis dari halaman **[GitHub Releases](https://github.com/muktiaji
 - **Cara C: Pakai Bundle `.tar.gz` Portable (System-wide `/usr` atau Tanpa Root `~/.local`)**
   ```bash
   tar -xzf banyux-control-center-linux-amd64.tar.gz
-  cd banyux-control-center-0.2.1-linux-amd64
+  cd banyux-control-center-0.2.2-linux-amd64
   sudo ./install.sh          # Pasang ke /usr (termasuk Polkit helper System Tuner)
   # atau tanpa sudo:
   ./install.sh --user        # Pasang ke ~/.local
@@ -138,7 +138,7 @@ sudo ./scripts/install.sh
 
 # Or build & install a native Ubuntu/Debian .deb package
 ./scripts/build-deb.sh
-sudo apt install -y ./target/debian/banyux-control-center_0.2.1_amd64.deb
+sudo apt install -y ./target/debian/banyux-control-center_0.2.2_amd64.deb
 ```
 
 Once installed, launch **BANYUX Control Center** directly from GNOME Application Search / Ubuntu's Application Menu, or run `banyux-control-center` as a standard desktop user (do **not** launch as `root`).
