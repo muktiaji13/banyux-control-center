@@ -262,6 +262,8 @@ impl TaskManagerPage {
         empty_box.append(&empty_label);
 
         let table_stack = gtk4::Stack::new();
+        table_stack.set_hhomogeneous(false);
+        table_stack.set_vhomogeneous(false);
         table_stack.set_hexpand(true);
         table_stack.set_vexpand(true);
         table_stack.add_named(&table_scroll, Some("list"));

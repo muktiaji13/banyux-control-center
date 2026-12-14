@@ -1165,8 +1165,9 @@ impl BanyuxShell {
         }));
 
         let scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .propagate_natural_width(false)
             .hexpand(true)
             .vexpand(true)
             .child(&stack)
@@ -2380,9 +2381,11 @@ pub fn build_application_window_with_report(
         .and_downcast::<gdk::Monitor>()
         .map(|m| {
             let g = m.geometry();
-            (g.width().clamp(960, 1280), g.height().clamp(600, 800))
+            (g.width().clamp(760, 1280), g.height().clamp(480, 800))
         })
         .unwrap_or((1280, 800));
+    let min_w = def_w.min(760);
+    let min_h = def_h.min(480);
 
     let window = gtk4::ApplicationWindow::builder()
         .application(app)
@@ -2390,11 +2393,29 @@ pub fn build_application_window_with_report(
         .icon_name(crate::config::APP_ID)
         .default_width(def_w)
         .default_height(def_h)
-        .width_request(960)
-        .height_request(600)
+        .width_request(min_w)
+        .height_request(min_h)
         .child(shell.widget())
         .build();
     window.add_css_class("banyux-window");
+
+    {
+        let win_fs = window.clone();
+        let key_ctrl = gtk4::EventControllerKey::new();
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::F11 {
+                if win_fs.is_fullscreen() {
+                    win_fs.unfullscreen();
+                } else {
+                    win_fs.fullscreen();
+                }
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        window.add_controller(key_ctrl);
+    }
 
     if std::env::var("BANYUX_NET_PAUSED").ok().as_deref() == Some("1") {
         shell.set_network_live_monitoring(false);

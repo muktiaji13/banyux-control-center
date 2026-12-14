@@ -419,6 +419,8 @@ impl StorageAnalyzerPage {
         dir_empty_box.append(&dir_empty_lbl);
 
         let dir_stack = gtk4::Stack::new();
+        dir_stack.set_hhomogeneous(false);
+        dir_stack.set_vhomogeneous(false);
         dir_stack.set_hexpand(true);
         dir_stack.set_vexpand(true);
         dir_stack.add_named(&dir_empty_box, Some("empty"));
@@ -492,6 +494,8 @@ impl StorageAnalyzerPage {
         file_empty_box.append(&file_empty_lbl);
 
         let file_stack = gtk4::Stack::new();
+        file_stack.set_hhomogeneous(false);
+        file_stack.set_vhomogeneous(false);
         file_stack.set_hexpand(true);
         file_stack.set_vexpand(true);
         file_stack.add_named(&file_empty_box, Some("empty"));
