@@ -1,4 +1,4 @@
-# BANYUX Control Center — Native Linux Installation, Application Launcher Integration & Branding Report
+# BANYUX Control Center: Native Linux Installation, Application Launcher Integration & Branding Report
 
 - **Date:** 2026-12-04
 - **Project:** BANYUX Control Center (`banyux-control-center` v0.1.0)
@@ -13,7 +13,7 @@
 
 ## 1. Installation Architecture
 
-To make **BANYUX Control Center** behave like a first-class installed Linux desktop application while preserving full host system visibility across all 8 core modules and the separate `Settings` page, a dual native installation architecture was implemented:
+To make **BANYUX Control Center** behave like a standard installed Linux desktop application while preserving full host system visibility across all 8 core modules and the separate `Settings` page, a dual native installation architecture was implemented:
 
 1. **Universal Native Installer & Uninstaller (`scripts/install.sh` & `scripts/uninstall.sh`):**
    - Installs directly into `/usr` (default under `sudo`), `~/.local` (`--user`), or any safe absolute prefix (`--prefix <DIR>`).
@@ -46,7 +46,7 @@ The user-provided official BANYUX brand emblem (`1024×1024` RGBA PNG featuring 
 1. **Alpha Noise Stripping & White-Matte Decontamination:**
    - Raw pixel analysis of the uploaded `1024×1024` source identified `22,232` faint background noise pixels (`0 < alpha <= 16`) around the emblem. Those noise pixels were zeroed cleanly, semi-transparent anti-aliased edge pixels were un-matted against white (`#FFFFFF`) to eliminate bright halos on Dark desktops, and the `727×621` emblem bounding box was centered on a square transparent canvas with a `6.5%` FreeDesktop optical margin.
 2. **Premultiplied-Alpha Raster Downsampling (`16×16` through `512×512`):**
-   - Each PNG size was downsampled in premultiplied RGBA space using Lanczos resampling (with crisp micro-sharpening at `16×16`–`32×32`), preserving clear legibility of the `"B"` silhouette, left triangle, diagonal cyan ribbon, and `>_` prompt even at `16×16` and `24×24` panel sizes.
+   - Each PNG size was downsampled in premultiplied RGBA space using Lanczos resampling (with crisp micro-sharpening at `16×16` to `32×32`), preserving clear legibility of the `"B"` silhouette, left triangle, diagonal cyan ribbon, and `>_` prompt even at `16×16` and `24×24` panel sizes.
 3. **Pure-Vector Master SVG Tracing (`99.52%` IoU):**
    - All 5 geometric components of the emblem were traced into clean SVG `<path>` geometry with matched royal-blue (`#0B77FA` → `#0242EB`) and sky-cyan (`#4CC6FB` → `#7BD4FD`) linear gradients (`2.6 KiB` total, verified against the cleaned raster master at `512×512` via `rsvg-convert` with `IoU = 0.99516`).
 4. **In-App Sidebar & Fallback Alignment:**
@@ -135,7 +135,7 @@ Because the automated verification environment runs without a live interactive G
 2. **GLib / GIO `GDesktopAppInfo` Menu & Search Engine Verification (`libgio-2.0.so.0`):**
    - `g_desktop_app_info_new("org.banyux.ControlCenter.desktop")` resolved cleanly from `XDG_DATA_HOME`.
    - `g_app_info_get_display_name` returned `"BANYUX Control Center"`; `g_app_info_should_show` returned `1` (`true`).
-   - `g_desktop_app_info_search` — the exact C API backing GNOME Shell's `Shell.AppSystem` search provider — matched `org.banyux.ControlCenter.desktop` across queries `"banyux"`, `"control"`, and `"backup"`.
+   - `g_desktop_app_info_search` (the exact C API backing GNOME Shell's `Shell.AppSystem` search provider) matched `org.banyux.ControlCenter.desktop` across queries `"banyux"`, `"control"`, and `"backup"`.
 3. **GTK4 Application Identity, `GtkIconTheme` & X11 `WM_CLASS` Verification (`Xvfb`):**
    - `glib::prgname()` == `"org.banyux.ControlCenter"`, `glib::application_name()` == `"BANYUX Control Center"`, `gtk4::Window::default_icon_name()` == `"org.banyux.ControlCenter"`, `window.icon_name()` == `"org.banyux.ControlCenter"`.
    - `gtk4::IconTheme::has_icon("org.banyux.ControlCenter")` returned `true` after loading the installed `hicolor` tree, and `lookup_icon` resolved non-empty paintables across sizes (`16`, `24`, `32`, `48`, `64`, `128`, `256`, `512`).
@@ -145,9 +145,9 @@ Because the automated verification environment runs without a live interactive G
 
 To complete visual confirmation inside a live interactive Ubuntu 24.04 LTS / GNOME Shell session after running `sudo ./scripts/install.sh` (or `sudo apt install ./target/debian/banyux-control-center_0.1.0-1_amd64.deb`):
 
-1. Press **Super** and type `banyux` — confirm **BANYUX Control Center** appears with the blue geometric BANYUX emblem.
-2. Open **Show Apps** (Ubuntu App Grid) — confirm a single **BANYUX Control Center** icon appears without duplicates.
-3. Click the launcher — confirm the window opens without a terminal or root prompt and the Ubuntu Dock / Alt-Tab switcher binds the running window to the BANYUX emblem icon.
+1. Press **Super** and type `banyux`, then confirm **BANYUX Control Center** appears with the blue geometric BANYUX emblem.
+2. Open **Show Apps** (Ubuntu App Grid) and confirm a single **BANYUX Control Center** icon appears without duplicates.
+3. Click the launcher and confirm the window opens without a terminal or root prompt and the Ubuntu Dock / Alt-Tab switcher binds the running window to the BANYUX emblem icon.
 
 ---
 
@@ -162,11 +162,11 @@ Every verification gate passed with exit code `0`:
 | Library Unit Tests | `cargo test --offline --lib` | **PASS** (`83 passed; 0 failed`) |
 | Binary Metadata & License Tests | `cargo test --offline --bins` | **PASS** (`3 passed; 0 failed`) |
 | Telemetry Integration Tests | `cargo test --offline --test telemetry_integration` | **PASS** (`4 passed; 0 failed`) |
-| GTK4 Lifecycle, Theme & Branding Tests | `xvfb-run -a cargo test --offline --test gtk_lifecycle` | **PASS** (All Stage 0–9 + desktop identity & `GtkIconTheme` checks ok) |
-| End-to-End Linux Installer Workflow (12 Steps + Edge Cases) | `cargo test --offline --test installer_workflow` | **PASS** (`1 passed; 0 failed` — covers install, binary `0755`, `.desktop`, 8 PNGs + SVG, `icon-theme.cache`, GIO search, idempotent reinstall, Xvfb `Exec=` launch + `WM_CLASS`, config preservation, uninstall, `--purge-config` backup preservation, missing-binary error, and space/`&` prefix quoting) |
+| GTK4 Lifecycle, Theme & Branding Tests | `xvfb-run -a cargo test --offline --test gtk_lifecycle` | **PASS** (All Stage 0-9 + desktop identity & `GtkIconTheme` checks ok) |
+| End-to-End Linux Installer Workflow (12 Steps + Edge Cases) | `cargo test --offline --test installer_workflow` | **PASS** (`1 passed; 0 failed`: covers install, binary `0755`, `.desktop`, 8 PNGs + SVG, `icon-theme.cache`, GIO search, idempotent reinstall, Xvfb `Exec=` launch + `WM_CLASS`, config preservation, uninstall, `--purge-config` backup preservation, missing-binary error, and space/`&` prefix quoting) |
 | Desktop Entry Validation | `desktop-file-validate resources/desktop/org.banyux.ControlCenter.desktop` & `packaging/debian/org.banyux.ControlCenter.desktop` | **PASS** (0 errors, 0 hints) |
 | Shell Script Syntax Check | `bash -n scripts/install.sh scripts/uninstall.sh scripts/build-deb.sh` | **PASS** |
-| Icon Asset Validation | Python `PIL` + `rsvg-convert` check across 8 PNG sizes (`16`–`512` RGBA) + 2 SVGs | **PASS** (`ALL 10 ICON ASSETS VALIDATED OK`) |
+| Icon Asset Validation | Python `PIL` + `rsvg-convert` check across 8 PNG sizes (`16` to `512` RGBA) + 2 SVGs | **PASS** (`ALL 10 ICON ASSETS VALIDATED OK`) |
 | Remapped Release Build & Leak Audit | `RUSTFLAGS="--remap-path-prefix=..." cargo build --offline --release --locked` + `strings` check | **PASS** (`3.3 MiB` ELF, **`0`** `/home/mukti` strings) |
 | Per-User `--user` Smoke Test | Isolated `HOME` `./scripts/install.sh --user` + `./scripts/uninstall.sh --user` | **PASS** |
 
@@ -213,7 +213,7 @@ sudo ./scripts/uninstall.sh --purge-config
 
 ## 10. Known Limitations
 
-1. **System Shared Libraries Required (`glibc >= 2.34`, `GTK4 >= 4.10`):** The binary dynamically links against native host GTK4 and glibc rather than statically bundling GUI/GPU drivers; older distributions with GTK 4.6–4.8 (Ubuntu 22.04 LTS, Debian 12) are not supported.
+1. **System Shared Libraries Required (`glibc >= 2.34`, `GTK4 >= 4.10`):** The binary dynamically links against native host GTK4 and glibc rather than statically bundling GUI/GPU drivers; older distributions with GTK 4.6-4.8 (Ubuntu 22.04 LTS, Debian 12) are not supported.
 2. **`.deb` Packaging Host Requirement:** `scripts/build-deb.sh` requires `dpkg-deb` (`dpkg-dev` on Ubuntu/Debian). On Fedora, Arch, or openSUSE hosts without `dpkg-deb`, `scripts/install.sh` and `scripts/uninstall.sh` provide full native installation and uninstallation directly.
 3. **First-Time `~/.local/share/applications` Creation:** On some GNOME sessions where `~/.local/share/applications` did not exist at login, `--user` installs may require logging out and back in once for GNOME Shell's directory monitor to attach; system-wide `/usr` installs (`sudo ./scripts/install.sh` or `.deb`) appear immediately.
 4. **Unprivileged User-Session Design:** The application intentionally refuses `root` execution (`EUID == 0`) and never runs background daemons or `pkexec` root helpers.
@@ -222,5 +222,5 @@ sudo ./scripts/uninstall.sh --purge-config
 
 ## 11. Latest Commit Hash
 
-- **Implementation Commit (`feat/stage-0-1-dashboard`):** `fbf7134` (`fbf7134f660ecd87f0c0b124a07e2ce105befb48`) — *"feat(linux-install): implement native Linux installer, launcher integration, and BANYUX icon suite"*
+- **Implementation Commit (`feat/stage-0-1-dashboard`):** `fbf7134` (`fbf7134f660ecd87f0c0b124a07e2ce105befb48`): *"feat(linux-install): implement native Linux installer, launcher integration, and BANYUX icon suite"*
 - **Branch Protection Confirmed:** `main` remains untouched at `2fcfd87`; no merge to `main` and no push to remote were performed.

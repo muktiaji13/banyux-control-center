@@ -4,7 +4,7 @@
 
 **Goal:** Implement the Stage 2 `Device Health` page with live CPU, RAM/Swap, Root Filesystem (`/`), System Information, and configurable Health Summary telemetry using in-place GTK4 updates and strict page-scoped timers on branch `feat/stage-0-1-dashboard`.
 
-**Architecture:** Extends existing Stage 0–1 collectors (`cpu`, `memory`, `storage`, `host`) and adds a pure, unit-tested health evaluator (`src/system/health.rs`) driven by `HealthThresholds` in `src/config.rs`. `BanyuxShell` reuses the single `DashboardCollector` instance and switches page-scoped GLib timers cleanly between `Dashboard` (`4s`), `Device Health` (`4s`), and idle placeholder pages (`0` timers).
+**Architecture:** Extends existing Stage 0-1 collectors (`cpu`, `memory`, `storage`, `host`) and adds a pure, unit-tested health evaluator (`src/system/health.rs`) driven by `HealthThresholds` in `src/config.rs`. `BanyuxShell` reuses the single `DashboardCollector` instance and switches page-scoped GLib timers cleanly between `Dashboard` (`4s`), `Device Health` (`4s`), and idle placeholder pages (`0` timers).
 
 **Tech Stack:** Rust (`edition = "2021"`, `rust-version = "1.75"`), `gtk4 = { version = "0.9", features = ["v4_10"] }`, `sysinfo = { version = "0.31", default-features = false, features = ["system"] }`, `libc = "0.2"`.
 
@@ -14,7 +14,7 @@
 
 - **Toolchain & Distro Floor:** Maintain `edition = "2021"`, `rust-version = "1.75"` (no `c"..."` literals or `1.82+` `is_none_or`), and `gtk4` `v4_10` compatibility for Ubuntu 24.04 LTS.
 - **Resource Discipline (Celeron N4020 / 8 GB RAM Target):** Zero `refresh_all()`, zero `refresh_processes()`, zero `/proc/[pid]` or full-filesystem scans, zero `rayon` / background threads, zero widget recreation on refresh, and immediate timer teardown on leaving `Device Health` or closing the window.
-- **Honest Hardware Semantics:** Missing CPU thermal sensor, unconfigured Swap (`0 B`), or unprivileged SMART status must display `Unavailable` in muted text without degrading overall health to `Critical` or `AttentionNeeded`. Never claim `"SMART Passed"` without real SMART reads.
+- **Explicit Hardware Semantics:** Missing CPU thermal sensor, unconfigured Swap (`0 B`), or unprivileged SMART status must display `Unavailable` in muted text without degrading overall health to `Critical` or `AttentionNeeded`. Never claim `"SMART Passed"` without real SMART reads.
 - **Stage Gate:** Implement Stage 2 only on `feat/stage-0-1-dashboard`. Do NOT start Stage 3 (`Task Manager`) and do NOT merge to `main`.
 
 ## Review Focus
@@ -46,7 +46,7 @@
 - [ ] **Step 1: Write failing unit tests in `config.rs`, `cpu.rs`, `memory.rs`, and `host.rs`**
 - [ ] **Step 2: Run `cargo test --offline --lib` and confirm RED failure**
 - [ ] **Step 3: Implement `HealthThresholds`, `parse_cpu_model_from_str` (`OnceLock`), `MemorySnapshot` RAM available + Swap, `HostSummary::cpu_arch`, and wire `advisories.rs` to `HealthThresholds::default()`**
-- [ ] **Step 4: Run `cargo test --offline` and verify all existing Stage 0–1 tests and new Task 1 tests pass**
+- [ ] **Step 4: Run `cargo test --offline` and verify all existing Stage 0-1 tests and new Task 1 tests pass**
 - [ ] **Step 5: Commit Task 1**
 
 ---

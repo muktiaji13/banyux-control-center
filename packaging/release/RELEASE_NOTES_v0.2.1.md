@@ -8,9 +8,9 @@ It runs strictly as a standard desktop user application with **zero background d
 
 ## What's New in v0.2.1
 
-- **Standalone `install.sh` Release Asset:** Download and run `install.sh` directly from GitHub Releases—it automatically fetches `SHA256SUMS`, cryptographically verifies the release artifact, and installs via `.deb` (`apt-get`) on Ubuntu 24.04 / BANYUX OS / Debian or via the portable `.tar.gz` bundle on Arch Linux, Fedora, and `--user` (`~/.local`) environments.
-- **Clear Top-of-README `# ⚠️ REQUIREMENTS` & `# 📦 TUTORIAL PASANG`:** Immediately highlights mandatory runtime dependencies (`GTK 4.10+`, `librsvg2-common`, `glibc >= 2.34`, and `Polkit` for System Tuner apply/rollback) and copy-paste installation commands per distro.
-- **CI Headless GTK4 Test Hardening:** Enforces `xvfb-run -s "-noreset ..."` in `.github/workflows/release.yml` so multi-window GTK4 lifecycle tests never race against X server resets.
+- **Standalone `install.sh` Release Asset:** Download and run `install.sh` directly from GitHub Releases. It fetches `SHA256SUMS`, verifies the release artifact hash, and installs via `.deb` (`apt-get`) on Ubuntu 24.04 / BANYUX OS / Debian or via the portable `.tar.gz` bundle on Arch Linux, Fedora, and `--user` (`~/.local`) environments.
+- **Clear Top-of-README `# ⚠️ REQUIREMENTS` & `# 📦 TUTORIAL PASANG`:** Lists required runtime dependencies (`GTK 4.10+`, `librsvg2-common`, `glibc >= 2.34`, and `Polkit` for System Tuner apply/rollback) alongside copy-paste install commands per distro.
+- **CI Headless GTK4 Test Hardening:** Enforces `xvfb-run -s "-noreset ..."` in `.github/workflows/release.yml` so multi-window GTK4 lifecycle tests do not race against X server resets.
 
 ---
 
@@ -44,14 +44,14 @@ sha256sum -c SHA256SUMS
 
 ## Quick Installation
 
-### Option 1 — Ubuntu 24.04 LTS / BANYUX OS / Linux Mint 22 / Debian 13+ (`.deb`)
+### Option 1: Ubuntu 24.04 LTS / BANYUX OS / Linux Mint 22 / Debian 13+ (`.deb`)
 
 ```bash
 sudo apt update
 sudo apt install -y ./banyux-control-center_0.2.1_amd64.deb
 ```
 
-### Option 2 — Automatic Script (`install.sh` — Arch Linux / Ubuntu / All Distros)
+### Option 2: Automatic Script (`install.sh`, Arch Linux / Ubuntu / All Distros)
 
 ```bash
 curl -fsSLO https://github.com/muktiaji13/banyux-control-center/releases/latest/download/install.sh
@@ -59,7 +59,7 @@ chmod +x install.sh
 sudo ./install.sh
 ```
 
-### Option 3 — Portable Tarball (`.tar.gz` — System-Wide `/usr` or Per-User `~/.local`)
+### Option 3: Portable Tarball (`.tar.gz`, System-Wide `/usr` or Per-User `~/.local`)
 
 ```bash
 tar -xzf banyux-control-center-linux-amd64.tar.gz

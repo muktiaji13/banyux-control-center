@@ -98,7 +98,7 @@
 - [ ] **Step 3: Implement atomic XDG override actions, rollback, protected user systemd checks, and `StartupWorker`**
 
 - [ ] **Step 4: Run `cargo test --offline` and `cargo clippy --offline --all-targets -- -D warnings` to verify GREEN**
-  Expected: PASS with zero warnings, then commit Tasks 1–2.
+  Expected: PASS with zero warnings, then commit Tasks 1-2.
 
 ---
 

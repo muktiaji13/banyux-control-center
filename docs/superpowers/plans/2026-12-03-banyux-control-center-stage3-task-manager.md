@@ -130,7 +130,7 @@
 - Modify: `src/ui/pages/task_manager.rs`
 
 **Interfaces:**
-- Consumes: `TaskManagerSnapshot`, `ProcessEntry`, `TaskManagerQuery`, `ProcessSortColumn`, `SortOrder`, `ProcessScope`, `query_processes`, `read_process_cmdline`, `check_termination_eligibility`, `terminate_process_sigterm`, `current_effective_uid` from Task 1–2.
+- Consumes: `TaskManagerSnapshot`, `ProcessEntry`, `TaskManagerQuery`, `ProcessSortColumn`, `SortOrder`, `ProcessScope`, `query_processes`, `read_process_cmdline`, `check_termination_eligibility`, `terminate_process_sigterm`, `current_effective_uid` from Tasks 1-2.
 - Produces in `src/ui/pages/task_manager.rs`:
   - `pub struct TaskManagerPage` with:
     - `pub fn new(on_manual_refresh: Rc<dyn Fn()>) -> Self`
@@ -179,7 +179,7 @@
 - Create: `docs/superpowers/reports/2026-12-03-banyux-control-center-stage3-completion-report.md`
 
 **Interfaces:**
-- Consumes: `ProcessCollector` (Task 1–2) and `TaskManagerPage` (Task 3).
+- Consumes: `ProcessCollector` (Tasks 1-2) and `TaskManagerPage` (Task 3).
 - Produces: Complete Stage 3 application integration in `BanyuxShell` (`PageId::TaskManager` active monitoring with `250ms` warmup + `config.refresh.task_manager_secs` `5s` timer, zero timers on placeholders/`Settings`, no duplicate timers on navigation back, zero `GtkStack` reference cycles).
 
 - [ ] **Step 1: Update `tests/gtk_lifecycle.rs` timer lifecycle expectations (RED)**

@@ -1,4 +1,4 @@
-# BANYUX System Tuner — Developer & Security Architecture Guide
+# BANYUX System Tuner: Developer & Security Architecture Guide
 
 ## 1. Crate & Workspace Layout
 

@@ -1,14 +1,14 @@
-# BANYUX Control Center v0.2.1 — End-User Installation Guide
+# BANYUX Control Center v0.2.1: End-User Installation Guide
 
-This guide covers installing, verifying, launching, and uninstalling prebuilt **BANYUX Control Center** (`org.banyux.ControlCenter` v0.2.1, including **BANYUX System Tuner** `banyux-tuner`) release packages on `x86_64` (`amd64`) Linux systems—no Rust compiler or source repository clone required.
+This guide covers installing, verifying, launching, and uninstalling prebuilt **BANYUX Control Center** (`org.banyux.ControlCenter` v0.2.1, including **BANYUX System Tuner** `banyux-tuner`) release packages on `x86_64` (`amd64`) Linux systems, without needing a Rust compiler or source checkout.
 
-> **Important:** Always run `banyux-control-center` as your **normal desktop user** (never via `sudo` or as `root`). Only system-wide installation/removal commands use `sudo`.
+> **Important:** Always run `banyux-control-center` as your **normal desktop user** (never via `sudo` or as `root`). Only system-wide installation and removal commands use `sudo`.
 
 ---
 
 ## 1. Verify Downloaded Release Files (Recommended)
 
-Download `SHA256SUMS` into the same directory as your `.deb`, `install.sh`, or `.tar.gz` file and run:
+Download `SHA256SUMS` into the same folder as your `.deb`, `install.sh`, or `.tar.gz` file and run:
 
 ```bash
 # Verify whichever release file(s) you downloaded:
@@ -26,18 +26,18 @@ Proceed only when every downloaded file reports **`OK`**.
 
 Choose **Option A** (Debian/Ubuntu `.deb` package), **Option B** (standalone `install.sh` auto-installer), or **Option C** (portable `.tar.gz` bundle).
 
-### Option A — Ubuntu 24.04 LTS / BANYUX OS / Linux Mint 22 / Debian 13+ (`.deb` Package)
+### Option A: Ubuntu 24.04 LTS / BANYUX OS / Linux Mint 22 / Debian 13+ (`.deb` Package)
 
-`apt` installs the binary, `banyux-tuner`, Polkit helper policy, `hicolor` application icons (`16×16`–`512×512` PNG + scalable SVG), and the desktop launcher while resolving runtime libraries automatically:
+`apt` installs the binary, `banyux-tuner`, Polkit helper policy, `hicolor` application icons (`16×16` to `512×512` PNG + scalable SVG), and the desktop launcher while resolving runtime libraries automatically:
 
 ```bash
 sudo apt update
 sudo apt install -y ./banyux-control-center_0.2.1_amd64.deb
 ```
 
-### Option B — Standalone `install.sh` Script (Arch Linux / Ubuntu / Fedora / Any `x86_64` Distro)
+### Option B: Standalone `install.sh` Script (Arch Linux / Ubuntu / Fedora / Any `x86_64` Distro)
 
-`install.sh` automatically verifies `SHA256SUMS` and installs via `.deb` (`apt-get`) on Ubuntu/Debian or via the portable `.tar.gz` bundle on Arch Linux, Fedora, and other distros:
+`install.sh` verifies `SHA256SUMS` and installs via `.deb` (`apt-get`) on Ubuntu/Debian or via the portable `.tar.gz` bundle on Arch Linux, Fedora, and other distros:
 
 ```bash
 curl -fsSLO https://github.com/muktiaji13/banyux-control-center/releases/latest/download/install.sh
@@ -47,7 +47,7 @@ sudo ./install.sh          # System-wide install into /usr
 ./install.sh --user
 ```
 
-### Option C — Portable Linux Bundle (`banyux-control-center-linux-amd64.tar.gz`)
+### Option C: Portable Linux Bundle (`banyux-control-center-linux-amd64.tar.gz`)
 
 Use this archive on Fedora Workstation 38+, Arch Linux, openSUSE Tumbleweed, or for unprivileged per-user installation (`~/.local`) without `sudo`:
 
@@ -83,7 +83,7 @@ Install runtime dependencies manually only when using `install.sh` or `.tar.gz` 
   ```
 - **Arch Linux:**
   ```bash
-  sudo pacman -Sy --needed gtk4 librsvg polkit desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
+  sudo pacman -Syu --needed gtk4 librsvg polkit desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
   ```
 - **Fedora Workstation (38+):**
   ```bash

@@ -1,8 +1,8 @@
 # BANYUX Control Center (`org.banyux.ControlCenter`)
 
-**BANYUX Control Center** (`org.banyux.ControlCenter` `v0.2.1`, termasuk **BANYUX System Tuner** `banyux-tuner`) is the native GTK4 desktop system-management utility for **BANYUX OS**, **Ubuntu/Debian**, **Arch Linux**, and mainstream Linux desktops developed by **Mukutist**.
+**BANYUX Control Center** (`org.banyux.ControlCenter` `v0.2.1`, including **BANYUX System Tuner** `banyux-tuner`) is a native GTK4 system management app for **BANYUX OS**, **Ubuntu/Debian**, **Arch Linux**, and other mainstream Linux desktops developed by **Mukutist**.
 
-Engineered for entry-level and mainstream desktop/laptop hardware (such as Intel Celeron N4020 dual-core systems with 4–8 GB RAM and integrated graphics), it consolidates system monitoring and maintenance into a single native Rust + `gtk4-rs` binary with **zero permanent background daemons**, **zero automatic startup hooks**, and **zero polling on inactive pages**.
+Built for entry-level laptops and standard desktops (such as Intel Celeron N4020 dual-core systems with 4-8 GB RAM and integrated graphics), it packs system monitoring and maintenance into one Rust + `gtk4-rs` binary with **no permanent background daemons**, **no automatic startup hooks**, and **no polling on inactive pages**.
 
 ---
 
@@ -13,21 +13,21 @@ Engineered for entry-level and mainstream desktop/laptop hardware (such as Intel
 
 | No | Komponen / Aplikasi | Status | Keterangan & Fungsi |
 | :-: | :--- | :---: | :--- |
-| **1** | **GTK 4 Runtime (`libgtk-4-1 >= 4.10` & `librsvg2-common`)** | **WAJIB** | Library grafis utama (`x86_64`, `glibc >= 2.34`, berjalan di X11 maupun Wayland) + SVG icon loader. |
-| **2** | **PolicyKit (`polkit` / `policykit-1` + Auth Agent)** | **WAJIB** *(untuk Apply System Tuner)* | Dipakai hanya saat kamu menekan tombol **Apply / Rollback** profil **BANYUX System Tuner** (`org.banyux.SystemTuner.policy`). Semua tab lain berjalan 100% user biasa tanpa `sudo`. |
-| **3** | **`xdg-desktop-portal-gtk` & `gsettings-desktop-schemas`** | **Disarankan** | Untuk dialog pilih file/folder native pada **Backup & Recovery** serta sinkronisasi tema *Dark / Light* sistem. |
-| **4** | **`desktop-file-utils` & `gtk-update-icon-cache`** | **Opsional** | Memperbarui menu aplikasi desktop & cache ikon `hicolor` secara instan saat instalasi. |
+| **1** | **GTK 4 Runtime (`libgtk-4-1 >= 4.10` & `librsvg2-common`)** | **WAJIB** | Library grafis utama (`x86_64`, `glibc >= 2.34`, jalan di X11 maupun Wayland) beserta SVG icon loader. |
+| **2** | **PolicyKit (`polkit` / `policykit-1` + Auth Agent)** | **WAJIB** *(untuk Apply System Tuner)* | Dipakai hanya saat kamu klik tombol **Apply / Rollback** profil **BANYUX System Tuner** (`org.banyux.SystemTuner.policy`). Semua tab lain jalan normal sebagai user biasa tanpa `sudo`. |
+| **3** | **`xdg-desktop-portal-gtk` & `gsettings-desktop-schemas`** | **Disarankan** | Untuk dialog pilih file/folder native di **Backup & Recovery** dan sinkronisasi tema *Dark / Light* sistem. |
+| **4** | **`desktop-file-utils` & `gtk-update-icon-cache`** | **Opsional** | Memperbarui daftar aplikasi desktop dan icon cache `hicolor` setelah install. |
 
-### Perintah Pasang Paket Wajib per Distro:
+### Command Install Paket Wajib per Distro:
 
-- **Ubuntu 24.04 / BANYUX OS / Debian 13+ / Linux Mint 22** *(otomatis ditarik jika pasang lewat `.deb`!)*:
+- **Ubuntu 24.04 / BANYUX OS / Debian 13+ / Linux Mint 22** *(terpasang langsung saat install `.deb`)*:
   ```bash
   sudo apt update
   sudo apt install -y libgtk-4-1 librsvg2-common policykit-1 desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
   ```
 - **Arch Linux**:
   ```bash
-  sudo pacman -Sy --needed gtk4 librsvg polkit desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
+  sudo pacman -Syu --needed gtk4 librsvg polkit desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
   ```
 - **Fedora Workstation (38+)**:
   ```bash
@@ -38,19 +38,19 @@ Engineered for entry-level and mainstream desktop/laptop hardware (such as Intel
 
 # 📦 TUTORIAL PASANG & CARA PAKAI
 
-Unduh file rilis dari halaman **[GitHub Releases](https://github.com/muktiaji13/banyux-control-center/releases/latest)**:
+Download file rilis dari halaman **[GitHub Releases](https://github.com/muktiaji13/banyux-control-center/releases/latest)**:
 - **`banyux-control-center_0.2.1_amd64.deb`** -> Ubuntu 24.04 / BANYUX OS / Debian 13+ / Linux Mint 22
 - **`install.sh`** atau **`banyux-control-center-linux-amd64.tar.gz`** -> Arch Linux / Fedora / semua distro `x86_64`
 
-### 1. Cara Pasang
+### 1. Cara Install
 
-- **Cara A: Pakai File `.deb` (Ubuntu / BANYUX OS / Debian / Mint — Direkomendasikan)**
+- **Cara A: Pakai File `.deb` (Ubuntu / BANYUX OS / Debian / Mint, Direkomendasikan)**
   ```bash
   sudo apt update
   sudo apt install -y ./banyux-control-center_0.2.1_amd64.deb
   ```
 
-- **Cara B: Pakai Script `install.sh` Otomatis (Arch Linux / Ubuntu / Semua Distro)**
+- **Cara B: Pakai Script `install.sh` (Arch Linux / Ubuntu / Semua Distro)**
   ```bash
   curl -fsSLO https://github.com/muktiaji13/banyux-control-center/releases/latest/download/install.sh
   chmod +x install.sh
@@ -101,7 +101,7 @@ banyux-tuner analyze
 - **Support:** `support@mukutist.my.id`
 - **Security:** `security@mukutist.my.id`
 
-## Current Implementation Status (Stages 0–9 — Feature Complete)
+## Current Implementation Status (Stages 0-9: Feature Complete)
 
 - **Stage 0 (Complete):** Cargo crate (`edition = "2021"`, `rust-version = "1.75"`), centralized `src/config.rs`, Stitch GTK4 CSS theme (`resources/style.css`), 17 embedded vector icons (`resources/icons/`), shared UI components, 220px sidebar, 8 core module routes, and separate `Settings` route.
 - **Stage 1 (Complete):** Live **Dashboard** with baseline-calibrated CPU usage, optional thermal sensor reading, RAM usage, `Root Filesystem (/)` `statvfs` capacity, default-route RX/TX throughput, `/proc/loadavg` task count, and Ubuntu/Linux advisories.
@@ -112,8 +112,8 @@ banyux-tuner analyze
 - **Stage 6 (Complete):** **Startup Manager** with XDG autostart `.desktop` inspection & non-destructive enable/disable/restore overrides, user `systemd` unit & timer inspection, `crontab` & shell profile startup auditing, and secret-redacted command previews.
 - **Stage 7 (Complete):** **System Care** with read-only diagnostic scanning and opt-in, symlink-safe user-space cleanup across Trash (`files` + `info` pairing), user thumbnails, aged `/tmp` items, browser/app caches, and developer caches with open-FD & running-process guards.
 - **Stage 8 & 8.1 (Complete):** **Backup & Recovery (Selective File, Folder & Mixed Multi-Source)** with incremental **Add Files…** (`FileDialog::open_multiple`) and **Add Folders…** (`FileDialog::select_multiple_folders`), duplicate prevention, reachability-verified parent/child overlap deduplication, explicit invalid-selection retention, case-folded collision-safe `payload/` layout (`<name>` or `source-NN-<slug>/<name>`), `64 KiB` streaming into `.banyux-staging-*`, self-sealed `BANYUX-BACKUP-MANIFEST-V1` (`manifest.v1.banyux`), standalone SHA-256 payload verification, and non-destructive two-phase restore (`SkipExisting`, `RestoreOnlyMissing`, `RestoreIntoNewDirectory`) with 100% backward compatibility with Stage 8 snapshots.
-- **Stage 9 (Complete):** **Settings & Application Configuration** with live page-scoped refresh interval controls (`Dashboard` `2–30s`, `Device Health` `2–30s`, `Task Manager` `2–30s`, `Network Monitor` `1s/2s/5s`), live theme switching (`System Default`, `Dark`, `Light` across GTK4 stylesheets, SVG icons, and Cairo charts), application metadata & config path display, corruption-tolerant config loading, and `O_NOFOLLOW` atomic XDG persistence (`~/.config/banyux-control-center/settings.conf`).
-- **BANYUX System Tuner (Complete):** Separate Rust crate (`crates/banyux-tuner`), standalone CLI (`banyux-tuner`), narrowly-scoped Polkit helper (`banyux-tuner-helper`), and integrated GTK4 **System Tuner** module providing unprivileged `/proc` & `/sys` hardware/PSI/ZRAM inspection, multi-sample bottleneck & deterministic rule diagnostics, hardware-checked profiles (`Balanced`, `Low Memory`, `Power Saving`, `Performance`), atomic backup/verification/conflict-aware rollback transactions, and honest before/after benchmarking (`0` background daemons, `0` idle timers). See [docs/SYSTEM_TUNER.md](docs/SYSTEM_TUNER.md) and [docs/SYSTEM_TUNER_DEV.md](docs/SYSTEM_TUNER_DEV.md).
+- **Stage 9 (Complete):** **Settings & Application Configuration** with live page-scoped refresh interval controls (`Dashboard` `2-30s`, `Device Health` `2-30s`, `Task Manager` `2-30s`, `Network Monitor` `1s/2s/5s`), live theme switching (`System Default`, `Dark`, `Light` across GTK4 stylesheets, SVG icons, and Cairo charts), application metadata & config path display, corruption-tolerant config loading, and `O_NOFOLLOW` atomic XDG persistence (`~/.config/banyux-control-center/settings.conf`).
+- **BANYUX System Tuner (Complete):** Separate Rust crate (`crates/banyux-tuner`), standalone CLI (`banyux-tuner`), narrowly-scoped Polkit helper (`banyux-tuner-helper`), and integrated GTK4 **System Tuner** module providing unprivileged `/proc` & `/sys` hardware/PSI/ZRAM inspection, multi-sample bottleneck & deterministic rule diagnostics, hardware-checked profiles (`Balanced`, `Low Memory`, `Power Saving`, `Performance`), atomic backup/verification/conflict-aware rollback transactions, and raw before/after benchmarking (`0` background daemons, `0` idle timers). See [docs/SYSTEM_TUNER.md](docs/SYSTEM_TUNER.md) and [docs/SYSTEM_TUNER_DEV.md](docs/SYSTEM_TUNER_DEV.md).
 
 ## Prerequisites (Ubuntu 24.04 LTS / BANYUX OS)
 
@@ -126,7 +126,7 @@ sudo apt install -y build-essential pkg-config libgtk-4-dev cargo rustc
 
 ## Native Linux Installation & Launch
 
-Install **BANYUX Control Center** as a native Linux desktop application (binary, `16×16`–`512×512` PNG + scalable SVG `hicolor` icons, and `org.banyux.ControlCenter.desktop` launcher):
+Install **BANYUX Control Center** as a native Linux desktop application (binary, `16×16` to `512×512` PNG + scalable SVG `hicolor` icons, and `org.banyux.ControlCenter.desktop` launcher):
 
 ```bash
 # Build path-remapped optimized release binary (or let scripts/install.sh --build run it)
@@ -172,7 +172,7 @@ cargo build --release --locked
 ## Settings & Application Configuration (Stage 9)
 
 - **Configuration Path:** `$XDG_CONFIG_HOME/banyux-control-center/settings.conf` (defaults to `~/.config/banyux-control-center/settings.conf`, overridable for isolated testing via `BANYUX_CONFIG_DIR`).
-- **Live Refresh Intervals:** Configure polling intervals for the 4 periodic monitoring pages (`Dashboard`: `2–30s`, default `4s`; `Device Health`: `2–30s`, default `4s`; `Task Manager`: `2–30s`, default `5s`; `Network Monitor`: `1s`, `2s`, or `5s`, default `2s`). Event-driven modules (`Storage Analyzer`, `Startup Manager`, `System Care`, `Backup & Recovery`) and `Settings` maintain strictly `0` background timers.
+- **Live Refresh Intervals:** Configure polling intervals for the 4 periodic monitoring pages (`Dashboard`: `2-30s`, default `4s`; `Device Health`: `2-30s`, default `4s`; `Task Manager`: `2-30s`, default `5s`; `Network Monitor`: `1s`, `2s`, or `5s`, default `2s`). Event-driven modules (`Storage Analyzer`, `Startup Manager`, `System Care`, `Backup & Recovery`) and `Settings` maintain strictly `0` background timers.
 - **Theme Modes:** Switch live between **System Default** (tracks GNOME `org.gnome.desktop.interface` `color-scheme` / `gtk-theme`), **Dark (BANYUX Slate)** (default), and **Light** without restarting.
 - **Safe Recovery & Atomic Persistence:** Startup never creates or overwrites files implicitly. Malformed or out-of-range configurations fall back safely with a non-blocking notice on `Settings`, and **Save & Apply** writes atomically (`O_NOFOLLOW` + `.tmp` + `fdatasync` + `renameat` + directory `fsync`), preserving a prior malformed file as `settings.conf.bak`.
 
@@ -201,7 +201,7 @@ See **[docs/INSTALL.md](docs/INSTALL.md)** for complete instructions on:
 
 - **Native Linux Installation & Distribution Guide:** [docs/INSTALL.md](docs/INSTALL.md)
 - **Native Linux Installation & Branding Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-linux-installation-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-linux-installation-report.md)
-- **Final Stage 0–9 Audit & Readiness Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-final-audit-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-final-audit-report.md)
+- **Final Stage 0-9 Audit & Readiness Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-final-audit-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-final-audit-report.md)
 - **Stage 8 Design Specification:** [docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-backup-recovery-design.md](docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-backup-recovery-design.md)
 - **Stage 8 Engineering Report:** [docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-backup-recovery-report.md](docs/superpowers/reports/2026-12-04-banyux-control-center-stage8-backup-recovery-report.md)
 - **Stage 8.1 Selective Backup Design Specification:** [docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-1-selective-backup-design.md](docs/superpowers/specs/2026-12-04-banyux-control-center-stage8-1-selective-backup-design.md)

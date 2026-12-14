@@ -1,18 +1,18 @@
 # BANYUX Control Center v0.2.0
 
-**BANYUX Control Center** (`org.banyux.ControlCenter`) v0.2.0 introduces **BANYUX System Tuner** (`banyux-tuner`), a lightweight, hardware-aware, evidence-based, and fully reversible Linux system diagnostic and tuning engine seamlessly integrated into the native Rust + GTK4 desktop suite.
+**BANYUX Control Center** (`org.banyux.ControlCenter`) v0.2.0 adds **BANYUX System Tuner** (`banyux-tuner`), a hardware-aware, evidence-based, and reversible Linux diagnostic and tuning engine built directly into the native Rust + GTK4 desktop app.
 
-It runs strictly as a standard desktop user application with **zero background daemons**, **zero idle polling on inactive pages**, and narrowly-scoped PolicyKit (`org.banyux.SystemTuner.policy`) elevation exclusively when the user explicitly confirms a privileged tuning plan or rollback.
+It runs strictly as a standard desktop user application with **zero background daemons**, **zero idle polling on inactive pages**, and narrowly-scoped PolicyKit (`org.banyux.SystemTuner.policy`) elevation only when the user explicitly confirms a privileged tuning plan or rollback.
 
 ---
 
-## What's New in v0.2.0 — BANYUX System Tuner
+## What's New in v0.2.0 (BANYUX System Tuner)
 
 - **Hardware-Aware System Inspector (`banyux-tuner inspect`):** Read-only inspection across `/proc` and `/sys` (CPU topology, `intel_cpufreq` vs `intel_pstate` scaling drivers/governors/EPP, RAM/PSI/sysctl, Swap/ZRAM/zswap, NVMe/SATA/rotational block queues, DRM GPUs, power supply/profiles, and XDG Autostart) in `< 20 ms` on Intel Celeron N4020 hardware.
 - **Deterministic Bottleneck Analyzer (`banyux-tuner analyze`):** Multi-sample delta collector distinguishing healthy Linux page cache from real memory thrashing, single-sample transient spikes, hardware core limits, and governor mismatches (`MEM-001`..`003`, `CPU-001`..`002`, `IO-001`, `DISK-001`, `BOOT-001`).
-- **Compatibility-Gated Recommendations & Optimization Profiles (`recommend` / `profiles`):** `Balanced`, `Low Memory`, `Power Saving`, and `Performance` profiles that automatically skip unsupported hardware knobs with transparent explanations—never running `drop_caches`, killing user processes, or disabling security/thermal protections.
+- **Compatibility-Gated Recommendations & Optimization Profiles (`recommend` / `profiles`):** `Balanced`, `Low Memory`, `Power Saving`, and `Performance` profiles that automatically skip unsupported hardware knobs with plain explanations, never running `drop_caches`, killing user processes, or disabling security/thermal protections.
 - **Transactional Apply, Entry-Level Backup & Conflict-Aware Rollback (`plan` / `apply` / `rollback`):** Atomic `O_NOFOLLOW` entry-level backups, live post-apply kernel verification, automatic emergency rollback on partial failure, and SHA-256 external-modification conflict guards so manual user edits are never overwritten.
-- **Honest Before/After Benchmark (`benchmark`):** Captures system-wide and bounded micro-workload metrics with AC/battery and background load drift warnings—zero fake speedup scores.
+- **Before/After Benchmark (`benchmark`):** Captures system-wide and bounded micro-workload metrics with AC/battery and background load drift warnings, with zero synthetic speedup scores.
 - **Integrated GTK4 Module (`System Tuner`):** Native Control Center view backed by an off-thread worker (`0` active GLib timers when idle) plus standalone `banyux-tuner` CLI and `/usr/libexec/banyux-tuner-helper`.
 
 ---
@@ -46,14 +46,14 @@ sha256sum -c SHA256SUMS
 
 ## Quick Installation
 
-### Option 1 — Ubuntu 24.04 LTS / BANYUX OS / Linux Mint 22 / Debian 13+ (`.deb`)
+### Option 1: Ubuntu 24.04 LTS / BANYUX OS / Linux Mint 22 / Debian 13+ (`.deb`)
 
 ```bash
 sudo apt update
 sudo apt install -y ./banyux-control-center_0.2.0_amd64.deb
 ```
 
-### Option 2 — Portable Tarball (`.tar.gz` — System-Wide `/usr` or Per-User `~/.local`)
+### Option 2: Portable Tarball (`.tar.gz`, System-Wide `/usr` or Per-User `~/.local`)
 
 ```bash
 tar -xzf banyux-control-center-linux-amd64.tar.gz

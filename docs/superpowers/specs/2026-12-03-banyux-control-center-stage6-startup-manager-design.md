@@ -1,4 +1,4 @@
-# BANYUX Control Center (Stage 6: Startup Manager) — Technical Specification
+# BANYUX Control Center (Stage 6: Startup Manager): Technical Specification
 
 **Date:** 2026-12-03  
 **Branch:** `feat/stage-0-1-dashboard`  
@@ -6,7 +6,7 @@
 **Application ID:** `org.banyux.ControlCenter`  
 **Target OS:** BANYUX OS (Ubuntu 24.04 LTS baseline, GTK 4.10+ API floor, Rust MSRV 1.75)  
 **Target Hardware:** Intel Celeron N4020 dual-core, Intel UHD Graphics 600, 8 GB RAM, 256 GB NVMe SSD + 500 GB HDD  
-**Scope:** Stage 6 (`Startup Manager` module) — stop completely before Stage 7 (`System Care`).
+**Scope:** Stage 6 (`Startup Manager` module); stop completely before Stage 7 (`System Care`).
 
 ---
 

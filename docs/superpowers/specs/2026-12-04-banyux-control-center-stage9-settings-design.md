@@ -1,10 +1,10 @@
-# BANYUX Control Center — Stage 9: Settings & Application Configuration Design Specification
+# BANYUX Control Center: Stage 9 Settings & Application Configuration Design Specification
 
 - **Date:** 2026-12-04
 - **Project:** BANYUX Control Center (`org.banyux.ControlCenter` v0.1.0, `GPL-3.0-or-later`)
 - **Target OS:** Ubuntu 24.04 LTS / BANYUX OS (`edition = "2021"`, `rust-version = "1.75"`, `gtk4 = "0.9"` `v4_10`)
 - **Branch & Baseline:** `feat/stage-0-1-dashboard` @ `6652238` (Stage 8.1 Selective Backup & Restore)
-- **Scope:** Stage 9 (Final planned feature stage — dedicated `Settings` application configuration page, centralized configuration authority, live refresh-interval & theme application, and atomic XDG persistence). **Not a 9th system module; no Stage 10.**
+- **Scope:** Stage 9 (Final planned feature stage: dedicated `Settings` application configuration page, centralized configuration authority, live refresh-interval & theme application, and atomic XDG persistence). **Not a 9th system module; no Stage 10.**
 
 ---
 
@@ -20,15 +20,15 @@
    - `src/config.rs` defines identity constants (`APP_NAME`, `APP_ID`, `APP_VERSION`, `DEVELOPER`, `DEVELOPER_DOMAIN`, `SUPPORT_CONTACT`, `SECURITY_CONTACT`), `CPU_WARMUP_MS = 250`, `MIN_CPU_SAMPLE_GAP_MS = 200`, `RefreshIntervals`, `HealthThresholds`, and `AppConfig`.
    - **Hardcoded / Disconnected Configuration Spots Found:**
      1. `RefreshIntervals` contains an unused Stage 0 field `storage_analyzer_secs: u32` (`10`). Stage 4 implemented `Storage Analyzer` as strictly on-demand (`0` periodic timers, enforced by `tests/gtk_lifecycle.rs:1731`). Similarly, `Startup Manager`, `System Care`, `Backup & Recovery`, and `Settings` have `0` periodic timers. Only **4 modules** (`Dashboard`, `Device Health`, `Task Manager`, `Network Monitor`) use periodic live timers.
-     2. `src/ui/window.rs:821–823` copies `dashboard_secs`, `device_health_secs`, and `task_manager_secs` into immutable `u32` stack locals at shell construction, preventing runtime updates without restarting.
-     3. `src/ui/window.rs:1113–1117` duplicates Network Monitor interval clamping (`match secs { 1 => 1, 5 => 5, _ => 2 }`) outside `src/config.rs`.
+     2. `src/ui/window.rs:821-823` copies `dashboard_secs`, `device_health_secs`, and `task_manager_secs` into immutable `u32` stack locals at shell construction, preventing runtime updates without restarting.
+     3. `src/ui/window.rs:1113-1117` duplicates Network Monitor interval clamping (`match secs { 1 => 1, 5 => 5, _ => 2 }`) outside `src/config.rs`.
      4. `src/system/advisories.rs:84` instantiates `HealthThresholds::default()` internally instead of accepting `&HealthThresholds` from `AppConfig` via `DashboardCollector::collect`.
      5. `src/app.rs:21` passes `AppConfig::default()` without loading persisted XDG user configuration.
 5. **Styling, Icons & Cairo Theme Audit (`resources/style.css`, `src/ui/icons.rs`, `src/ui/window.rs`, `src/ui/pages/network_monitor.rs`):**
    - `ensure_display_stylesheet` (`window.rs:1770`) runs once and forces `set_gtk_application_prefer_dark_theme(true)`.
    - `resources/style.css` defines the Stitch dark-slate palette (`#111827`, `#1F2937`, `#0B1220`, `#F9FAFB`).
    - `src/ui/icons.rs` renders cached `gdk::Texture`s with dark-surface hex colors (`IconTone::OnSurface = #F9FAFB` used on `PageHeader` refresh buttons, `OnPrimaryContainer = #C4E7FF`, `OnSuccessContainer = #6BFF8F`).
-   - `src/ui/pages/network_monitor.rs:1208–1220` paints `#111827` chart background and `#1E293B` gridlines directly via Cairo.
+   - `src/ui/pages/network_monitor.rs:1208-1220` paints `#111827` chart background and `#1E293B` gridlines directly via Cairo.
 6. **Persistence Audit:**
    - Zero existing `AppConfig` disk persistence exists. `Cargo.toml` has only `gtk4 = "0.9"`, `sysinfo = "0.31"`, and `libc = "0.2"`. Both `startup.rs` and `backup_recovery.rs` already use `libc` `O_NOFOLLOW` + `.tmp` + `fsync` + atomic `renameat` patterns, which we reuse in `src/config.rs` with zero new dependencies.
 
@@ -120,7 +120,7 @@
   - **Partially Invalid Values (`schema_version = 1` or omitted):**
     - Valid fields are kept; only invalid fields reset individually to their per-module defaults with `status: ConfigLoadStatus::LoadedWithWarnings` and `preserve_existing_on_next_save = true`.
 - **Atomic Persistence (`save_config_to_dir`):**
-  1. Calls `config.validate()?` first — invalid `AppConfig` structs cannot be written.
+  1. Calls `config.validate()?` first; invalid `AppConfig` structs cannot be written.
   2. Creates ancestor directories up to `config_dir.parent()`, opens `parent_fd` (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`), runs `libc::mkdirat(parent_fd, leaf_c, 0o700)` (allowing `EEXIST`), opens `leaf_fd` with `openat(parent_fd, leaf_c, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` (blocking symlinked `banyux-control-center` without TOCTOU `chmod`), and `fchmod(leaf_fd, 0o700)` + `fsync(parent_fd)` if newly created.
   3. Inspects `settings.conf` via `fstatat(leaf_fd, "settings.conf", AT_SYMLINK_NOFOLLOW)`: if it exists and is **not** `S_IFREG` (e.g., symlink, directory, FIFO), aborts with `ConfigSaveError::UnsafeTarget`.
   4. If `preserve_existing_backup` is true and `settings.conf` exists as `S_IFREG` (`<= MAX_CONFIG_FILE_BYTES`), inspects `settings.conf.bak` via `fstatat(AT_SYMLINK_NOFOLLOW)` (aborting with `UnsafeTarget` if `.bak` is non-regular/symlink!) and stages `.settings.conf.bak.tmp-<pid>-<seq>` (`0o600`) + `fdatasync` + `renameat` to `settings.conf.bak` before replacing `settings.conf`.
@@ -134,7 +134,7 @@
   - `register_theme_listener` returns an RAII `ThemeListenerGuard(u64)` held inside `BanyuxShell`'s stack notification closure (mirroring `DrainGuard`); when the last `ThemeListenerGuard` drops or switches away from `ThemePreference::System`, both `gio::Settings` signal handlers are disconnected so zero closures or `GtkStack` references leak across shell drops.
   - `apply_theme_preference` installs the base stylesheet once on `gdk::Display` (even in `BanyuxShell::new` tests), short-circuits CSS/icon/listener work when `ResolvedTheme` is unchanged, and clones listener/icon handles before releasing `RefCell` borrows.
 - **Light Theme Overrides (`resources/style_light.css`):**
-  - Loaded into a dedicated `gtk4::CssProvider` at `STYLE_PROVIDER_PRIORITY_APPLICATION + 1` when `ResolvedTheme == Light`, paired with GTK 4.20+ `gtk-interface-color-scheme` (falling back to `GtkSettings::set_gtk_application_prefer_dark_theme(resolved == Dark)` on GTK 4.10–4.18).
+  - Loaded into a dedicated `gtk4::CssProvider` at `STYLE_PROVIDER_PRIORITY_APPLICATION + 1` when `ResolvedTheme == Light`, paired with GTK 4.20+ `gtk-interface-color-scheme` (falling back to `GtkSettings::set_gtk_application_prefer_dark_theme(resolved == Dark)` on GTK 4.10-4.18).
   - Covers all surfaces, child button `label` rules (`nav-item.active label`, `tm-sort-btn.active label`, `nm-live-btn label`, `sm-filter-pill label`, `btn-primary/danger label` using `color: inherit` with `#475569` disabled contrast, `sa-open-btn label`), `.surface-panel scrolledwindow > viewport`, `textview.sm-source-view text`, `listview.tm-listview`, `searchentry.tm-search-entry`, semantic warning/danger/info boxes, WCAG AA darkened accents (`#0284C7`, `#15803D`, `#B45309`, `#DC2626`), dark `.brand-logo-box` (`#0C4A6E`) for the `#38BDF8` cube logo, and `window.banyux-modal`.
 - **Live Icon & Cairo Updates:**
   - `src/ui/icons.rs` caches textures by `(IconName, IconTone, ResolvedTheme)`, replaces `panic!` with a 1×1 transparent `gdk::MemoryTexture` fallback, and stores `(glib::WeakRef<gtk4::Image>, Cell<IconName>, Cell<IconTone>)` (updating both cells in place inside `set_icon_tone` and pruning dead `WeakRef`s) so toggling Dark ↔ Light never reverts dynamic status icons (`VerifiedUser` ↔ `Warning`).
@@ -142,7 +142,7 @@
 
 ### 4.4 Native GTK4 `SettingsPage` (`src/ui/pages/settings.rs`) & Shell Wiring (`src/ui/window.rs`)
 
-- **Layout (Designed for `<= 580 px` natural height — zero clipping or forced scroll at `1280×800` & `1280×720`):**
+- **Layout (Designed for `<= 580 px` natural height, with zero clipping or forced scroll at `1280×800` & `1280×720`):**
   1. **Header (`PageHeader::new_simple`):** Title `"Settings"`, subtitle `"Application preferences, live refresh intervals, theme mode, and BANYUX Control Center metadata"`.
   2. **Conditional Startup Notice Banner (`sc-warning-box`):** Hidden when clean; capped to a concise summary + up to 2 sanitized items (`+ N more`) so total page height stays `<= 720 px` even when visible.
   3. **Two-Column Main Workspace (`Horizontal`, `14px` gap):**

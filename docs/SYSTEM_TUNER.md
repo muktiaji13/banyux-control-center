@@ -1,8 +1,8 @@
-# BANYUX System Tuner — User Documentation
+# BANYUX System Tuner: User Documentation
 
-**BANYUX System Tuner** is the native, hardware-aware Linux performance analysis and safe configuration tuning component for **BANYUX OS** and **BANYUX Control Center**.
+**BANYUX System Tuner** is the native, hardware-aware Linux performance analyzer and configuration tuning component for **BANYUX OS** and **BANYUX Control Center**.
 
-It is designed to run smoothly on entry-level and mainstream Linux systems (such as Intel Celeron N4020 dual-core laptops with 4–8 GB RAM and integrated graphics) with **zero background daemons**, **zero idle polling**, and **reversible configuration transactions**.
+It runs smoothly on entry-level and mainstream Linux systems (such as Intel Celeron N4020 dual-core laptops with 4-8 GB RAM and integrated graphics) with **zero background daemons**, **zero idle polling**, and **reversible configuration transactions**.
 
 ---
 

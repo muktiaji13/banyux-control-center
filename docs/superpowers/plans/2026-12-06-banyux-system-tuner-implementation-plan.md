@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task using strict RED -> GREEN -> REFACTOR TDD. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build and integrate **BANYUX System Tuner** (`crates/banyux-tuner` library, `banyux-tuner` CLI, `banyux-tuner-helper` privileged helper, and non-blocking GTK4 `SystemTunerPage` inside `BANYUX Control Center`) across Milestones 1–6.
+**Goal:** Build and integrate **BANYUX System Tuner** (`crates/banyux-tuner` library, `banyux-tuner` CLI, `banyux-tuner-helper` privileged helper, and non-blocking GTK4 `SystemTunerPage` inside `BANYUX Control Center`) across Milestones 1-6.
 
-**Architecture:** Workspace crate `crates/banyux-tuner` (`libc = "0.2"` only, zero GTK4 dependency) implements hardware/OS inspection, bounded multi-sample metrics collection, deterministic bottleneck & rule diagnostics, evidence-based recommendations, 4 hardware-checked optimization profiles, descriptor-pinned `O_NOFOLLOW` entry-level backup/transaction/rollback, a strict allowlist helper binary, and an honest before/after benchmark engine. `banyux-control-center` integrates `banyux-tuner` via an off-thread `SystemTunerWorker` and responsive GTK4 page with `0` idle background timers.
+**Architecture:** Workspace crate `crates/banyux-tuner` (`libc = "0.2"` only, zero GTK4 dependency) implements hardware/OS inspection, bounded multi-sample metrics collection, deterministic bottleneck & rule diagnostics, evidence-based recommendations, 4 hardware-checked optimization profiles, descriptor-pinned `O_NOFOLLOW` entry-level backup/transaction/rollback, a strict allowlist helper binary, and a measured before/after benchmark engine. `banyux-control-center` integrates `banyux-tuner` via an off-thread `SystemTunerWorker` and responsive GTK4 page with `0` idle background timers.
 
 **Tech Stack:** Rust 2021 (`rust-version = "1.75"`), `libc = "0.2"`, `gtk4 = "0.9"` (`v4_10`), Linux `/proc` & `/sys` APIs, Polkit policy XML.
 
@@ -95,7 +95,7 @@
 - Consumes: `SystemProfile`, `AnalysisReport`.
 - Produces: `TuningTarget`, `ProposedChange`, `CompatibilityStatus`, `RiskLevel`, `RequiredPrivilege`, `Reversibility`, `Recommendation`, `RecommendationReport`, `generate_recommendations(&TunerPaths, &SystemProfile, &AnalysisReport) -> RecommendationReport`.
 
-- [ ] **Step 1: Write failing tests in `crates/banyux-tuner/tests/recommender_tests.rs`** verifying hardware compatibility gating (skipping EPP on `intel_cpufreq`, skipping `powerprofilesctl` when binary absent, skipping governor changes on VMs without cpufreq, recommending user XDG autostart disable without root, classifying privileges/reversibility/risk/reboot honestly) + CLI `banyux-tuner recommend`.
+- [ ] **Step 1: Write failing tests in `crates/banyux-tuner/tests/recommender_tests.rs`** verifying hardware compatibility gating (skipping EPP on `intel_cpufreq`, skipping `powerprofilesctl` when binary absent, skipping governor changes on VMs without cpufreq, recommending user XDG autostart disable without root, classifying privileges, reversibility, risk, and reboot requirements accurately) + CLI `banyux-tuner recommend`.
 - [ ] **Step 2: Run `cargo test -p banyux-tuner --test recommender_tests`** and verify `RED`.
 - [ ] **Step 3: Implement `compatibility.rs`, `recommender.rs`, and `banyux-tuner recommend`.**
 - [ ] **Step 4: Run `cargo test -p banyux-tuner` and `cargo clippy -p banyux-tuner --all-targets -- -D warnings`** and verify `GREEN`.
@@ -151,7 +151,7 @@
 - [ ] **Step 1: Write failing tests in `crates/banyux-tuner/tests/profiles_and_benchmark_tests.rs`** verifying:
   - All 4 profiles (`Balanced`, `LowMemory`, `PowerSaving`, `Performance`) accurately partition supported changes vs skipped unsupported items across desktop (no battery), Celeron N4020 laptop (`intel_cpufreq`), and ZRAM-equipped systems.
   - Profiles never clear caches, never kill apps, never force max CPU frequency, and can be planned -> applied -> rolled back cleanly.
-  - Benchmark Engine records real host baseline & post snapshots, flags workload/power-source mismatch honestly, never fabricates composite scores, and completes inspection + analyzer within Celeron N4020 overhead budgets (`inspect < 50 ms`, `analyzer < 15 ms`, `0` `.unwrap()`/`.expect()` across all `crates/banyux-tuner/src/**/*.rs`).
+  - Benchmark Engine records real host baseline & post snapshots, flags workload or power-source mismatches explicitly, never fabricates composite scores, and completes inspection + analyzer within Celeron N4020 overhead budgets (`inspect < 50 ms`, `analyzer < 15 ms`, `0` `.unwrap()`/`.expect()` across all `crates/banyux-tuner/src/**/*.rs`).
 - [ ] **Step 2: Run `cargo test -p banyux-tuner --test profiles_and_benchmark_tests`** and verify `RED`.
 - [ ] **Step 3: Implement `profiles.rs`, `benchmark.rs`, and CLI `profiles` & `benchmark` commands.**
 - [ ] **Step 4: Run `cargo test -p banyux-tuner` and `cargo clippy -p banyux-tuner --all-targets -- -D warnings`** and verify `GREEN`.

@@ -1,4 +1,4 @@
-# BANYUX Control Center — Stage 8: Backup & Recovery Final Engineering Report
+# BANYUX Control Center: Stage 8 Backup & Recovery Final Engineering Report
 
 - **Date:** 2026-12-04
 - **Project:** BANYUX Control Center (`org.banyux.ControlCenter` v0.1.0, `GPL-3.0-or-later`)
@@ -14,11 +14,11 @@
 
 Stage 8 replaces the `Backup & Recovery` placeholder with a native GTK4 user-data backup, standalone integrity verification, and non-destructive restore module designed specifically for low-end Linux desktops:
 
-1. **Honest MVP Product Positioning:** Strictly scoped to user-selected data folders (`~/Documents`, project folders, external USB/SATA storage) without claiming bare-metal OS snapshot rollback, Timeshift/Btrfs volume snapshots, cloud sync, remote backup, or background scheduled daemons. Dashboard's Quick Access subtitle was also updated from `"Snapshots & safe restore"` to `"Back up, verify, and restore user folders safely"`.
+1. **Focused MVP Product Positioning:** Strictly scoped to user-selected data folders (`~/Documents`, project folders, external USB/SATA storage) without claiming bare-metal OS snapshot rollback, Timeshift/Btrfs volume snapshots, cloud sync, remote backup, or background scheduled daemons. Dashboard's Quick Access subtitle was also updated from `"Snapshots & safe restore"` to `"Back up, verify, and restore user folders safely"`.
 2. **Zero-Dependency FIPS 180-4 Streaming SHA-256 & Self-Sealed Manifest (`manifest.v1.banyux`):** Pure-Rust streaming SHA-256 implementation (`64 KiB` chunk buffer, `< 80 KiB` peak Rust heap delta on `64 MiB` payloads, full 64-bit bit-length padding validated above `512 MiB` / `2^32` bits) paired with a versioned, canonical percent-encoded, self-sealed `BANYUX-BACKUP-MANIFEST-V1` format.
 3. **FD-Pinned TOCTOU-Safe Backup, Verification & Restore Engine:** Uses `OwnedDirFd` (`O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`) and `OwnedFileFd` (`O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`), `/proc/self/fd/<fd>` kernel path verification, `(st_dev, st_ino)` ancestor cycle/overlap guards, symlink/FIFO/mount-boundary exclusion, atomic staging (`.banyux-staging-<ts>-<pid>-<seq>/` → `syncfs` → `renameat2(..., RENAME_NOREPLACE)` into `banyux-backup-<YYYYMMDD-HHMMSS>-<seq4>/`), and two-phase batched pre-commit restore (`<= 128` SHA-256-verified `.banyux-restore-*.tmp` files flushed via `syncfs` **before** `RENAME_NOREPLACE`).
 4. **Non-Destructive Restore & Explicit User Confirmation:** Zero one-click backup, restore, or deletion actions. Every backup and restore requires an asynchronous read-only preview modal (`Confirm User-Folder Backup` / `Confirm Non-Destructive Restore & Conflict Policy`) with three explicit non-destructive conflict policies (`SkipExisting`, `RestoreOnlyMissing`, `RestoreIntoNewDirectory`).
-5. **Adversarial Hardening & Zero Regressions:** Audited in two independent adversarial passes (pre-coding design/threat-model review `4eb36152-de57-48e3-9ed2-43a85200d587` with 22 findings integrated into the spec, followed by post-implementation code review `c15affcb-5f1f-40e8-a42e-1044abc2be71` with all 17 findings `C1–C5`, `I1–I7`, `M1–M5` resolved via `RED → GREEN` regression tests). All `77/77` automated tests pass with zero `clippy` warnings and zero `.unwrap()` / `.expect()` calls in production Stage 8 source files.
+5. **Adversarial Hardening & Zero Regressions:** Audited in two independent adversarial passes (pre-coding design/threat-model review `4eb36152-de57-48e3-9ed2-43a85200d587` with 22 findings integrated into the spec, followed by post-implementation code review `c15affcb-5f1f-40e8-a42e-1044abc2be71` with all 17 findings `C1-C5`, `I1-I7`, `M1-M5` resolved via `RED → GREEN` regression tests). All `77/77` automated tests pass with zero `clippy` warnings and zero `.unwrap()` / `.expect()` calls in production Stage 8 source files.
 
 ---
 
@@ -30,10 +30,10 @@ Stage 8 replaces the `Backup & Recovery` placeholder with a native GTK4 user-dat
 | --- | --- |
 | `src/system/backup_recovery.rs` | Pure-Rust FIPS 180-4 `Sha256`, canonical manifest v1 encoder/parser/validator, `OwnedDirFd`/`OwnedFileFd` root & overlap guards, `preview_backup_source`, `execute_backup`, `list_destination_backups`, `count_orphan_staging_dirs`, `verify_backup_bundle`, `validate_restore_target`, `preview_restore`, `execute_restore`, `BackupHistoryRecord`, and multi-epoch `BackupRecoveryWorker`. |
 | `src/ui/pages/backup_recovery.rs` | Native GTK4 `BackupRecoveryPage` (4 summary cards, source/destination folder choosers via `gtk4::FileDialog::select_folder`, live progress bar + `Cancel`, segmented `Snapshots in Destination` / `Operation History` views with widget-pooled `ListBoxRow` reuse, right-hand `Snapshot & Restore Inspector`, and 3 `WeakRef`-safe modals). |
-| `src/ui/pages/dashboard.rs` | Honest Stage 8 Quick Access card subtitle (`"Back up, verify, and restore user folders safely"`). |
+| `src/ui/pages/dashboard.rs` | Updated Stage 8 Quick Access card subtitle (`"Back up, verify, and restore user folders safely"`). |
 | `src/ui/window.rs` | Lazy `PageId::BackupRecovery` construction (`0` periodic timers, `0` worker threads until user action), epoch-checked main-thread `DRAIN_HANDLERS` receiver, preview cancellation on route switch, and clean window teardown. |
 | `resources/style.css` | `.br-*` path pills, danger/info notices, conflict-policy radio cards, dark-slate `.surface-panel scrolledwindow > viewport` enforcement, and `progressbar.metric-bar` geometry polish. |
-| `tests/gtk_lifecycle.rs` | Headless Xvfb GTK4 integration tests for lazy shell invariants, modal `WeakRef` disposal, `1280×800` & `1280×720` layout/refresh latency (`< 25 ms`), and Stage 0–8 regressions. |
+| `tests/gtk_lifecycle.rs` | Headless Xvfb GTK4 integration tests for lazy shell invariants, modal `WeakRef` disposal, `1280×800` & `1280×720` layout/refresh latency (`< 25 ms`), and Stage 0-8 regressions. |
 
 ### 2.2 Snapshot Bundle Layout & Manifest Format (`manifest.v1.banyux`)
 
@@ -98,9 +98,9 @@ Post-implementation review (`c15affcb-5f1f-40e8-a42e-1044abc2be71`) inspected th
 
 All **77** automated tests across all 4 test binaries pass (`0` failures, `0` ignored, `cargo clippy --offline --all-targets -- -D warnings` clean):
 
-- **Unit tests (`cargo test --offline --lib`):** `69 passed; 0 failed` (including `12` comprehensive Stage 8 unit & adversarial regression suites covering FIPS 180-4 SHA-256 vectors & `> 512 MiB` bit-length padding, canonical manifest v1 fuzzing/tampering, root/overlap/mount/symlink guards, concurrent file modification during backup, atomic staging & mid-stream cancellation, standalone verification of corrupt/unlisted/incomplete/unsupported bundles, all 3 restore conflict policies, sparse-file amplification bombs, pre-commit `syncfs` failure rollback, `16 MiB` + `1,200`-file worker round-trip, and static zero-`unwrap`/`expect` source audit).
+- **Unit tests (`cargo test --offline --lib`):** `69 passed; 0 failed` (including `12` Stage 8 unit & adversarial regression suites covering FIPS 180-4 SHA-256 vectors & `> 512 MiB` bit-length padding, canonical manifest v1 fuzzing/tampering, root/overlap/mount/symlink guards, concurrent file modification during backup, atomic staging & mid-stream cancellation, standalone verification of corrupt/unlisted/incomplete/unsupported bundles, all 3 restore conflict policies, sparse-file amplification bombs, pre-commit `syncfs` failure rollback, `16 MiB` + `1,200`-file worker round-trip, and static zero-`unwrap`/`expect` source audit).
 - **Binary metadata tests (`cargo test --offline --bins`):** `3 passed; 0 failed`.
-- **GTK4 headless lifecycle & UI regression suite (`xvfb-run -a cargo test --offline --test gtk_lifecycle`):** `1 passed; 0 failed` (verifies lazy page construction across all Stage 0–8 modules, `0` background timers and `0` worker threads on `BackupRecovery`, button sensitivity guards, `WeakRef` disposal of all 3 modals, `1280×800` & `1280×720` layout/refresh budgets, and zero regressions on Stages 0–7).
+- **GTK4 headless lifecycle & UI regression suite (`xvfb-run -a cargo test --offline --test gtk_lifecycle`):** `1 passed; 0 failed` (verifies lazy page construction across all Stage 0-8 modules, `0` background timers and `0` worker threads on `BackupRecovery`, button sensitivity guards, `WeakRef` disposal of all 3 modals, `1280×800` & `1280×720` layout/refresh budgets, and zero regressions on Stages 0-7).
 - **Live Linux telemetry integration tests (`cargo test --offline --test telemetry_integration`):** `4 passed; 0 failed`.
 
 ---
@@ -125,19 +125,19 @@ Measured on `--release` builds (`banyux-control-center` binary size: **`2.93 MiB
 
 ---
 
-## 6. Visual QA & Stage 0–7 Regression Verification
+## 6. Visual QA & Stage 0-7 Regression Verification
 
 All 14 headless Xvfb screenshots were captured from the `--release` binary and directly inspected:
 
 - **Stage 8 Primary Views & Interactive States:**
-  - `stage8_backup_recovery_1280x800.png` — Populated `1280×800` view showing 4 honest summary cards (`Documents`, `3.7 GiB Free`, `3 Snapshots`, `No Runs Yet`), source & destination path pills, `Snapshots in Destination (3)` list on dark `#1F2937` slate canvas, and `Snapshot & Restore Inspector` with `Restore Snapshot...` safely disabled until a restore target is chosen.
-  - `stage8_backup_recovery_1280x720.png` — Compact `1280×720` laptop viewport verifying zero horizontal overflow, clean middle-ellipsized paths, and unclipped bottom diagnostics strip + inspector buttons.
-  - `stage8_backup_preview_modal_1280x800.png` — `Confirm User-Folder Backup` modal displaying source/destination paths, file/directory counts, payload size vs `64 MiB` headroom, symlink exclusion breakdown, included/excluded samples, and `Cancel` / `Start Backup` actions.
-  - `stage8_verification_result_1280x800.png` — Post-verification state distinguishing `• Verified` (green), `• Unchecked` (blue), and `• Failed` (red) snapshots, with the tampered snapshot's exact SHA-256 mismatch diagnostic displayed in the inspector and `Restore Snapshot...` disabled.
-  - `stage8_restore_conflict_dialog_1280x720.png` — `Confirm Non-Destructive Restore & Conflict Policy` modal at `1280×720` showing all 3 conflict resolution policies (`Skip existing files`, `Restore only missing files`, `Restore into a new directory`), detected conflict list, and unclipped `Cancel` / `Confirm Restore` footer buttons.
-  - `stage8_progress_and_error_1280x800.png` — Live measured progress bar (`• Backing Up...`, `74/120 file(s) (42 MiB / 64 MiB)`), active `Cancel` button, disabled `Preview & Back Up...`, and `Operation History (1)` displaying a `• Partial Failure` record.
-- **Stage 0–7 Regressions & Stage 9 Placeholder Verified Clean:**
-  - `stage8_reg_dashboard_1280x800.png` (honest Backup & Recovery Quick Access subtitle verified), `stage8_reg_device_health_1280x800.png`, `stage8_reg_task_manager_1280x800.png`, `stage8_reg_storage_analyzer_1280x800.png`, `stage8_reg_network_monitor_1280x800.png`, `stage8_reg_startup_manager_1280x800.png`, `stage8_reg_system_care_1280x800.png`, and `stage8_placeholder_settings_1280x800.png`.
+  - `stage8_backup_recovery_1280x800.png`: Populated `1280×800` view showing 4 summary cards (`Documents`, `3.7 GiB Free`, `3 Snapshots`, `No Runs Yet`), source & destination path pills, `Snapshots in Destination (3)` list on dark `#1F2937` slate canvas, and `Snapshot & Restore Inspector` with `Restore Snapshot...` safely disabled until a restore target is chosen.
+  - `stage8_backup_recovery_1280x720.png`: Compact `1280×720` laptop viewport verifying zero horizontal overflow, clean middle-ellipsized paths, and unclipped bottom diagnostics strip + inspector buttons.
+  - `stage8_backup_preview_modal_1280x800.png`: `Confirm User-Folder Backup` modal displaying source/destination paths, file/directory counts, payload size vs `64 MiB` headroom, symlink exclusion breakdown, included/excluded samples, and `Cancel` / `Start Backup` actions.
+  - `stage8_verification_result_1280x800.png`: Post-verification state distinguishing `• Verified` (green), `• Unchecked` (blue), and `• Failed` (red) snapshots, with the tampered snapshot's exact SHA-256 mismatch diagnostic displayed in the inspector and `Restore Snapshot...` disabled.
+  - `stage8_restore_conflict_dialog_1280x720.png`: `Confirm Non-Destructive Restore & Conflict Policy` modal at `1280×720` showing all 3 conflict resolution policies (`Skip existing files`, `Restore only missing files`, `Restore into a new directory`), detected conflict list, and unclipped `Cancel` / `Confirm Restore` footer buttons.
+  - `stage8_progress_and_error_1280x800.png`: Live measured progress bar (`• Backing Up...`, `74/120 file(s) (42 MiB / 64 MiB)`), active `Cancel` button, disabled `Preview & Back Up...`, and `Operation History (1)` displaying a `• Partial Failure` record.
+- **Stage 0-7 Regressions & Stage 9 Placeholder Verified Clean:**
+  - `stage8_reg_dashboard_1280x800.png` (updated Backup & Recovery Quick Access subtitle verified), `stage8_reg_device_health_1280x800.png`, `stage8_reg_task_manager_1280x800.png`, `stage8_reg_storage_analyzer_1280x800.png`, `stage8_reg_network_monitor_1280x800.png`, `stage8_reg_startup_manager_1280x800.png`, `stage8_reg_system_care_1280x800.png`, and `stage8_placeholder_settings_1280x800.png`.
 
 ---
 

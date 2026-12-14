@@ -1,8 +1,8 @@
-# Native Linux Installation & Distribution Guide — BANYUX Control Center
+# Native Linux Installation & Distribution Guide: BANYUX Control Center
 
-This guide explains how to build, install, launch, verify, package, and safely uninstall **BANYUX Control Center** (`org.banyux.ControlCenter` v0.1.0) on Ubuntu 24.04 LTS, BANYUX OS, and compatible Linux distributions.
+This guide explains how to build, install, launch, package, and safely uninstall **BANYUX Control Center** (`org.banyux.ControlCenter` v0.1.0) on Ubuntu 24.04 LTS, BANYUX OS, and compatible Linux distributions.
 
-> **User-Session Safety Rule:** Always launch `banyux-control-center` as a **standard desktop user** (never as `root` or via `sudo`). Only system-wide installation (`sudo ./scripts/install.sh` or `sudo apt install ...`) uses `sudo`. At runtime, the application intentionally refuses `EUID == 0` so user configuration, Trash, XDG autostart overrides, and personal backups remain owned by your normal user account.
+> **User-Session Safety Rule:** Always launch `banyux-control-center` as a **standard desktop user** (never as `root` or via `sudo`). Only system-wide installation (`sudo ./scripts/install.sh` or `sudo apt install ...`) uses `sudo`. At runtime, the app refuses `EUID == 0` so user config, Trash, XDG autostart overrides, and personal backups stay owned by your normal user account.
 
 ---
 
@@ -10,8 +10,8 @@ This guide explains how to build, install, launch, verify, package, and safely u
 
 Choose **one** of the following methods depending on your setup:
 
-### Option A — System-Wide Native Install (`/usr`, Recommended from Repository or Release Bundle)
-Installs the binary, all 8 PNG sizes (`16×16`–`512×512`) + scalable SVG into `/usr/share/icons/hicolor`, and the validated desktop launcher into `/usr/share/applications` for all desktop users on the machine:
+### Option A: System-Wide Native Install (`/usr`, Recommended from Repository or Release Bundle)
+Installs the binary, all 8 PNG sizes (`16×16` to `512×512`) + scalable SVG into `/usr/share/icons/hicolor`, and the validated desktop launcher into `/usr/share/applications` for all desktop users on the machine:
 
 ```bash
 sudo ./scripts/install.sh
@@ -19,14 +19,14 @@ sudo ./scripts/install.sh
 
 *(If `target/release/banyux-control-center` has not been built yet and `cargo` is in `root`'s `PATH`, `install.sh` builds it automatically; if `rustup` is installed under your user account, run `cargo build --release --locked` first as your normal user, then run `sudo ./scripts/install.sh`.)*
 
-### Option B — Per-User Install (`~/.local`, No `sudo` Required)
+### Option B: Per-User Install (`~/.local`, No `sudo` Required)
 Installs into `~/.local/bin`, `~/.local/share/icons/hicolor`, and `~/.local/share/applications` for the current user only:
 
 ```bash
 ./scripts/install.sh --user
 ```
 
-### Option C — Native Debian / Ubuntu `.deb` Package (Recommended for Multi-PC Distribution)
+### Option C: Native Debian / Ubuntu `.deb` Package (Recommended for Multi-PC Distribution)
 Build once on Ubuntu 24.04 LTS / Debian 13, then install on any compatible machine with automatic `apt` dependency resolution:
 
 ```bash
@@ -57,7 +57,7 @@ sudo dnf install -y gtk4 librsvg2 desktop-file-utils xdg-desktop-portal-gtk gset
 
 **Arch Linux:**
 ```bash
-sudo pacman -S --needed gtk4 librsvg desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
+sudo pacman -Syu --needed gtk4 librsvg desktop-file-utils xdg-desktop-portal-gtk gsettings-desktop-schemas
 ```
 
 ### B. Build Prerequisites (Only Needed When Compiling from Source)
@@ -113,7 +113,7 @@ RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$(pwd)=." \
 
 `scripts/install.sh` performs pre-flight runtime dependency checks (`ldd` + `librsvg` / `glycin` SVG loader detection), atomically installs the binary, installs all 9 `hicolor` icon assets, renders and validates `org.banyux.ControlCenter.desktop`, removes any legacy duplicate `banyux-control-center.desktop` entry owned by BANYUX, and updates desktop/icon caches.
 
-### System-Wide Installation (`/usr` — Recommended)
+### System-Wide Installation (`/usr`, Recommended)
 ```bash
 # Build as normal user first (especially when Rust is installed via ~/.cargo/bin)
 cargo build --release --locked
@@ -122,7 +122,7 @@ cargo build --release --locked
 sudo ./scripts/install.sh
 ```
 
-### Per-User Installation (`~/.local` — Unprivileged)
+### Per-User Installation (`~/.local`, Unprivileged)
 ```bash
 ./scripts/install.sh --user
 ```
@@ -158,7 +158,7 @@ The canonical FreeDesktop launcher template lives at `resources/desktop/org.bany
 
 - **Display Name (`Name=`):** `BANYUX Control Center`
 - **Application ID & Desktop Filename:** `org.banyux.ControlCenter` (`org.banyux.ControlCenter.desktop`)
-- **Launch Mode:** `Terminal=false` and `StartupNotify=true` — launches directly as a native GUI window without opening a terminal or prompting for root privileges.
+- **Launch Mode:** `Terminal=false` and `StartupNotify=true`: launches directly as a native GUI window without opening a terminal or prompting for root privileges.
 - **Executable Resolution (`Exec=` / `TryExec=`):** Written with the exact installed binary path (`<PREFIX>/bin/banyux-control-center`, properly quoted per the FreeDesktop Desktop Entry Specification if `<PREFIX>` contains spaces), so launching from the desktop menu works even when `~/.local/bin` is not exported in the session's login `PATH`.
 - **Single Menu Entry Guarantee (`Categories=System;Monitor;GTK;`):** Uses a single FreeDesktop main category (`System`) with `Monitor;GTK;` subcategories (`0` errors and `0` hints under `desktop-file-validate`) and automatically cleans up any legacy `banyux-control-center.desktop` file owned by BANYUX so the application never appears twice in menus.
 - **Wayland & X11 Window/Dock Matching:**
@@ -255,8 +255,10 @@ Direct ELF inspection (`readelf -d`, `readelf -V`, `ldd`) of `target/release/ban
 
 | Distribution | `glibc` & `GTK4` Version | Support Status | Installation Method |
 |---|---|---|---|
-| **Ubuntu 24.04 LTS (Noble Numbat)** | `glibc 2.39`, `GTK 4.14.2` | **Primary Target — Fully Supported** | `sudo ./scripts/install.sh` or `.deb` (`scripts/build-deb.sh`) |
-| **BANYUX OS** (Ubuntu 24.04 base) | `glibc 2.39`, `GTK 4.14.x` | **Primary Target — Fully Supported** | `sudo ./scripts/install.sh` or `.deb` |
+| Distribution | `glibc` & `GTK4` Version | Support Status | Installation Method |
+|---|---|---|---|
+| **Ubuntu 24.04 LTS (Noble Numbat)** | `glibc 2.39`, `GTK 4.14.2` | **Primary Target (Fully Supported)** | `sudo ./scripts/install.sh` or `.deb` (`scripts/build-deb.sh`) |
+| **BANYUX OS** (Ubuntu 24.04 base) | `glibc 2.39`, `GTK 4.14.x` | **Primary Target (Fully Supported)** | `sudo ./scripts/install.sh` or `.deb` |
 | **Linux Mint 22.x (Wilma / Xia)** | `glibc 2.39`, `GTK 4.14.2` | **Compatible Out of the Box** | `sudo ./scripts/install.sh` or `.deb` |
 | **Debian 13 (Trixie) / Ubuntu 24.10+** | `glibc >= 2.40`, `GTK >= 4.16` | **Compatible Out of the Box** | `sudo ./scripts/install.sh` or `.deb` |
 | **Fedora Workstation 38+ / Arch Linux / openSUSE Tumbleweed** | `glibc >= 2.37`, `GTK >= 4.10` | **Supported** | `sudo ./scripts/install.sh` or `./scripts/install.sh --user` |
@@ -293,7 +295,7 @@ Direct ELF inspection (`readelf -d`, `readelf -V`, `ldd`) of `target/release/ban
 
 ## 11. Known Limitations
 
-1. **Requires `GTK4 >= 4.10` and `glibc >= 2.34`:** Older LTS releases shipping GTK 4.6–4.8 (such as Ubuntu 22.04 LTS and Debian 12) cannot run the binary without a newer GTK4 runtime because Stage 8.1 uses native `GtkFileDialog` multi-selection APIs introduced in GTK 4.10.
+1. **Requires `GTK4 >= 4.10` and `glibc >= 2.34`:** Older LTS releases shipping GTK 4.6-4.8 (such as Ubuntu 22.04 LTS and Debian 12) cannot run the binary without a newer GTK4 runtime because Stage 8.1 uses native `GtkFileDialog` multi-selection APIs introduced in GTK 4.10.
 2. **Linux Desktop Environment Only:** BANYUX Control Center reads Linux kernel pseudo-filesystems (`/proc`, `/sys`, `/etc/os-release`, `statvfs`) and is strictly a Linux GTK4 desktop application (Windows, macOS, and BSD are out of scope).
 3. **`.deb` Packaging & Installation:** `scripts/build-deb.sh` uses `dpkg-deb` natively on Debian/Ubuntu hosts and falls back to a deterministic `deb(5)` v2.0 `ar + tar` builder on non-Debian Linux hosts, while installing `.deb` packages requires `apt`/`dpkg` on Debian/Ubuntu derivatives (on Fedora, Arch, or openSUSE, install directly with `sudo ./scripts/install.sh` or `./scripts/install.sh --user`).
 4. **No Privileged Root Daemon (`pkexec`):** By design, all operations run strictly within the current user's privileges (`System Care` cleans current-user caches/Trash/aged `/tmp` items; `Task Manager` sends `SIGTERM` to user-owned processes; `Startup Manager` manages `~/.config/autostart` and `systemctl --user`). System-wide `/etc` services and `apt` caches are inspected or reported safely as read-only advisories.

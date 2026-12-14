@@ -1,4 +1,4 @@
-# BANYUX Control Center (Stage 5: Network Monitor) — Technical Specification
+# BANYUX Control Center (Stage 5: Network Monitor): Technical Specification
 
 **Date:** 2026-12-03  
 **Branch:** `feat/stage-0-1-dashboard`  
@@ -6,7 +6,7 @@
 **Application ID:** `org.banyux.ControlCenter`  
 **Target OS:** BANYUX OS (Ubuntu 24.04 LTS baseline, GTK 4.10+ API floor, Rust MSRV 1.75)  
 **Target Hardware:** Intel Celeron N4020 dual-core, Intel UHD Graphics 600, 8 GB RAM, 256 GB NVMe SSD + 500 GB HDD  
-**Scope:** Stage 5 (`Network Monitor` module, strictly read-only) — stop completely before Stage 6 (`Startup Manager`).
+**Scope:** Stage 5 (`Network Monitor` module, strictly read-only); stop completely before Stage 6 (`Startup Manager`).
 
 ---
 
@@ -14,7 +14,7 @@
 
 ### Objectives
 1. **Network Interface Inventory:** Enumerate all local Linux network interfaces (Ethernet, Wi-Fi, Cellular/WWAN, Loopback, VPN/Tunnel, Bridge, Virtual/Container) from `/sys/class/net`, `libc::getifaddrs`, and `/proc/net/dev`, distinguishing physical hardware NICs from virtual interfaces and surfacing operational state, link/carrier state, MAC address, IPv4/CIDR, IPv6/CIDR, MTU, kernel driver, and link speed where reliably available.
-2. **Multi-Dimensional Connection Status:** Represent network state honestly across five distinct dimensions — **Interface Up (`IFF_UP`)**, **Link Connected (`carrier` / `operstate`)**, **IP Configured (IPv4 / IPv6 / Link-Local)**, **Default Route Present (`/proc/net/route` & `/proc/net/ipv6_route`)**, and **Internet Reachability (`Not Verified — Passive Local Monitor`)** — never claiming external internet access solely from local IP assignment and never issuing external network probes.
+2. **Multi-Dimensional Connection Status:** Represent network state explicitly across five distinct dimensions: **Interface Up (`IFF_UP`)**, **Link Connected (`carrier` / `operstate`)**, **IP Configured (IPv4 / IPv6 / Link-Local)**, **Default Route Present (`/proc/net/route` & `/proc/net/ipv6_route`)**, and **Internet Reachability (`Not Verified: Passive Local Monitor`)**, never claiming external internet access solely from local IP assignment and never issuing external network probes.
 3. **Live RX/TX Traffic & Bounded History:** Compute per-interface RX/TX byte and packet throughput from `/proc/net/dev` monotonic counter deltas and elapsed wall time, safely handling counter resets/rollovers, rapid manual refreshes (`< 100 ms`), interface appearance/disappearance, and live interface switching, backed by a bounded `30`-sample (`60s` @ `2s`) ring buffer per active interface.
 4. **Lightweight Native GTK4 Traffic Chart:** Render dual-line Download (`#38BDF8`) and Upload (`#22C55E`) throughput history on a single `gtk4::DrawingArea` using Cairo (`0` per-tick widget allocations, auto-scaled readable units, bounded `VecDeque`).
 5. **Non-Blocking Lifecycle & Monitoring Controls:** Provide `Refresh Snapshot`, `Live Monitoring` (`Live` / `Paused`) toggle, sampling interval selector (`1s` / `2s` default / `5s`), and live status readout, driven by page-scoped GLib timers + a lazy, non-overlapping off-thread `NetworkMonitorWorker` that stops cleanly when paused, when leaving `Network Monitor`, or when closing the application.
@@ -109,10 +109,10 @@ For both the overall system and any selected interface, `evaluate_connection_sta
 5. `internet_reachability: InternetReachability` (`NotVerifiedPassive` when routed + global IP; `NoDefaultRoute` when local IP only; `NoLinkOrIp` when down/unconfigured)
 
 Overall headline states:
-- **`Routed Network Active`** (`BadgeTone::Success`) — non-loopback interface up + link + routable IP + default route present (explicitly noting internet reachability is passive/unverified).
-- **`Local Network Only`** (`BadgeTone::Warning`) — interface up + link + IP configured, but **no** default route.
-- **`Link Up — No IP Address`** (`BadgeTone::Warning`) — carrier connected, awaiting DHCP/IP configuration.
-- **`Loopback Only / Offline`** (`BadgeTone::Muted`) — no external link or IP active.
+- **`Routed Network Active`** (`BadgeTone::Success`): non-loopback interface up + link + routable IP + default route present (explicitly noting internet reachability is passive/unverified).
+- **`Local Network Only`** (`BadgeTone::Warning`): interface up + link + IP configured, but **no** default route.
+- **`Link Up: No IP Address`** (`BadgeTone::Warning`): carrier connected, awaiting DHCP/IP configuration.
+- **`Loopback Only / Offline`** (`BadgeTone::Muted`): no external link or IP active.
 
 ### 2.4 Counter Deltas, Rollover Protection & Bounded Ring Buffer
 
@@ -142,18 +142,18 @@ Overall headline states:
    - Compact **Control Strip (`.surface-card`):**
      - Left: System connectivity badge + active default-route summary (`Default Route: wlp2s0 via 192.168.1.1` or `No Default Route`) + DNS summary (`DNS: 1.1.1.1, 8.8.8.8`).
      - Right: **`Live Monitoring`** toggle button (`● Live` `#22C55E`/`#38BDF8` active vs `Paused` muted) + **Interval selector pills** (`1s` | `2s` | `5s`).
-2. **Three Summary Cards Row (`homogeneous = true`, `12px` spacing — matching Stitch `network_monitor/code.html`):**
-   - **Card 1 — Selected Interface Status:** Selected interface name + `Physical`/`Virtual` & `Kind` tag, semantic state badge, and 5-dimension compact status line (`Up • Link OK • IPv4/v6 • Default Route • Internet: Unverified`).
-   - **Card 2 — Download (RX):** Live RX speed (`headline-lg tabular-nums`, `#38BDF8` accent), `Peak (window)` + cumulative `Received: X GiB (N pkts)`.
-   - **Card 3 — Upload (TX):** Live TX speed (`headline-lg tabular-nums`, `#22C55E` accent), `Peak (window)` + cumulative `Sent: Y MiB (M pkts)`.
+2. **Three Summary Cards Row (`homogeneous = true`, `12px` spacing, matching Stitch `network_monitor/code.html`):**
+   - **Card 1: Selected Interface Status:** Selected interface name + `Physical`/`Virtual` & `Kind` tag, semantic state badge, and 5-dimension compact status line (`Up • Link OK • IPv4/v6 • Default Route • Internet: Unverified`).
+   - **Card 2: Download (RX):** Live RX speed (`headline-lg tabular-nums`, `#38BDF8` accent), `Peak (window)` + cumulative `Received: X GiB (N pkts)`.
+   - **Card 3: Upload (TX):** Live TX speed (`headline-lg tabular-nums`, `#22C55E` accent), `Peak (window)` + cumulative `Sent: Y MiB (M pkts)`.
 3. **Lightweight Cairo Traffic History Panel (`.surface-card`):**
-   - Header: `"Traffic History — <iface>"`, auto-scaled ceiling label (`Scale: 2.00 MB/s` or `64 KB/s` minimum floor so idle noise stays flat near bottom!), and `Download (#38BDF8)` / `Upload (#22C55E)` legend.
+   - Header: `"Traffic History: <iface>"`, auto-scaled ceiling label (`Scale: 2.00 MB/s` or `64 KB/s` minimum floor so idle noise stays flat near bottom!), and `Download (#38BDF8)` / `Upload (#22C55E)` legend.
    - `gtk4::DrawingArea` (`content_height = 104`, hexpand): draws `#111827` background, 3 `#1E293B` horizontal grid lines, translucent area under Download, and crisp `2px` anti-aliased polylines from the `30`-sample bounded `VecDeque` (`0` widget churn).
 4. **Two-Column Lower Workspace (`homogeneous = true`, `14px` spacing, `vexpand = true`):**
-   - **Left Panel — Network Interfaces (`GtkListView` positional virtualization, `.surface-panel`):**
+   - **Left Panel: Network Interfaces (`GtkListView` positional virtualization, `.surface-panel`):**
      - Header: `"Network Interfaces"` + count (`"N interfaces"`).
      - Selectable rows showing interface name, `Physical` / `Virtual` + `Kind` badge (`Ethernet`, `Wi-Fi`, `Loopback`, `VPN`, `Virtual`), `Up`/`Down` + `Link` badge, primary IPv4 (or `"No IPv4"`), and live RX/TX rate. Clicking a row switches the entire view, chart, and inspector to that interface!
-   - **Right Panel — Interface & Routing Details (`.surface-card`):**
+   - **Right Panel: Interface & Routing Details (`.surface-card`):**
      - Structured key-value inspector updated in-place:
        - `Type & Scope`: e.g. `Wi-Fi (Physical • driver iwlwifi)` or `Loopback (Virtual)`
        - `State Breakdown`: `Admin Up • Link Connected • IP Configured • Default Route: Yes`

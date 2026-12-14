@@ -1,4 +1,4 @@
-# BANYUX Control Center — GitHub Release (`v0.1.0`) Preparation Report
+# BANYUX Control Center: GitHub Release (`v0.1.0`) Preparation Report
 
 - **Date:** 2026-12-04
 - **Project:** BANYUX Control Center (`org.banyux.ControlCenter`)
@@ -6,7 +6,7 @@
 - **Release Title:** `BANYUX Control Center v0.1.0`
 - **Branch:** `feat/stage-0-1-dashboard`
 - **Release Preparation Commit:** `ce1924b` (`ce1924b968d433b83a326471e03c4b848aea77b8`)
-- **Remote / Publication State:** **Prepared locally only** (`main` untouched at `2fcfd87`, no Git tag created yet, nothing pushed to `origin`, no GitHub Release published yet — awaiting explicit approval).
+- **Remote / Publication State:** **Prepared locally only** (`main` untouched at `2fcfd87`, no Git tag created yet, nothing pushed to `origin`, and no GitHub Release published yet, awaiting explicit approval).
 
 ---
 
@@ -44,7 +44,7 @@ Prepared GitHub Release body markdown: `packaging/release/RELEASE_NOTES_v0.1.0.m
 | Telemetry Integration Tests | `cargo test --offline --test telemetry_integration` | **PASS** (`4 passed; 0 failed`) |
 | GTK4 Lifecycle & Identity (`Xvfb`) | `xvfb-run -a cargo test --offline --test gtk_lifecycle` | **PASS** |
 | Native Installer Workflow (12 Steps) | `cargo test --offline --test installer_workflow` | **PASS** (`1 passed; 0 failed`) |
-| Release Packaging & CI Workflow Test | `cargo test --offline --test release_packaging` | **PASS** (`1 passed; 0 failed` — validates `.deb` `ar`/control/`md5sums`/data, standalone `.tar.gz` install/uninstall without `cargo`, `SHA256SUMS`, `INSTALL.md`, release notes, and workflow YAML) |
+| Release Packaging & CI Workflow Test | `cargo test --offline --test release_packaging` | **PASS** (`1 passed; 0 failed`: validates `.deb` `ar`/control/`md5sums`/data, standalone `.tar.gz` install/uninstall without `cargo`, `SHA256SUMS`, `INSTALL.md`, release notes, and workflow YAML) |
 | Shell Syntax Check | `bash -n scripts/*.sh` | **PASS** |
 | Workflow YAML Parse | Python `yaml.safe_load('.github/workflows/release.yml')` | **PASS** |
 | Checksum Verification | `(cd target/release-assets/v0.1.0 && sha256sum -c SHA256SUMS)` | **PASS** (`3/3 OK`) |
@@ -92,7 +92,7 @@ Prepared GitHub Release body markdown: `packaging/release/RELEASE_NOTES_v0.1.0.m
 
 ## 6. Exact Commands Needed to Publish the Release (After Approval)
 
-### Recommended Path A — Automated Ubuntu 24.04 Build & Release via GitHub Actions
+### Recommended Path A: Automated Ubuntu 24.04 Build & Release via GitHub Actions
 
 Once you approve merging `feat/stage-0-1-dashboard` into `main` and pushing to GitHub (`origin` → `git@github.com:muktiaji13/banyux-control-panel.git`), pushing tag `v0.1.0` will automatically build on a clean `ubuntu-24.04` runner, run every test + `apt` install check, and publish the GitHub Release with all 4 assets:
 
@@ -111,7 +111,7 @@ git tag -a v0.1.0 -m "BANYUX Control Center v0.1.0"
 git push origin v0.1.0
 ```
 
-### Alternative Path B — Upload the Locally Prepared Assets Directly (`gh` CLI or Web UI)
+### Alternative Path B: Upload the Locally Prepared Assets Directly (`gh` CLI or Web UI)
 
 If you prefer to upload the 4 locally generated files in `target/release-assets/v0.1.0/` directly without waiting for GitHub Actions:
 

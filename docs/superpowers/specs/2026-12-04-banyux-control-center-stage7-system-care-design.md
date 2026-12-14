@@ -1,4 +1,4 @@
-# BANYUX Control Center (Stage 7: System Care) — Technical Specification
+# BANYUX Control Center (Stage 7: System Care): Technical Specification
 
 **Date:** 2026-12-04  
 **Branch:** `feat/stage-0-1-dashboard`  
@@ -6,7 +6,7 @@
 **Application ID:** `org.banyux.ControlCenter`  
 **Target OS:** Ubuntu 24.04 LTS / BANYUX OS (GTK `v4_10` API floor, Rust MSRV `1.75`)  
 **Target Hardware:** Intel Celeron N4020 dual-core, Intel UHD Graphics 600, 8 GB RAM, 256 GB NVMe SSD + 500 GB HDD  
-**Scope:** Stage 7 (`System Care` module) — stop completely before Stage 8 (`Backup & Recovery`).
+**Scope:** Stage 7 (`System Care` module); stop completely before Stage 8 (`Backup & Recovery`).
 
 ---
 
@@ -16,7 +16,7 @@
 Provide a calm, trustworthy, low-overhead native GTK4 system maintenance dashboard for Ubuntu 24.04 LTS that helps users understand temporary/cache/Trash storage usage, distinguishes measured bytes from safely reclaimable bytes, and performs strictly allowlisted, descriptor-pinned, explicitly confirmed user-level cleanup without risking active sessions, user documents, browser profiles, or system stability.
 
 ### Goals
-1. **Honest Telemetry & Epistemic Clarity:** Separate **Measured Value**, **Estimated Reclaimable Space**, **Excluded / Unclassified Data**, **Permission-Limited Data**, and **Unavailable Data** across every summary card, category row, and inspector detail.
+1. **Telemetry & Epistemic Clarity:** Separate **Measured Value**, **Estimated Reclaimable Space**, **Excluded / Unclassified Data**, **Permission-Limited Data**, and **Unavailable Data** across every summary card, category row, and inspector detail.
 2. **Curated, Conservative Category Model:** Inspect four user-level cleanup categories (`User Temporary Files`, `Thumbnail Preview Cache`, `Developer & Tooling Caches`, `User Trash`) alongside two strictly read-only informational categories (`Protected & Unclassified ~/.cache`, `System APT Package Cache & Update Advisories`).
 3. **Kernel-Level TOCTOU-Safe Cleanup Engine:** Traverse and unlink eligible user-owned items exclusively via file-descriptor-pinned POSIX calls (`openat` with `O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`, `fstat`, `fstatat` with `AT_SYMLINK_NOFOLLOW`, `st_dev` mount-boundary verification, `st_uid` ownership verification, and `unlinkat`), followed by mandatory post-cleanup filesystem re-verification and an in-memory session audit log.
 4. **Preview & Explicit Irreversible Confirmation:** Allow read-only item & exclusion previews before cleanup, require an explicit confirmation modal detailing scope, exclusions, and irreversibility, and forbid one-click cleanup from summary cards or automatic cleanup on page open.
@@ -32,21 +32,21 @@ Provide a calm, trustworthy, low-overhead native GTK4 system maintenance dashboa
 
 ## 2. Approaches Considered
 
-1. **Approach A — Descriptor-Pinned (`openat`/`unlinkat`) Policy Engine + Streaming Bounded Scanner + Short-Lived Serialized Worker (Selected):**
+1. **Approach A (Selected): Descriptor-Pinned (`openat`/`unlinkat`) Policy Engine + Streaming Bounded Scanner + Short-Lived Serialized Worker:**
    - Uses fixed `SystemCarePaths` roots (configurable in tests, `live_default()` in production), streams `lstat` directory walks into exact `u64` counters plus bounded preview buffers, and performs deletions via RAII `OwnedDirFd` descriptors with `O_NOFOLLOW` and live `fstatat` re-validation before every `unlinkat`.
    - *Trade-offs:* Requires ~350 lines of careful `libc` FFI wrapper code around `openat`/`fdopendir`/`fstatat`/`unlinkat`, but eliminates path-based TOCTOU symlink-swap vulnerabilities, adds zero Cargo dependencies, keeps memory flat on `100,000`-file caches, and leaves `0` background threads when idle.
-2. **Approach B — Standard-Library Path-Based `std::fs::remove_file` / `std::fs::remove_dir_all`:**
+2. **Approach B: Standard-Library Path-Based `std::fs::remove_file` / `std::fs::remove_dir_all`:**
    - *Rejected:* Path-based recursive removal in user-writable directories (`/tmp`, `~/.cache`) is susceptible to mid-traversal directory-to-symlink TOCTOU races and mount-point crossings.
-3. **Approach C — External CLI Subprocesses (`gio trash --empty`, `find /tmp -delete`, `pkexec apt-get clean`):**
+3. **Approach C: External CLI Subprocesses (`gio trash --empty`, `find /tmp -delete`, `pkexec apt-get clean`):**
    - *Rejected:* Violates the zero-shell-command and zero-privilege-escalation safety rules, obscures partial-failure accounting, and introduces external binary behavioral variance.
 
 ---
 
 ## 3. Hard Constraints
 
-- `edition = "2021"`, `rust-version = "1.75"`, `gtk4 = { version = "0.9", features = ["v4_10"] }`, `sysinfo = "0.31"`, `libc = "0.2"` — **zero new crate dependencies**.
+- `edition = "2021"`, `rust-version = "1.75"`, `gtk4 = { version = "0.9", features = ["v4_10"] }`, `sysinfo = "0.31"`, `libc = "0.2"`, with **zero new crate dependencies**.
 - **Zero `.unwrap()` or `.expect()`** in production `src/`.
-- **Zero GTK main-thread filesystem traversal or deletion** (including preview modal opening — previews render pre-sampled bounded metadata from the active snapshot).
+- **Zero GTK main-thread filesystem traversal or deletion** (including preview modal opening: previews render pre-sampled bounded metadata from the active snapshot).
 - **Zero symlink following and zero symlink deletion:** Every `S_IFLNK` encountered during scan or cleanup is never followed, never unlinked, and recorded under `ExclusionSummary.symlinks_skipped`.
 
 ---
@@ -101,7 +101,7 @@ pub enum ScanConfidence {
 
 ### 5.1 Root Containment & Pre-Cleanup Re-Validation
 Before any cleanup executes for `category_id`:
-1. `validate_approved_cleanup_root(paths, category_id)` resolves the exact category target root(s) exclusively from `SystemCarePaths` — UI callers pass only `CareCategoryId` (never raw `PathBuf`s from widget text!), structurally preventing arbitrary-path injection.
+1. `validate_approved_cleanup_root(paths, category_id)` resolves the exact category target root(s) exclusively from `SystemCarePaths`; UI callers pass only `CareCategoryId` (never raw `PathBuf`s from widget text!), structurally preventing arbitrary-path injection.
 2. Verified against hard root guards:
    - Path must be absolute, contain zero `..` (`ParentDir`) components, and have depth `>= 2`.
    - `(st_dev, st_ino)` must never equal `/`, `$HOME`, `$XDG_CACHE_HOME` itself, `$XDG_DATA_HOME` itself, or any system directory (`/etc`, `/usr`, `/var`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`, `/boot`, `/proc`, `/sys`, `/dev`, `/run`).
@@ -112,7 +112,7 @@ Before any cleanup executes for `category_id`:
 - Deletion iterates entries via `OwnedDirFd`, recording:
   - `files_removed: u64`, `dirs_removed: u64`, `bytes_reclaimed: u64` (sum of `st_size` of `unlinkat`-confirmed files)
   - `items_skipped: u64` (symlinks, newly active files, recent files, cross-mount entries)
-  - `failed_items: u64` + bounded redacted error summaries (e.g. `EACCES` on a read-only parent directory) — partial failures continue safely on sibling items and report `CleanupResultStatus::PartialSuccess` or `Failed` honestly.
+  - `failed_items: u64` + bounded redacted error summaries (e.g. `EACCES` on a read-only parent directory); partial failures continue safely on sibling items and report `CleanupResultStatus::PartialSuccess` or `Failed` explicitly.
 - Immediately after `unlinkat` traversal completes (while still holding `job_mutex`), `collect_system_care_snapshot` re-scans all categories on disk so reported post-cleanup category sizes and summary cards reflect verified filesystem reality rather than arithmetic subtraction.
 - Appends a `CleanupAuditRecord` (`timestamp_hms`, `category_title`, `status`, `files_removed`, `bytes_reclaimed`, `items_skipped`, `failed_items`, `verified_remaining_bytes`) to a bounded in-memory ring (`MAX_AUDIT_RECORDS = 20`), storing zero file contents.
 
@@ -129,12 +129,12 @@ Before any cleanup executes for `category_id`:
 Designed for zero outer scrolling and zero clipped labels at both `1280×800` and `1280×720`:
 1. **`PageHeader`:** `"System Care"`, subtitle `"Inspect temporary files, user caches, Trash, and read-only package cache opportunities"`, `Sampled HH:MM:SS`, and `Refresh Scan` button.
 2. **4 Summary Cards (`homogeneous = true`, compact `.sm-summary-card`):**
-   - `Temporary Files` — Estimated reclaimable bytes (`Measured X • Y excluded` or `Not scanned`)
-   - `User Caches` — Reclaimable bytes in Thumbnails + Tooling Caches (`Unclassified X read-only`)
-   - `User Trash` — Reclaimable bytes & item count (`Empty` / `Unavailable` / `N items`)
-   - `Package Cache` — Read-only `/var/cache/apt/archives` `.deb` size (`Unavailable` / `Permission-limited` / `N updates pending`)
+   - `Temporary Files`: Estimated reclaimable bytes (`Measured X • Y excluded` or `Not scanned`)
+   - `User Caches`: Reclaimable bytes in Thumbnails + Tooling Caches (`Unclassified X read-only`)
+   - `User Trash`: Reclaimable bytes & item count (`Empty` / `Unavailable` / `N items`)
+   - `Package Cache`: Read-only `/var/cache/apt/archives` `.deb` size (`Unavailable` / `Permission-limited` / `N updates pending`)
 3. **Scan Status & Confidence Bar (`.surface-card .sm-filter-bar`):**
-   - Displays `StatusBadge` (`Idle`, `Scanning…`, `Verified`, `Partial — Permissions`, `Cleanup Complete` / `Partial Cleanup`), scan summary (`Last scan HH:MM:SS • Reclaimable X of Y measured`), `Scan Now` button, and `Cancel Scan` button.
+   - Displays `StatusBadge` (`Idle`, `Scanning…`, `Verified`, `Partial: Permissions`, `Cleanup Complete` / `Partial Cleanup`), scan summary (`Last scan HH:MM:SS • Reclaimable X of Y measured`), `Scan Now` button, and `Cancel Scan` button.
    - Contains **no** one-click cleanup button.
 4. **Two-Column Main Workspace (`vexpand = true`):**
    - **Left (`Category List + Session Audit Strip`):**

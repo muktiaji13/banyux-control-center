@@ -1,4 +1,4 @@
-# BANYUX Control Center (Stage 0 & Stage 1) — Design Specification
+# BANYUX Control Center (Stage 0 & Stage 1): Design Specification
 
 **Date:** 2026-12-03  
 **Target OS:** BANYUX OS (Ubuntu-based Linux, Ubuntu 24.04 LTS baseline)  
@@ -8,9 +8,9 @@
 
 ## 1. Intent and Purpose
 
-**BANYUX Control Center** is the native desktop system-management application for **BANYUX OS**, an Ubuntu-based Linux distribution. It serves both everyday users checking overall computer health and power users inspecting system resources on modest consumer hardware (4–8 GB RAM, low-power Intel or AMD processors).
+**BANYUX Control Center** is the native desktop system-management application for **BANYUX OS**, an Ubuntu-based Linux distribution. It serves both everyday users checking overall computer health and power users inspecting system resources on modest consumer hardware (4-8 GB RAM, low-power Intel or AMD processors).
 
-The application consolidates eight system-management modules plus an application `Settings` page into **one native GTK4 binary** with zero background daemons, zero automatic startup entries, and zero polling on inactive pages. Its visual identity preserves the **Stitch BANYUX Control Center** dark-slate specification: crisp tonal layering, `1px` low-contrast borders, restrained sky-cyan (`#38BDF8`) accents, semantic status pills, tabular numeric telemetry, and honest hardware reporting.
+The application consolidates eight system-management modules plus an application `Settings` page into **one native GTK4 binary** with zero background daemons, zero automatic startup entries, and zero polling on inactive pages. Its visual identity preserves the **Stitch BANYUX Control Center** dark-slate specification: crisp tonal layering, `1px` low-contrast borders, restrained sky-cyan (`#38BDF8`) accents, semantic status pills, tabular numeric telemetry, and accurate hardware reporting.
 
 This document specifies **Stage 0 (initialization, shared UI shell, centralized configuration, and page placeholders)** and **Stage 1 (live Dashboard with real Linux telemetry)**. Development **must stop completely** after Stage 1 testing and verification to await explicit maintainer approval before Stage 2 (`Device Health`).
 
@@ -26,9 +26,9 @@ This document specifies **Stage 0 (initialization, shared UI shell, centralized 
 5. Implement **Dashboard (Stage 1)** using real Linux telemetry updated **in-place** on existing GTK widgets, with baseline-calibrated CPU and network RX/TX byte-delta throughput, optional CPU thermal sensor handling (`Unavailable` when absent), explicit root filesystem (`/`) identification, `/proc/loadavg` task count, and non-blocking Ubuntu/Linux advisory checks.
 6. Maintain full build and runtime compatibility with **Ubuntu 24.04 LTS** (the BANYUX OS base) as well as non-Ubuntu Linux development hosts (such as Arch Linux).
 
-### Non-Goals (Stage 0–1)
-- Functional implementation of Modules 2–8 (`Device Health` through `Backup & Recovery`) — rendered as styled, informative placeholder views in Stage 0–1.
-- Interactive `Settings` controls (refresh interval editors, theme switches) — rendered as navigation + placeholder view only in Stage 0–1.
+### Non-Goals (Stage 0-1)
+- Functional implementation of Modules 2-8 (`Device Health` through `Backup & Recovery`), rendered as styled placeholder views in Stage 0-1.
+- Interactive `Settings` controls (refresh interval editors, theme switches), rendered as navigation + placeholder view only in Stage 0-1.
 - Privileged Polkit actions, package installation, service modification, process termination, or file deletion.
 - Building the final `.deb` binary package (Stage 0 creates `packaging/debian/` metadata files; full `.deb` packaging and integration happen in Stage 9).
 
@@ -48,9 +48,9 @@ This document specifies **Stage 0 (initialization, shared UI shell, centralized 
 
 ### Mandatory Technology Stack
 - **Language & Build:** Rust (`edition = "2021"`, `rust-version = "1.75"`), Cargo.
-- **GUI:** `gtk4` (`0.9`, `features = ["v4_10"]` — compatible with Ubuntu 24.04's GTK `4.14` and GTK `4.24+`). Pure `gtk4-rs` without `libadwaita`, Electron, Tauri, WebView, React, or Python.
+- **GUI:** `gtk4` (`0.9`, `features = ["v4_10"]`, compatible with Ubuntu 24.04's GTK `4.14` and GTK `4.24+`). Pure `gtk4-rs` without `libadwaita`, Electron, Tauri, WebView, React, or Python.
 - **System Telemetry:**
-  - `sysinfo` (`0.31`, `default-features = false, features = ["system"]` — disables `multithread`/`rayon` so zero background worker threads are spawned).
+  - `sysinfo` (`0.31`, `default-features = false, features = ["system"]`, which disables `multithread`/`rayon` so zero background worker threads are spawned).
   - `libc` (`0.2`, for `statvfs` on `"/"`).
   - Direct Linux `/proc` and `/sys` pseudo-filesystem readers.
 - **Dev Dependencies:** None required (`[dev-dependencies]` kept empty; integration tests use `std::env::temp_dir()` with an RAII cleanup struct).
@@ -70,7 +70,7 @@ This document specifies **Stage 0 (initialization, shared UI shell, centralized 
 12. Cancel or stop unnecessary monitoring when leaving a page or closing the application.
 
 ### Security Rules
-- Never run the GUI as root (detect `libc::geteuid() == 0` at startup and print a warning/refuse or display a non-root warning banner; specifically, refuse root GUI launch cleanly with an explanatory stderr message unless overridden in tests, or warn clearly—**Builder Call:** refuse running GUI as `euid == 0` in `main.rs` with a clear stderr message per *"Never run the entire GUI as root"*).
+- Never run the GUI as root (detect `libc::geteuid() == 0` at startup and print a warning/refuse or display a non-root warning banner; specifically, refuse root GUI launch cleanly with an explanatory stderr message unless overridden in tests, or warn clearly. **Builder Call:** refuse running GUI as `euid == 0` in `main.rs` with a clear stderr message per *"Never run the entire GUI as root"*).
 - Never use unrestricted shell execution (`sh -c`) for system management.
 - Treat all `/proc`, `/sys`, and `/var` reads as potentially unavailable or `EACCES`-restricted.
 - Require explicit user confirmation for any future destructive actions (Stages 3, 4, 6, 7, 8).
@@ -101,19 +101,19 @@ All five commands must pass cleanly with zero warnings/errors:
 
 ## 5. Locked Technical Decisions & Stage Roadmap
 
-### Locked Decisions (1–10)
+### Locked Decisions (1-10)
 1. **8 Core Modules + Separate `Settings` Route:**
    - **Core Modules (`CoreModule` / `PageId`):**
-     - Stage 1: `Dashboard` (`"dashboard"`) — **Implemented in Stage 1**.
-     - Stage 2: `Device Health` (`"device-health"`) — Placeholder: CPU/memory details, temperature sensors, SMART storage health, battery status, hardware overview, and on-demand diagnostic scan.
-     - Stage 3: `Task Manager` (`"task-manager"`) — Placeholder: Live process table (PID, name, CPU%, RAM, status), search, sorting, inspection, and confirmed termination.
-     - Stage 4: `Storage Analyzer` (`"storage-analyzer"`) — Placeholder: Mounted partitions, capacity breakdown, large file discovery, folder/cache analysis, and confirmed cleanup.
-     - Stage 5: `Network Monitor` (`"network-monitor"`) — Placeholder: Network interfaces, link status, IP addresses, RX/TX counters, and live throughput graph.
-     - Stage 6: `Startup Manager` (`"startup-manager"`) — Placeholder: Autostart entries, enabled/disabled state inspection, and confirmed startup toggling.
-     - Stage 7: `System Care` (`"system-care"`) — Placeholder: Package update status, failed `systemd` services, system warnings, diagnostic recommendations, and log overview.
-     - Stage 8: `Backup & Recovery` (`"backup-recovery"`) — Placeholder: Ubuntu-compatible backup locations, backup history, restore point overview, and backup/restore actions.
+     - Stage 1: `Dashboard` (`"dashboard"`): **Implemented in Stage 1**.
+     - Stage 2: `Device Health` (`"device-health"`), Placeholder: CPU/memory details, temperature sensors, SMART storage health, battery status, hardware overview, and on-demand diagnostic scan.
+     - Stage 3: `Task Manager` (`"task-manager"`), Placeholder: Live process table (PID, name, CPU%, RAM, status), search, sorting, inspection, and confirmed termination.
+     - Stage 4: `Storage Analyzer` (`"storage-analyzer"`), Placeholder: Mounted partitions, capacity breakdown, large file discovery, folder/cache analysis, and confirmed cleanup.
+     - Stage 5: `Network Monitor` (`"network-monitor"`), Placeholder: Network interfaces, link status, IP addresses, RX/TX counters, and live throughput graph.
+     - Stage 6: `Startup Manager` (`"startup-manager"`), Placeholder: Autostart entries, enabled/disabled state inspection, and confirmed startup toggling.
+     - Stage 7: `System Care` (`"system-care"`), Placeholder: Package update status, failed `systemd` services, system warnings, diagnostic recommendations, and log overview.
+     - Stage 8: `Backup & Recovery` (`"backup-recovery"`), Placeholder: Ubuntu-compatible backup locations, backup history, restore point overview, and backup/restore actions.
    - **Application Configuration Route:**
-     - `Settings` (`"settings"`) — Placeholder (not counted as a 9th core module): Centralized refresh interval tuning, theme preference, and application settings (backed by `src/config.rs`).
+     - `Settings` (`"settings"`), Placeholder (not counted as a 9th core module): Centralized refresh interval tuning, theme preference, and application settings (backed by `src/config.rs`).
    - *(Stage 9 covers full integration, `.deb` packaging, optimization, and final QA.)*
 2. **CPU Baseline Calibration:**
    - `/proc/stat` reports cumulative boot ticks; a single sample cannot compute real CPU load.
@@ -125,7 +125,7 @@ All five commands must pass cleanly with zero warnings/errors:
    - Read cumulative `rx_bytes` (field 0 after `:`) and `tx_bytes` (field 8 after `:`) from `/proc/net/dev`.
    - Store `prev: Option<(String, u64, u64, Instant)>`. On matching interface with `elapsed >= 0.1s` and monotonic counters (`curr >= prev`), compute `bytes_per_sec = ((curr - prev) as f64 / elapsed_secs) as u64` and return `NetworkState::Active { iface, rx_bytes_per_sec, tx_bytes_per_sec }`.
    - On first sample, interface change, or counter reset (`curr < prev`), store the new baseline and return `NetworkState::Calibrating { iface }` (rendered as `"Measuring…"`). When `elapsed < 0.1s` (rapid manual click), retain the last settled rate for that interface if available.
-   - When no non-loopback interface is active, clear baseline and return `NetworkState::Offline` (badge `"Offline"` muted, Download/Upload `"—"`).
+   - When no non-loopback interface is active, clear baseline and return `NetworkState::Offline` (badge `"Offline"` muted, Download/Upload `"-"`).
 4. **Optional CPU Temperature Sensor:**
    - Probe `/sys/class/hwmon/hwmon*` (`name` + `temp*_label` + `temp*_input` in millidegrees Celsius within `(0, 150_000)`), prioritizing CPU package drivers (`k10temp`, `zenpower`, `coretemp`, `cpu_thermal`, `thinkpad`, `acpitz`), with fallback to `/sys/class/thermal/thermal_zone*` (`x86_pkg_temp`, `cpu-thermal`, `acpitz`).
    - Returns `Option<f32>`. When `None`, the CPU card badge renders `"Unavailable"` in muted text (`#9CA3AF`), and neither the card nor Overall System Status flags an error or warning.
@@ -152,7 +152,7 @@ All five commands must pass cleanly with zero warnings/errors:
 - **Binary & Package Name:** `banyux-control-center` (`0.1.0`)
 - **License:** `GPL-3.0-or-later` (`LICENSE` + `Cargo.toml` + `packaging/debian/copyright`)
 - **Debian Maintainer & Cargo Author:** `Mukutist <banyux-dev@mukutist.my.id>`
-- **Designated Project Contacts:** `support@mukutist.my.id` (support), `security@mukutist.my.id` (security) — reserved for display in `Settings` / About during their designated stage, not fully implemented in Stage 0–1.
+- **Designated Project Contacts:** `support@mukutist.my.id` (support), `security@mukutist.my.id` (security), reserved for display in `Settings` / About during their designated stage, not fully implemented in Stage 0-1.
 
 ---
 
@@ -199,7 +199,7 @@ All five commands must pass cleanly with zero warnings/errors:
    - Left: `Welcome back, <username>` (`headline-lg`), subtitle `System overview for <hostname> • Uptime <formatted_uptime>` (`body-sm` muted).
    - Right: `Sampled HH:MM:SS` (`mono-sm` muted, `tabular-nums`) + secondary button `Refresh Snapshot` (`refresh.svg` + label).
 3. **Overall System Status Banner (`src/ui/pages/dashboard.rs`):**
-   - Left: `40×40` semantic icon box (`verified_user.svg`) + title (`System Healthy` / `System Advisories Active` / `Critical Resource Pressure`) + `StatusBadge` (`All Core Checks Passed` / `<N> Advisories` / `Immediate Review Recommended`) + honest 1-line summary naming CPU thermals (or noting thermal sensor unavailable), memory, and root filesystem (`/`).
+   - Left: `40×40` semantic icon box (`verified_user.svg`) + title (`System Healthy` / `System Advisories Active` / `Critical Resource Pressure`) + `StatusBadge` (`All Core Checks Passed` / `<N> Advisories` / `Immediate Review Recommended`) + 1-line summary naming CPU thermals (or noting thermal sensor unavailable), memory, and root filesystem (`/`).
    - Right: Secondary elevated button `Review Advisories` → switches stack to `PageId::SystemCare`.
 4. **4 Metric Cards (`src/ui/components/metric_card.rs`):**
    - `MetricCard` supports two clean variants sharing the exact same outer card container (`#1F2937`, `1px #334155` border, `8px` radius, `16px` padding) and header row (accent icon + `title-sm` muted title on left, `mono-sm` right-aligned header tag):
@@ -210,17 +210,17 @@ All five commands must pass cleanly with zero warnings/errors:
      - **`DualRateMetricCard` (used for Network Activity):**
        - Header: `wifi.svg` / `lan.svg` + `"Network Activity"` | right tag (`"<iface>"` in `#22C55E` when active/calibrating, `"Offline"` in `#9CA3AF` when disconnected).
        - Body rows (2 key-value rows):
-         - `Download` (`body-sm` muted) | `<rate>` (`mono-md #F9FAFB tabular-nums`, e.g., `"1.42 MB/s"`, `"Measuring…"`, or `"—"`).
-         - `Upload` (`body-sm` muted) | `<rate>` (`mono-md #9CA3AF tabular-nums`, e.g., `"240 KB/s"`, `"Measuring…"`, or `"—"`).
+         - `Download` (`body-sm` muted) | `<rate>` (`mono-md #F9FAFB tabular-nums`, e.g., `"1.42 MB/s"`, `"Measuring…"`, or `"-"`).
+         - `Upload` (`body-sm` muted) | `<rate>` (`mono-md #9CA3AF tabular-nums`, e.g., `"240 KB/s"`, `"Measuring…"`, or `"-"`).
 5. **Lower 2-Column Section (`gtk4::Box` / responsive layout):**
-   - **Left (`hexpand`, weight 7) — Recent System Alerts:**
+   - **Left (`hexpand`, weight 7), Recent System Alerts:**
      - Header: `"Recent System Alerts"` (`headline-md`) | `"<N> active"` (`label-md` muted).
-     - List body: Diff-checked against previous `Vec<SystemAdvisory>` so GTK child rows only rebuild when advisories actually change. Each row shows semantic icon, title, `StatusBadge` (`Advisory` / `Warning` / `Critical` / `Update`), 1-line description, and clickable link button (`"Inspect"` / `"View"`) switching to the target `PageId`. When empty, displays `"No active system alerts — memory, thermals, and root filesystem (/) are within normal limits."`
-   - **Right (`hexpand`, weight 5) — Quick Access:**
+     - List body: Diff-checked against previous `Vec<SystemAdvisory>` so GTK child rows only rebuild when advisories actually change. Each row shows semantic icon, title, `StatusBadge` (`Advisory` / `Warning` / `Critical` / `Update`), 1-line description, and clickable link button (`"Inspect"` / `"View"`) switching to the target `PageId`. When empty, displays `"No active system alerts: memory, thermals, and root filesystem (/) are within normal limits."`
+   - **Right (`hexpand`, weight 5), Quick Access:**
      - Heading `"Quick Access"` (`headline-md`) + 3 interactive Stitch cards (`chevron_right.svg`):
-       1. `Device Health` — `"Inspect hardware sensors & diagnostics"` → `PageId::DeviceHealth`
-       2. `Task Manager` — `"<N> active tasks • Inspect or end processes"` (updated in-place from `/proc/loadavg`) → `PageId::TaskManager`
-       3. `Backup & Recovery` — `"Configure system snapshots & restore points"` → `PageId::BackupRecovery`
+       1. `Device Health`: `"Inspect hardware sensors & diagnostics"` → `PageId::DeviceHealth`
+       2. `Task Manager`: `"<N> active tasks • Inspect or end processes"` (updated in-place from `/proc/loadavg`) → `PageId::TaskManager`
+       3. `Backup & Recovery`: `"Configure system snapshots & restore points"` → `PageId::BackupRecovery`
 
 ---
 

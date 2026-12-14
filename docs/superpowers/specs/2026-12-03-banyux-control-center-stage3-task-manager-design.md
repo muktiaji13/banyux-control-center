@@ -1,25 +1,25 @@
-# BANYUX Control Center (Stage 3: Task Manager) — Design Specification
+# BANYUX Control Center (Stage 3: Task Manager): Design Specification
 
 **Date:** 2026-12-03  
 **Branch:** `feat/stage-0-1-dashboard`  
 **Application ID:** `org.banyux.ControlCenter`  
 **Target OS:** BANYUX OS (Ubuntu 24.04 LTS baseline, GTK 4.10+ API floor, Rust MSRV 1.75)  
 **Target Hardware Baseline:** Entry-level Intel Celeron N4020 dual-core, 8 GB RAM  
-**Scope:** Stage 3 (`Task Manager` module) ONLY — stop completely before Stage 4 (`Storage Analyzer`).
+**Scope:** Stage 3 (`Task Manager` module) ONLY; stop completely before Stage 4 (`Storage Analyzer`).
 
 ---
 
 ## 1. Intent, Goals, Non-Goals, and Constraints
 
 ### Intent
-Replace the Stage 0–2 `Task Manager` placeholder with a fast, truthful, native GTK4 process monitor and inspector tailored for entry-level hardware, matching the Stitch dark-slate visual reference (`task_manager/code.html`) and Stage 1–2 lifecycle conventions.
+Replace the Stage 0-2 `Task Manager` placeholder with a fast, truthful, native GTK4 process monitor and inspector built for entry-level hardware, matching the Stitch dark-slate visual reference (`task_manager/code.html`) and Stage 1-2 lifecycle conventions.
 
 ### Goals
 - Enumerate real Linux processes directly from `/proc` with minimal syscalls and heap allocations while `Task Manager` is the active page.
 - Present a responsive, virtualized GTK4 process list displaying **Process Name**, **PID**, **User/Owner**, **CPU Usage %**, **Memory Usage (RSS)**, and **Process State**.
 - Provide instant in-memory sorting (`CPU` descending default, `Memory`, `Name`, `PID`) and instant in-memory search/filtering (`Name` or `PID`, plus `All System` / `User Processes` scope toggle) without rescanning `/proc`.
-- Provide a live **Selected Process Details** side panel with `Name`, `PID`, `Owner`, `State`, `CPU Usage`, `CPU Time`, `Resident Memory`, `Threads`, `Priority (Nice)`, and on-demand `/proc/[pid]/cmdline` inspection with honest permission/kernel-thread reporting.
-- Support safe, confirmed, graceful `SIGTERM` termination strictly limited to eligible user-owned processes via `libc::kill` with PID-reuse (`starttime`) re-verification — never shelling out, never invoking `sudo`/`pkexec`, and never targeting `PID 1`, `PID 2`, kernel threads, protected session daemons, or other users' processes.
+- Provide a live **Selected Process Details** side panel with `Name`, `PID`, `Owner`, `State`, `CPU Usage`, `CPU Time`, `Resident Memory`, `Threads`, `Priority (Nice)`, and on-demand `/proc/[pid]/cmdline` inspection with explicit permission/kernel-thread reporting.
+- Support safe, confirmed, graceful `SIGTERM` termination strictly limited to eligible user-owned processes via `libc::kill` with PID-reuse (`starttime`) re-verification, never shelling out, never invoking `sudo`/`pkexec`, and never targeting `PID 1`, `PID 2`, kernel threads, protected session daemons, or other users' processes.
 
 ### Non-Goals & Anti-Goals
 - No Stage 4+ features (`Storage Analyzer`, `Network Monitor`, `Startup Manager`, `System Care`, `Backup & Recovery`, or full `Settings`).
@@ -46,10 +46,10 @@ Replace the Stage 0–2 `Task Manager` placeholder with a fast, truthful, native
 
 ### GTK4 Process Table Architecture
 1. **Approach A (Selected): Virtualized `gtk4::ListView` + `gtk4::SingleSelection` + `gtk4::SignalListItemFactory` backed by `gtk4::StringList` + Pinned Stitch Sortable Header**
-   - Uses core GTK 4.0 virtualization so only ~18–25 visible row widgets exist regardless of total process count; mutates bound row widgets in place when the displayed PID sequence is unchanged and updates `StringList` via `splice` while preserving selection and scroll offset when order/membership changes.
+   - Uses core GTK 4.0 virtualization so only ~18-25 visible row widgets exist regardless of total process count; mutates bound row widgets in place when the displayed PID sequence is unchanged and updates `StringList` via `splice` while preserving selection and scroll offset when order/membership changes.
    - *Trade-off:* Requires explicit fixed column widths shared between the custom Stitch header row and row item factory, in exchange for 100% predictable dark-slate styling, zero GObject subclass boilerplate, and O(visible rows) widget memory.
 2. **Approach B (Rejected): Rebuilding `gtk4::ListBox` / `gtk4::Grid` rows on every tick**
-   - *Why rejected:* Instantiating 250–400 multi-widget rows creates thousands of GTK widgets, inflates `RssAnon`, and causes layout stutter on a dual-core Celeron N4020.
+   - *Why rejected:* Instantiating 250-400 multi-widget rows creates thousands of GTK widgets, inflates `RssAnon`, and causes layout stutter on a dual-core Celeron N4020.
 
 ---
 
@@ -77,7 +77,7 @@ Replace the Stage 0–2 `Task Manager` placeholder with a fast, truthful, native
   - On sample `0` (after startup or `reset_baseline()`), records `prev_global_ticks` and `prev_proc_ticks` and reports `cpu_ready = false` with `cpu_percent = 0.0`.
   - On subsequent samples where `delta_global = cur_global_ticks.saturating_sub(prev_global_ticks) > 0`:
     `cpu_percent = ((delta_proc as f64 / delta_global as f64) * 100.0) as f32`, clamped to `0.0..=100.0`.
-    Because `/proc/stat`'s aggregate `cpu` line sums ticks across all logical cores, per-process percentages are normalized to `0–100%` of total machine capacity (matching Dashboard/Device Health CPU % and Stitch `task_manager/code.html`).
+    Because `/proc/stat`'s aggregate `cpu` line sums ticks across all logical cores, per-process percentages are normalized to `0-100%` of total machine capacity (matching Dashboard/Device Health CPU % and Stitch `task_manager/code.html`).
   - If `/proc/stat` is unavailable in a minimal environment, falls back to wall-clock `elapsed_secs * clk_tck * logical_cores`.
   - Dead processes are evicted automatically every sample by replacing `prev_proc_ticks` with `next_proc_ticks`.
 - **On-Demand Command Line Inspection (`read_process_cmdline`):**
@@ -95,7 +95,7 @@ Replace the Stage 0–2 `Task Manager` placeholder with a fast, truthful, native
   - `scope: ProcessScope` (`AllSystem` default, or `UserProcesses` filtering `uid == Some(current_uid) && !is_kernel_thread`)
   - `sort_by: ProcessSortColumn` (`Cpu` default, `Memory`, `Name`, `Pid`)
   - `sort_order: SortOrder` (`Descending` default for `Cpu`/`Memory`, `Ascending` default for `Name`/`Pid`)
-- `query_processes(entries: &[ProcessEntry], query: &TaskManagerQuery, current_uid: u32) -> Vec<usize>` operates strictly on the cached `TaskManagerSnapshot.processes` slice — **never** touching `/proc`.
+- `query_processes(entries: &[ProcessEntry], query: &TaskManagerQuery, current_uid: u32) -> Vec<usize>` operates strictly on the cached `TaskManagerSnapshot.processes` slice, **never** touching `/proc`.
 
 ### 3.3 Safe Process Termination (`SIGTERM` Only)
 - `check_termination_eligibility(proc: &ProcessEntry, current_uid: u32, self_pid: u32) -> Result<(), TerminateDenyReason>`:

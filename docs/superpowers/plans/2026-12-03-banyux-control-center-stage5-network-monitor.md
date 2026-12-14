@@ -16,7 +16,7 @@
 - `gtk4` `v4_10` API floor only (no GTK 4.12+ symbols).
 - Zero new crate dependencies in `Cargo.toml`.
 - Strictly read-only local observation: zero packet capture, external pings/probes, port/ARP scans, network mutations, or Wi-Fi secret access.
-- Distinguish `Interface Up`, `Link Connected`, `IP Configured`, `Default Route Present`, and `Internet Reachability (Not Verified Passive)` — never claim internet connectivity from IP presence alone.
+- Distinguish `Interface Up`, `Link Connected`, `IP Configured`, `Default Route Present`, and `Internet Reachability (Not Verified Passive)`; never claim internet connectivity from IP presence alone.
 - Never report unavailable link speed (`-1`, `0`, `EINVAL`, `u32::MAX`) or missing MAC (`00:00:00:00:00:00` on `lo`/tunnels) as valid zeros or disconnected failures.
 - Responsive without clipping or horizontal scrollbars at `1280×800` and `1280×720`.
 

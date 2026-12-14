@@ -1,10 +1,10 @@
-# BANYUX Control Center — Stage 9: Settings & Application Configuration Final Engineering Report
+# BANYUX Control Center: Stage 9 Settings & Application Configuration Final Engineering Report
 
 - **Date:** 2026-12-04
 - **Project:** BANYUX Control Center (`org.banyux.ControlCenter` v0.1.0, `GPL-3.0-or-later`)
 - **Branch:** `feat/stage-0-1-dashboard`
 - **Baseline Commit (Stage 8.1 Approved):** `6652238`
-- **Stage Scope:** Final planned feature stage — dedicated application **Settings** page and centralized configuration persistence (`8` core system-management modules + `1` separate `Settings` page; **no 9th core module**, **no Stage 10**)
+- **Stage Scope:** Final planned feature stage: dedicated application **Settings** page and centralized configuration persistence (`8` core system-management modules + `1` separate `Settings` page; **no 9th core module**, **no Stage 10**)
 - **Target Platform:** Ubuntu 24.04 LTS / BANYUX OS (`edition = "2021"`, `rust-version = "1.75"`, `gtk4 = "0.9"` `v4_10`)
 - **Target Hardware:** Intel Celeron N4020 (2 cores, 8 GB RAM, Intel UHD Graphics 600, 256 GB NVMe SSD + 500 GB SATA HDD)
 - **Cargo Dependencies Added:** `0` (`gtk4 = "0.9"`, `sysinfo = "0.31"`, `libc = "0.2"` unchanged)
@@ -43,7 +43,7 @@ Before modifying code, the repository was audited end-to-end across navigation, 
 
 - **System, Dark & Light Modes (`src/ui/theme.rs`):**
   - `ThemePreference::System` inspects `org.gnome.desktop.interface` safely via `SettingsSchemaSource::lookup(..., true)` + `schema.has_key("color-scheme")` / `has_key("gtk-theme")` + `Settings::new_full` (zero `g_critical` aborts in minimal/headless containers), honors `GTK_THEME` and pre-override `GtkSettings` dark hints (`resolve_theme_from_system_values_with_hint`), and defaults safely to BANYUX `Dark` when no desktop schema is present.
-  - Uses GTK 4.20+ `gtk-interface-color-scheme` when present on `GtkSettings` and falls back cleanly to `gtk-application-prefer-dark-theme` on GTK 4.10–4.18 (Ubuntu 24.04 LTS), eliminating runtime GTK warnings across all GTK4 versions.
+  - Uses GTK 4.20+ `gtk-interface-color-scheme` when present on `GtkSettings` and falls back cleanly to `gtk-application-prefer-dark-theme` on GTK 4.10-4.18 (Ubuntu 24.04 LTS), eliminating runtime GTK warnings across all GTK4 versions.
   - Attaches `resources/style_light.css` at `STYLE_PROVIDER_PRIORITY_APPLICATION + 1` in `Light` mode and detaches it in `Dark` mode.
   - `register_theme_listener` returns an RAII `ThemeListenerGuard` that disconnects `gio::Settings` signal handlers when all listeners drop or when leaving `ThemePreference::System`.
 - **Dynamic SVG Icon Re-Tinting (`src/ui/icons.rs`) & Light Cairo Chart (`src/ui/pages/network_monitor.rs`):**
@@ -54,7 +54,7 @@ Before modifying code, the repository was audited end-to-end across navigation, 
 
 - **Settings UI (`SettingsPage`):**
   - Compact two-column native GTK4 layout fitting cleanly within both `1280×800` and `1280×720` (including when the 2-line startup recovery banner is visible):
-    - **Left Card (`Live Monitoring Refresh Intervals`):** Preset pills + `−`/`+` steppers (`2s–30s`) for `Dashboard`, `Device Health`, and `Task Manager`; `1s` / `2s` / `5s` segmented selector for `Network Monitor`; explicit note confirming `0` background timers on event-driven modules.
+    - **Left Card (`Live Monitoring Refresh Intervals`):** Preset pills + `−`/`+` steppers (`2s-30s`) for `Dashboard`, `Device Health`, and `Task Manager`; `1s` / `2s` / `5s` segmented selector for `Network Monitor`; explicit note confirming `0` background timers on event-driven modules.
     - **Right Column (`Appearance & Theme` + `Application & Configuration`):** `System Default`, `Dark (BANYUX Slate)`, and `Light` selector cards with live `Active: Dark / Light` badge; read-only Mukutist identity/version/App ID/contacts/license metadata and middle-ellipsized XDG `Config File` path with full tooltip.
     - **Bottom Action & Feedback Strip:** Status badge (`Saved`, `Unsaved`, `Recovery Notice`, `Defaults Restored`, `Save Error`) + tooltipped feedback label + `Reset to Defaults`, `Discard Changes`, and `Save & Apply`.
 - **Live Synchronization & Timer Rescheduling (`BanyuxShell`):**
@@ -65,11 +65,11 @@ Before modifying code, the repository was audited end-to-end across navigation, 
 
 ## 3. Independent Adversarial Reviews & Resolutions
 
-### 3.1 Phase A — Pre-Implementation Adversarial Design Review (`d5bfd77a-bdcf-4b9c-9305-93cb6a210c46`)
+### 3.1 Phase A: Pre-Implementation Adversarial Design Review (`d5bfd77a-bdcf-4b9c-9305-93cb6a210c46`)
 
-Audited the Stage 9 specification and plan before coding; all **13 design findings (`6 Critical`, `5 Important`, `2 Minor`)** — covering `GtkStack` weak-ref lifecycle, dynamic icon name/tone tracking, Light CSS child-label specificity, headless `GSettings` schema lookup, `mkdirat` + `O_NOFOLLOW` leaf directory creation, two-pass `parse_conf`, and `1280×720` height budget — were folded into the specification and plan prior to Task 1.
+Audited the Stage 9 specification and plan before coding; all **13 design findings (`6 Critical`, `5 Important`, `2 Minor`)**, covering `GtkStack` weak-ref lifecycle, dynamic icon name/tone tracking, Light CSS child-label specificity, headless `GSettings` schema lookup, `mkdirat` + `O_NOFOLLOW` leaf directory creation, two-pass `parse_conf`, and `1280×720` height budget, were folded into the specification and plan prior to Task 1.
 
-### 3.2 Phase C — Post-Implementation Adversarial Code Review (`bf86befe-ecfb-4b36-bf8e-edb56da74b81`)
+### 3.2 Phase C: Post-Implementation Adversarial Code Review (`bf86befe-ecfb-4b36-bf8e-edb56da74b81`)
 
 Audited the complete Stage 9 diff across all 15 review categories and reported **`0 Critical`**, **`3 Important`**, and **`6 Minor`** findings. Every finding was reproduced with failing `RED` regression tests and resolved to `GREEN` (plus one visual QA disabled-pill polish caught during screenshot inspection):
 
@@ -87,11 +87,11 @@ Audited the complete Stage 9 diff across all 15 review categories and reported *
 
 ---
 
-## 4. Verification Scenarios & Full Stage 0–9 Regression Results
+## 4. Verification Scenarios & Full Stage 0-9 Regression Results
 
 All **80** automated unit/integration tests plus the full multi-stage headless GTK4 `gtk_lifecycle` harness pass with **zero warnings** (`cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings` clean):
 
-- **`cargo test --offline --lib`:** `76 passed; 0 failed` (`config::tests` `5/5`, `ui::tests` `3/3`, plus all Stage 1–8.1 collectors, parsers, and engines).
+- **`cargo test --offline --lib`:** `76 passed; 0 failed` (`config::tests` `5/5`, `ui::tests` `3/3`, plus all Stage 1-8.1 collectors, parsers, and engines).
 - **`cargo test --offline --test telemetry_integration`:** `4 passed; 0 failed`.
 - **`xvfb-run -a cargo test --offline --test gtk_lifecycle`:** Passed 100%, verifying all **10 mandatory Stage 9 scenarios**:
   1. Launch with default configuration (`DefaultMissingFile`, `Dark`, `4s/4s/5s/2s`, zero implicit disk writes).
@@ -124,11 +124,11 @@ Measured on the optimized ThinLTO release binary (`target/release/banyux-control
 
 | Profile Scenario | Resolution | Steady CPU (`% of 1 core`) | `RssAnon` (Private Heap) | `Pss` | `VmRSS` | Net Memory Delta |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Settings` — Dark (Default) | `1280×800` | **`0.000%`** (`0` ticks / `4.51s`) | `25.5 MiB` (`26,072 kB`) | `67.5 MiB` | `97.1 MiB` | **`0 kB`** |
-| `Settings` — Dark (Default) | `1280×720` | **`0.000%`** (`0` ticks / `3.51s`) | `25.5 MiB` (`26,080 kB`) | `66.8 MiB` | `96.4 MiB` | **`0 kB`** |
-| `Settings` — Light (`dashboard=6s, net=5s`) | `1280×800` | **`0.000%`** (`0` ticks / `4.52s`) | `25.5 MiB` (`26,140 kB`) | `67.0 MiB` | `96.6 MiB` | **`0 kB`** |
-| `Settings` — Light (`dashboard=6s, net=5s`) | `1280×720` | **`0.000%`** (`0` ticks / `3.51s`) | `25.5 MiB` (`26,064 kB`) | `67.2 MiB` | `96.7 MiB` | **`0 kB`** |
-| `Settings` — Recovery Notice Banner | `1280×720` | **`0.000%`** (`0` ticks / `3.04s`) | `25.6 MiB` (`26,264 kB`) | `67.4 MiB` | `97.0 MiB` | **`0 kB`** |
+| `Settings` (Dark, Default) | `1280×800` | **`0.000%`** (`0` ticks / `4.51s`) | `25.5 MiB` (`26,072 kB`) | `67.5 MiB` | `97.1 MiB` | **`0 kB`** |
+| `Settings` (Dark, Default) | `1280×720` | **`0.000%`** (`0` ticks / `3.51s`) | `25.5 MiB` (`26,080 kB`) | `66.8 MiB` | `96.4 MiB` | **`0 kB`** |
+| `Settings` (Light, `dashboard=6s, net=5s`) | `1280×800` | **`0.000%`** (`0` ticks / `4.52s`) | `25.5 MiB` (`26,140 kB`) | `67.0 MiB` | `96.6 MiB` | **`0 kB`** |
+| `Settings` (Light, `dashboard=6s, net=5s`) | `1280×720` | **`0.000%`** (`0` ticks / `3.51s`) | `25.5 MiB` (`26,064 kB`) | `67.2 MiB` | `96.7 MiB` | **`0 kB`** |
+| `Settings` (Recovery Notice Banner) | `1280×720` | **`0.000%`** (`0` ticks / `3.04s`) | `25.6 MiB` (`26,264 kB`) | `67.4 MiB` | `97.0 MiB` | **`0 kB`** |
 
 ### 5.3 Direct Visual QA Inspection (`1280×800` & `1280×720`, Dark & Light)
 

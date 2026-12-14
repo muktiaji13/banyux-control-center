@@ -1,6 +1,6 @@
 # BANYUX Control Center v0.1.0
 
-**BANYUX Control Center** (`org.banyux.ControlCenter`) is a lightweight, native Rust + GTK4 system-management desktop application engineered for **BANYUX OS**, **Ubuntu 24.04 LTS**, and compatible Linux desktops—including entry-level hardware such as Intel Celeron N4020 dual-core laptops with integrated graphics and 4–8 GB RAM.
+**BANYUX Control Center** (`org.banyux.ControlCenter`) is a lightweight native Rust + GTK4 system management app built for **BANYUX OS**, **Ubuntu 24.04 LTS**, and compatible Linux desktops, including entry-level hardware such as Intel Celeron N4020 dual-core laptops with integrated graphics and 4-8 GB RAM.
 
 It runs strictly as a standard desktop user application with **zero background daemons**, **zero root (`pkexec`) escalation**, and **zero idle polling on inactive pages**.
 
@@ -49,14 +49,14 @@ Confirm that the output prints **`OK`** before installing.
 
 ## Quick Installation
 
-### Option 1 — Ubuntu 24.04 LTS / BANYUX OS / Linux Mint 22 / Debian 13+ (`.deb`)
+### Option 1: Ubuntu 24.04 LTS / BANYUX OS / Linux Mint 22 / Debian 13+ (`.deb`)
 
 ```bash
 sudo apt update
 sudo apt install -y ./banyux-control-center_0.1.0_amd64.deb
 ```
 
-### Option 2 — Portable Tarball (`.tar.gz` — System-Wide `/usr` or Per-User `~/.local`)
+### Option 2: Portable Tarball (`.tar.gz`, System-Wide `/usr` or Per-User `~/.local`)
 
 ```bash
 # Install GTK4 & SVG runtime packages first if not already present (see INSTALL.md)
@@ -80,11 +80,11 @@ Launch **BANYUX Control Center** from your desktop Application Menu / GNOME Sear
 
 ### ABI-Verified Compatible Distributions (Theoretical / Binary-Symbol Verified)
 Direct ELF inspection confirms `banyux-control-center` links only against `libc.so.6` (`GLIBC_2.34` maximum required version; `GLIBC_2.39` weak), `libgtk-4.so.1` (`GTK >= 4.10` symbols only), `libgio-2.0.so.0`, `libgobject-2.0.so.0`, `libglib-2.0.so.0`, `libcairo.so.2`, and `libgcc_s.so.1`:
-- **BANYUX OS & Ubuntu 24.04 LTS (Noble Numbat)** (`glibc 2.39`, `GTK 4.14.2`) — `.deb` or `.tar.gz`
-- **Ubuntu 24.10+** (`glibc >= 2.40`, `GTK >= 4.16`) — `.deb` or `.tar.gz`
-- **Linux Mint 22.x (Wilma / Xia)** (`glibc 2.39`, `GTK 4.14.2`) — `.deb` or `.tar.gz`
-- **Debian 13 (Trixie)** (`glibc >= 2.40`, `GTK >= 4.16`) — `.deb` or `.tar.gz`
-- **Fedora Workstation 38+ / openSUSE Tumbleweed** (`glibc >= 2.37`, `GTK >= 4.10`) — `.tar.gz`
+- **BANYUX OS & Ubuntu 24.04 LTS (Noble Numbat)** (`glibc 2.39`, `GTK 4.14.2`): `.deb` or `.tar.gz`
+- **Ubuntu 24.10+** (`glibc >= 2.40`, `GTK >= 4.16`): `.deb` or `.tar.gz`
+- **Linux Mint 22.x (Wilma / Xia)** (`glibc 2.39`, `GTK 4.14.2`): `.deb` or `.tar.gz`
+- **Debian 13 (Trixie)** (`glibc >= 2.40`, `GTK >= 4.16`): `.deb` or `.tar.gz`
+- **Fedora Workstation 38+ / openSUSE Tumbleweed** (`glibc >= 2.37`, `GTK >= 4.10`): `.tar.gz`
 
 ### Unsupported Distributions
 - **Ubuntu 22.04 LTS (Jammy)** (`GTK 4.6`) and **Debian 12 (Bookworm)** (`GTK 4.8.3`): Unsupported because selective multi-file/folder backup dialogs require `GtkFileDialog` (`GTK >= 4.10`).

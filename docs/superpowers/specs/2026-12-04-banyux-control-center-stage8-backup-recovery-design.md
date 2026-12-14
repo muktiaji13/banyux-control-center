@@ -1,4 +1,4 @@
-# BANYUX Control Center (Stage 8: Backup & Recovery) — Technical Specification
+# BANYUX Control Center (Stage 8: Backup & Recovery): Technical Specification
 
 **Date:** 2026-12-04  
 **Branch:** `feat/stage-0-1-dashboard`  
@@ -6,22 +6,22 @@
 **Application ID:** `org.banyux.ControlCenter`  
 **Target OS:** Ubuntu 24.04 LTS / BANYUX OS (`gtk4 = 0.9` with `v4_10` API floor, Rust `edition = "2021"`, `rust-version = "1.75"`)  
 **Target Hardware:** Intel Celeron N4020 dual-core, Intel UHD Graphics 600, 8 GB RAM, 256 GB NVMe SSD + 500 GB HDD  
-**Scope:** Stage 8 (`Backup & Recovery` module) — stop completely after Stage 8 and wait for explicit approval before Stage 9.
+**Scope:** Stage 8 (`Backup & Recovery` module); stop completely after Stage 8 and wait for explicit approval before Stage 9.
 
 ---
 
 ## 1. Intent, Product Scope, Non-Goals & Anti-Goals
 
 ### 1.1 Intent
-Deliver a transparent, fail-safe, native GTK4 **user-data Backup & Recovery** module for Ubuntu 24.04 LTS / BANYUX OS that lets users select a source directory and a backup destination directory, preview backup contents and exclusions before writing, create streaming SHA-256–manifested snapshot bundles staged atomically on disk, independently verify snapshot integrity without restoring, preview restore conflicts against a user-chosen target directory, and restore safely under an explicit non-destructive conflict policy with full operation history and cancellation support.
+Deliver a transparent, fail-safe, native GTK4 **user-data Backup & Recovery** module for Ubuntu 24.04 LTS / BANYUX OS that lets users select a source directory and a backup destination directory, preview backup contents and exclusions before writing, create streaming SHA-256-manifested snapshot bundles staged atomically on disk, independently verify snapshot integrity without restoring, preview restore conflicts against a user-chosen target directory, and restore safely under an explicit non-destructive conflict policy with full operation history and cancellation support.
 
 ### 1.2 User Stories & Acceptance Criteria
 
 | ID | User Story | Acceptance Criteria |
 | :--- | :--- | :--- |
 | **US-1: Select & Preview Backup** | As a user, I want to pick a source folder and backup destination via GTK4 folder choosers and preview exact file counts, estimated size, free space, and excluded items before starting a backup. | Source and destination can be chosen via `gtk4::FileDialog::select_folder`; overlapping, identical, or forbidden system paths are rejected; read-only source preview scan reports regular file count, directory count, total bytes, destination `statvfs` free bytes, and itemized exclusions (symlinks, sockets/FIFOs/devices, cross-mount subtrees, permission-denied items) with bounded sample previews. |
-| **US-2: Atomic Streaming Backup** | As a user, I want backups to stream safely without modifying my source files, exhausting RAM on multi-GB files, or leaving half-written backups marked as valid if interrupted. | Source is opened strictly read-only (`O_RDONLY \| O_NOFOLLOW`); payload is streamed in `64 KiB` buffers into `.banyux-staging-<ts>-<pid>-<seq>/` with `O_CREAT \| O_EXCL \| O_NOFOLLOW`; concurrent mid-backup file mutations are detected via pre/post `fstat` and flagged honestly (`UncertainModified`); `manifest.v1.banyux` is sealed with its own SHA-256 and `fsync`ed; bundle finalizes via `RENAME_NOREPLACE` without overwriting existing backups; cancelled or failed runs remove their staging dir and are never marked valid. |
-| **US-3: Standalone Integrity Verification** | As a user, I want to verify an existing backup's integrity without restoring it, even if the backup came from an external USB drive or was corrupted on disk. | Treats both `manifest.v1.banyux` and `payload/` as untrusted input; validates schema version, `manifest_sha256` seal, path normalization, duplicate-free entries, safe octal modes, header totals, `O_NOFOLLOW` payload file types/sizes/SHA-256 digests, and walks `payload/` to flag any unexpected unlisted files or symlinks; reports honest `IntegrityStatus`: `Verified`, `Failed`, `Incomplete`, or `Unsupported`. |
+| **US-2: Atomic Streaming Backup** | As a user, I want backups to stream safely without modifying my source files, exhausting RAM on multi-GB files, or leaving half-written backups marked as valid if interrupted. | Source is opened strictly read-only (`O_RDONLY \| O_NOFOLLOW`); payload is streamed in `64 KiB` buffers into `.banyux-staging-<ts>-<pid>-<seq>/` with `O_CREAT \| O_EXCL \| O_NOFOLLOW`; concurrent mid-backup file mutations are detected via pre/post `fstat` and flagged explicitly (`UncertainModified`); `manifest.v1.banyux` is sealed with its own SHA-256 and `fsync`ed; bundle finalizes via `RENAME_NOREPLACE` without overwriting existing backups; cancelled or failed runs remove their staging dir and are never marked valid. |
+| **US-3: Standalone Integrity Verification** | As a user, I want to verify an existing backup's integrity without restoring it, even if the backup came from an external USB drive or was corrupted on disk. | Treats both `manifest.v1.banyux` and `payload/` as untrusted input; validates schema version, `manifest_sha256` seal, path normalization, duplicate-free entries, safe octal modes, header totals, `O_NOFOLLOW` payload file types/sizes/SHA-256 digests, and walks `payload/` to flag any unexpected unlisted files or symlinks; reports `IntegrityStatus`: `Verified`, `Failed`, `Incomplete`, or `Unsupported`. |
 | **US-4: Safe Previewed Restore & Conflict Resolution** | As a user, I want to preview conflicts before restoring to a chosen directory and choose a clear non-destructive conflict policy without risking existing files. | Rejects `/`, `/home`, `/root`, bare mount roots, and system directories as direct restore targets; compares validated snapshot entries against target directory off-thread; presents conflicts and requires explicit confirmation under one of 3 policies: `SkipExisting`, `RestoreOnlyMissing`, or `RestoreIntoNewDirectory` (no mass-overwrite in MVP); verifies each payload file's SHA-256 while streaming into `.banyux-restore-*.tmp` before `RENAME_NOREPLACE` commit; strips `setuid`/`setgid`/`sticky` and group/world write bits; never executes restored files or invokes `sudo`/`pkexec`. |
 | **US-5: Progress, Cancellation & Operation History** | As a user, I want accurate progress, safe cancellation, and detailed session history including partial failures. | Coalesced off-thread progress updates (`<= 12.5 Hz`) drive a real byte/file progress bar without blocking GTK; `Cancel` cleanly aborts previews, verifications, staged backups (cleaning staging), and restores (unlinking only the in-flight `.tmp` file while preserving existing and already-committed files); bounded operation history (`MAX_HISTORY_RECORDS = 30`) records `Backup`, `Verify`, and `Restore` outcomes with succeeded/skipped/failed counts and error diagnostics. |
 
@@ -34,23 +34,23 @@ Deliver a transparent, fail-safe, native GTK4 **user-data Backup & Recovery** mo
 
 ## 2. Approaches Considered
 
-1. **Approach A — Descriptor-Pinned Snapshot Bundle Directory (`banyux-backup-<ts>-<id>/`) with Staging-to-`RENAME_NOREPLACE` + Self-Sealed `manifest.v1.banyux` + Pure-Rust Streaming FIPS 180-4 SHA-256 (Selected):**
+1. **Approach A (Selected): Descriptor-Pinned Snapshot Bundle Directory (`banyux-backup-<ts>-<id>/`) with Staging-to-`RENAME_NOREPLACE` + Self-Sealed `manifest.v1.banyux` + Pure-Rust Streaming FIPS 180-4 SHA-256:**
    - Stores each backup as an immutable-by-convention bundle directory containing `manifest.v1.banyux` and `payload/`, staged in `.banyux-staging-.../` on the destination filesystem and atomically renamed into place via `RENAME_NOREPLACE`.
    - Implements standard FIPS PUB 180-4 SHA-256 in ~130 lines of safe, zero-`unsafe` Rust (verified against official NIST vectors and cross-checked against `gtk4::glib::Checksum` in tests), keeping `Cargo.toml` at **zero new dependencies** and keeping the backend 100% UI-independent.
    - *Trade-offs:* Uses one inode per backed-up file on the destination filesystem rather than a single archive blob, but enables `O(1)`-RAM streaming, selective missing-file restore without scanning a multi-GB tarball, zero USTAR/PAX header parsing attack surface, and direct emergency readability on any Linux file manager.
-2. **Approach B — Single-File USTAR/PAX Archive Container:**
+2. **Approach B: Single-File USTAR/PAX Archive Container:**
    - *Rejected:* Requires complex PAX extended header generation/parsing for paths `> 100` bytes and sizes `> 8 GiB`, forces sequential multi-GB scans for selective restores, and carries classic tar path/link extraction pitfalls without adding compression or deduplication value under zero-dependency constraints.
-3. **Approach C — Subprocess Wrapper Around `tar` / `rsync` / `sha256sum`:**
+3. **Approach C: Subprocess Wrapper Around `tar` / `rsync` / `sha256sum`:**
    - *Rejected:* Violates project zero-shell discipline, weakens descriptor-pinned `O_NOFOLLOW` guarantees, complicates per-file cancellation and partial-failure accounting, and couples behavior to external CLI locale/output formatting.
 
 ---
 
 ## 3. Hard Engineering & Platform Constraints
 
-- **Toolchain & Dependencies:** `edition = "2021"`, `rust-version = "1.75"`, `gtk4 = { version = "0.9", features = ["v4_10"] }`, `sysinfo = "0.31"`, `libc = "0.2"` — **zero new crates**.
+- **Toolchain & Dependencies:** `edition = "2021"`, `rust-version = "1.75"`, `gtk4 = { version = "0.9", features = ["v4_10"] }`, `sysinfo = "0.31"`, `libc = "0.2"`, with **zero new crates**.
 - **Error Discipline:** **Zero `.unwrap()` or `.expect()`** in production Stage 8 code (`src/system/backup_recovery.rs` and `src/ui/pages/backup_recovery.rs`).
 - **Bounded Memory:** Streaming `64 KiB` (`65_536 B`) I/O buffer reused across file operations; manifest size capped at `MAX_MANIFEST_BYTES = 64 MiB` and `MAX_MANIFEST_ENTRIES = 250_000`; preview sample lists capped at `MAX_PREVIEW_FILES = 64` and `MAX_PREVIEW_EXCLUSIONS = 32` (`MAX_DIAGNOSTIC_ERRORS = 64`). Peak worker heap delta during a `64+ MiB` large-file backup must remain `< 2 MiB`.
-- **Stage 0–7 Isolation:** Zero shared mutable state with `SystemCare` or Stages 1–6; `0` periodic timers on `PageId::BackupRecovery`; lazy page construction in `BanyuxShell`; clean layout at both `1280×800` and `1280×720`.
+- **Stage 0-7 Isolation:** Zero shared mutable state with `SystemCare` or Stages 1-6; `0` periodic timers on `PageId::BackupRecovery`; lazy page construction in `BanyuxShell`; clean layout at both `1280×800` and `1280×720`.
 
 ---
 
@@ -68,12 +68,12 @@ Because `lstat(path)` and `open(path, O_NOFOLLOW)` only inspect the final path c
 Source scanning and backup traversal descend up to `MAX_BACKUP_DEPTH = 32` using `O_NOFOLLOW`:
 - **Included:** Regular files (`S_IFREG`) and directories (`S_IFDIR`) on the same `st_dev` as `source_root`.
 - **Excluded (recorded in `BackupExclusionBreakdown` + bounded sample list, never followed/copied):**
-  1. `SymlinkSkipped` — any `S_IFLNK` file or directory.
-  2. `CrossMountSkipped` — any entry where `st_dev != source_root_dev` (mount points / FUSE portals).
-  3. `SpecialFileSkipped` — sockets (`S_IFSOCK`), FIFOs (`S_IFIFO`), block/char devices (`S_IFBLK`, `S_IFCHR`).
-  4. `ReservedArtifactSkipped` — `.banyux-staging-*` or `.banyux-restore-*` temporary artifacts.
-  5. `PermissionDenied` — unreadable directories or files (`EACCES` / `EPERM`), recorded as partial exclusions/warnings rather than silent omissions.
-  6. `DepthLimitSkipped` — entries exceeding `MAX_BACKUP_DEPTH`.
+  1. `SymlinkSkipped`: any `S_IFLNK` file or directory.
+  2. `CrossMountSkipped`: any entry where `st_dev != source_root_dev` (mount points / FUSE portals).
+  3. `SpecialFileSkipped`: sockets (`S_IFSOCK`), FIFOs (`S_IFIFO`), block/char devices (`S_IFBLK`, `S_IFCHR`).
+  4. `ReservedArtifactSkipped`: `.banyux-staging-*` or `.banyux-restore-*` temporary artifacts.
+  5. `PermissionDenied`: unreadable directories or files (`EACCES` / `EPERM`), recorded as partial exclusions/warnings rather than silent omissions.
+  6. `DepthLimitSkipped`: entries exceeding `MAX_BACKUP_DEPTH`.
 
 ---
 
@@ -83,8 +83,8 @@ Source scanning and backup traversal descend up to `MAX_BACKUP_DEPTH = 32` using
 Inside `<destination_parent>/`:
 - In-flight staging (never valid): `.banyux-staging-<YYYYMMDD-HHMMSS>-<pid>-<seq>/` (mode `0o700`)
 - Finalized snapshot bundle: `banyux-backup-<YYYYMMDD-HHMMSS>-<seq4>/` (mode `0o755` & user umask, committed via `RENAME_NOREPLACE`)
-  - `manifest.v1.banyux` — Versioned, self-sealed UTF-8 manifest
-  - `payload/` — Backed-up directory & regular-file tree
+  - `manifest.v1.banyux`: Versioned, self-sealed UTF-8 manifest
+  - `payload/`: Backed-up directory & regular-file tree
 
 ### 5.2 `manifest.v1.banyux` Specification
 
@@ -177,7 +177,7 @@ manifest_sha256	<64-lowercase-hex-sha256-of-all-bytes-up-to-and-including----END
 
 ---
 
-## 8. Worker Lifecycle, GTK4 UI & Stage 0–7 Integration
+## 8. Worker Lifecycle, GTK4 UI & Stage 0-7 Integration
 
 ### 8.1 `BackupRecoveryWorker`
 - Lives in `src/system/backup_recovery.rs`, using **independent epochs per stream** (`dest_list_epoch`, `source_preview_epoch`, `restore_preview_epoch`, and serialized `job_epoch`) so destination refreshes never clobber an active source or restore preview modal.
@@ -185,8 +185,8 @@ manifest_sha256	<64-lowercase-hex-sha256-of-all-bytes-up-to-and-including----END
 - `shutdown()` & `Drop`: signals `cancel` and `join()`s all worker handles cleanly; `0` threads remain when idle (`!is_worker_spawned()`).
 
 ### 8.2 Native GTK4 `BackupRecoveryPage` Layout (`1280×800` & `1280×720`)
-1. **`PageHeader`:** `"Backup & Recovery"` — `"Back up user directories with SHA-256 manifests, verify snapshot integrity, and restore safely"`, `Sampled HH:MM:SS`, and `Refresh Snapshots` button.
-2. **4 Honest Summary Cards (`.surface-card .sm-summary-card`):** `Selected Source`, `Destination Space`, `Snapshots in Destination`, and `Latest Operation`.
+1. **`PageHeader`:** `"Backup & Recovery"` (`"Back up user directories with SHA-256 manifests, verify snapshot integrity, and restore safely"`), `Sampled HH:MM:SS`, and `Refresh Snapshots` button.
+2. **4 Summary Cards (`.surface-card .sm-summary-card`):** `Selected Source`, `Destination Space`, `Snapshots in Destination`, and `Latest Operation`.
 3. **Two-Row Selector & Live Progress Bar Card (`.surface-card`, responsive down to `960px`):**
    - Row 1: `Source` path pill (`hexpand`, `EllipsizeMode::Middle`) + `[Choose Source…]` (`gtk4::FileDialog::select_folder`, ignoring `DialogError::Dismissed`) and `Destination` path pill + `[Choose Destination…]`.
    - Row 2: `StatusBadge` + measured `gtk4::ProgressBar` (`160px`) + tabular monospace status text (`hexpand`) + `[Preview & Back Up…]` (`btn-primary`) + `[Cancel]` (`btn-secondary`).
@@ -203,11 +203,11 @@ manifest_sha256	<64-lowercase-hex-sha256-of-all-bytes-up-to-and-including----END
 
 ### 9.1 Required Automated Tests
 - **Unit & Integration (`src/system/backup_recovery.rs`):** NIST FIPS 180-4 SHA-256 vectors + `glib::Checksum` parity; manifest v1 round-trip, percent-encoding (`\n`/`\t` filenames), malformed syntax, unknown `V2` schema (`Unsupported`), tampered `manifest_sha256`, duplicate paths, `../` & `\` traversal, `04755` setuid rejection; source/destination overlap & forbidden roots; symlinks & external symlink targets untouched; FIFOs & cross-`st_dev` mounts skipped; permission-denied (`0o000`) partial exclusions; mid-backup file mutation (`UncertainModified`); simulated `ENOSPC` disk-full cleanup of staging & `.tmp` restore files; corrupt payload SHA-256 mismatch caught on both Verify and Restore (zero corrupt target file created!); unmanifested extra file in `payload/` caught; all 3 conflict policies (`SkipExisting`, `RestoreOnlyMissing`, `RestoreIntoNewDirectory`); target directory symlink race (`ELOOP` destination escape block); permission sanitization (`setuid`/`setgid`/`0o022`/`.desktop` `+x` stripped); large streaming file (`16+ MiB`) & many files (`1,500+` files); cancellation during backup & restore; worker lifecycle & `shutdown()` join; static check for zero production `.unwrap()`/`.expect()`.
-- **GTK4 Lifecycle (`tests/gtk_lifecycle.rs`):** Empty/populated states, honest summary cards, `Verify Integrity` & `Restore Snapshot…` gating, modal realization (`Backup Preview`, `Restore Preview & Conflict Dialog`, `Diagnostics`), stale worker epoch isolation, `< 25 ms` UI refresh at `1280×800` & `1280×720`, `0` periodic timers, worker idle exit, `GtkStack` drop check, and full Stage 0–7 regression pass.
+- **GTK4 Lifecycle (`tests/gtk_lifecycle.rs`):** Empty/populated states, summary cards, `Verify Integrity` & `Restore Snapshot…` gating, modal realization (`Backup Preview`, `Restore Preview & Conflict Dialog`, `Diagnostics`), stale worker epoch isolation, `< 25 ms` UI refresh at `1280×800` & `1280×720`, `0` periodic timers, worker idle exit, `GtkStack` drop check, and full Stage 0-7 regression pass.
 
 ### 9.2 Performance Budget (Intel Celeron N4020)
 - **Idle CPU & Timers:** `0.000%` steady-state CPU, `0` periodic timers, `0` idle worker threads.
 - **Peak Heap During Large-File (`64 MiB`) Backup:** `< 2 MiB` live Rust heap delta (`64 KiB` streaming buffer).
 - **GTK Main-Loop Responsiveness:** `10 ms` probe median `< 15 ms`, p95 `< 35 ms` during active multi-file backup/verify/restore.
 - **Repeated Operation Drift:** Near-zero heap growth across `30` repeated backup/verify/list cycles.
-- **Visual QA:** Capture and directly inspect `1280×800` and `1280×720` screenshots covering Backup page (empty & populated), Backup Preview modal, Verification result (`Verified` & `Failed`), Restore Preview & Conflict dialog, Progress/Error state, and Stage 0–7 regression pages.
+- **Visual QA:** Capture and directly inspect `1280×800` and `1280×720` screenshots covering Backup page (empty & populated), Backup Preview modal, Verification result (`Verified` & `Failed`), Restore Preview & Conflict dialog, Progress/Error state, and Stage 0-7 regression pages.

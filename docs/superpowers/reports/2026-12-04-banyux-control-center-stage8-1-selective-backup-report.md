@@ -1,4 +1,4 @@
-# BANYUX Control Center — Stage 8.1: Selective Backup & Restore Final Engineering Report
+# BANYUX Control Center: Stage 8.1 Selective Backup & Restore Final Engineering Report
 
 - **Date:** 2026-12-04
 - **Project:** BANYUX Control Center (`org.banyux.ControlCenter` v0.1.0, `GPL-3.0-or-later`)
@@ -38,7 +38,7 @@ Before modifying any code, the Stage 8 implementation was audited end-to-end acr
 
 1. **Duplicate Prevention (`merge_incremental_source_paths`):** Deduplicates exact normalized paths, non-symlink canonical file paths (with cached parent canonicalization), and directory `(effective_dev, st_ino)` pairs on add, capping top-level selections at `MAX_SELECTED_SOURCES = 256` with an explicit banner notice.
 2. **Never Silently Discarding Invalid Selections:** Symlinks, virtual GIO/MTP URIs (`file.path() == None`), FIFOs/sockets/device nodes, missing paths, unreadable files/folders, bare mount parents (`/`, `/home`, `/media`, `/mnt`, `/run/media`, unmounted `/media/<user>`), forbidden system hierarchies (`/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/var`, `/boot`, `/snap`, `/root`), `.banyux-staging-*` / `banyux-backup-*` artifacts, and sources overlapping the destination remain **visibly listed** as `SourceValidationStatus::Invalid { reason }` and disable **Preview & Back Up…** until removed or resolved.
-3. **Reachability-Verified Overlap Deduplication (`RedundantOverlap`):** Evaluates surviving folders from shallowest to deepest and marks nested files or subfolders `RedundantOverlap` **only** when reachable from the covering folder on the same filesystem without crossing symlinks, sub-mounts, unreadable intermediate directories, `banyux-backup-*` exclusions, `MAX_BACKUP_DEPTH` (`32`), or `MAX_REL_PATH_BYTES` (`4096 B`) — including verifying that nested subfolders do not contain deeper entries (`d33/...`) that the ancestor folder's 32-depth cap would skip.
+3. **Reachability-Verified Overlap Deduplication (`RedundantOverlap`):** Evaluates surviving folders from shallowest to deepest and marks nested files or subfolders `RedundantOverlap` **only** when reachable from the covering folder on the same filesystem without crossing symlinks, sub-mounts, unreadable intermediate directories, `banyux-backup-*` exclusions, `MAX_BACKUP_DEPTH` (`32`), or `MAX_REL_PATH_BYTES` (`4096 B`), including verifying that nested subfolders do not contain deeper entries (`d33/...`) that the ancestor folder's 32-depth cap would skip.
 4. **Case-Folded Collision-Safe Archive Layout (`payload/`):**
    - **Unique source leaf names** (folded via full Unicode `c.to_uppercase().flat_map(|u| u.to_lowercase())` for ext4 + exFAT/VFAT safety) map to `payload/<exact_leaf_name>` (`payload/thesis.pdf`, `payload/Documents/...`).
    - **Colliding top-level names** (e.g., `~/work/Report.pdf` and `~/personal/report.pdf`, or `~/a/config` file + `~/b/config` folder) are isolated under deterministic `1`-based wrapper directories `payload/source-NN-<parent_slug>/<exact_leaf_name>` (`payload/source-01-work/Report.pdf` and `payload/source-02-personal/report.pdf`), preventing accidental file overwrite or directory merging.
@@ -48,11 +48,11 @@ Before modifying any code, the Stage 8 implementation was audited end-to-end acr
 
 ## 3. Independent Adversarial Reviews & Security Resolutions
 
-### 3.1 Phase A — Pre-Implementation Adversarial Design Review (`5455020a-9393-4f79-9a3d-3e07abbe80cb`)
+### 3.1 Phase A: Pre-Implementation Adversarial Design Review (`5455020a-9393-4f79-9a3d-3e07abbe80cb`)
 
 Audited the Stage 8.1 specification and plan across 16 threat vectors before coding; all **23 findings (`8 Critical`, `10 Important`, `5 Minor`)** were integrated directly into [2026-12-04-banyux-control-center-stage8-1-selective-backup-design.md](../specs/2026-12-04-banyux-control-center-stage8-1-selective-backup-design.md).
 
-### 3.2 Phase C — Post-Implementation Adversarial Code Review (`eb2c757d-d135-4e91-b6f2-ece01d83cea5`)
+### 3.2 Phase C: Post-Implementation Adversarial Code Review (`eb2c757d-d135-4e91-b6f2-ece01d83cea5`)
 
 Audited the complete Stage 8.1 implementation across 20 threat vectors and identified **14 findings (`3 Critical`, `6 Important`, `5 Minor`)**. Every finding was reproduced with failing `RED` regression tests and fixed to `GREEN`:
 
@@ -79,7 +79,7 @@ Audited the complete Stage 8.1 implementation across 20 threat vectors and ident
 
 All **80** automated tests across all 4 Cargo test targets pass (`0` failures, `0` ignored, `cargo fmt --check` clean, `cargo clippy --offline --all-targets -- -D warnings` with `0` warnings):
 
-- **Unit & Engine Tests (`cargo test --offline --lib`):** `72 passed; 0 failed` — including all **16 mandatory practical scenarios**:
+- **Unit & Engine Tests (`cargo test --offline --lib`):** `72 passed; 0 failed`, including all **16 mandatory practical scenarios**:
   1. Single regular file backup, verify & restore (`thesis.pdf`, `0o640` + mtime preserved)
   2. Multiple files from the same directory
   3. Multiple files from different directories with colliding case-folded names (`~/work/Report.pdf` + `~/personal/report.pdf` → `source-01-work/Report.pdf` & `source-02-personal/report.pdf`)
@@ -97,7 +97,7 @@ All **80** automated tests across all 4 Cargo test targets pass (`0` failures, `
   15. Restore with `RestoreIntoNewDirectory` (`restored-<snapshot_id>`) + mid-stream cancellation cleanup on both backup and restore
   16. Full backward compatibility verifying, listing, and restoring pre-Stage-8.1 `execute_backup` snapshots
 - **Binary Metadata Tests (`cargo test --offline --bins`):** `3 passed; 0 failed`.
-- **GTK4 Headless Lifecycle & UI Regression Tests (`xvfb-run -a cargo test --offline --test gtk_lifecycle`):** `1 passed; 0 failed` (covers incremental additions, duplicate skipping, overlap & invalid badges, `Invalid` blocking `Preview & Back Up…`, checkbox & highlighted-row removal, `Clear All`, pinned `SourceSelectionReport` preview callback, `70 → 10` snapshot shrink without `BorrowMutError`, `WeakRef` modal disposal, `1280×800` & `1280×720` layout/slot-refresh latency, and Stage 0–8 regressions).
+- **GTK4 Headless Lifecycle & UI Regression Tests (`xvfb-run -a cargo test --offline --test gtk_lifecycle`):** `1 passed; 0 failed` (covers incremental additions, duplicate skipping, overlap & invalid badges, `Invalid` blocking `Preview & Back Up…`, checkbox & highlighted-row removal, `Clear All`, pinned `SourceSelectionReport` preview callback, `70 → 10` snapshot shrink without `BorrowMutError`, `WeakRef` modal disposal, `1280×800` & `1280×720` layout/slot-refresh latency, and Stage 0-8 regressions).
 - **Live Linux Telemetry Integration Tests (`cargo test --offline --test telemetry_integration`):** `4 passed; 0 failed`.
 
 ---
@@ -114,7 +114,7 @@ All **80** automated tests across all 4 Cargo test targets pass (`0` failures, `
 | Workload / Metric | Type | Measured Result | Budget / Target | Status |
 | --- | --- | --- | --- | --- |
 | **Release Binary Size (`banyux-control-center`)** | Live OS | **`3.11 MiB`** (`3,264,992 B`) | Lightweight native binary, `0` new deps | PASS |
-| **Steady Idle CPU on `Backup & Recovery` (`1280×800` & `1280×720`)** | Live OS | **`0.000%`** (`0` kernel ticks over `3.5–4.5 s`, `0` timers) | `0%` idle background polling | PASS |
+| **Steady Idle CPU on `Backup & Recovery` (`1280×800` & `1280×720`)** | Live OS | **`0.000%`** (`0` kernel ticks over `3.5-4.5 s`, `0` timers) | `0%` idle background polling | PASS |
 | **Steady Process Memory (`1280×800` populated)** | Live OS | **`VmRSS = 99,016 kB`** (`96.7 MiB`), **`Pss = 66,087 kB`**, **`RssAnon = 28,172 kB`** (`27.5 MiB`) | Fits comfortably in 8 GB Celeron N4020 budget | PASS |
 | **Selection Evaluation Latency (`1` / `32` / `256` sources, `15` runs)** | Synthetic | `1`: **`1.14 ms`** (`p95 1.50 ms`) • `32`: **`7.15 ms`** (`p95 11.12 ms`) • `256`: **`42.91 ms`** (`p95 54.10 ms`) | Instant interactive UI selection | PASS |
 | **`4 × 16 MiB` (`64 MiB`) Multi-File Selective Backup** | Synthetic | **`78.37 MiB/s`** (`816.63 ms`), Peak Rust Heap Delta **`+73.3 KiB`** (`0.072 MiB`) | `O(1)` streaming (`< 2.0 MiB` heap delta) | PASS |

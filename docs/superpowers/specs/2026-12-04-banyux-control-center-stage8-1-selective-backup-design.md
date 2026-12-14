@@ -1,8 +1,8 @@
-# BANYUX Control Center — Stage 8.1: Selective Backup & Restore Technical Specification
+# BANYUX Control Center: Stage 8.1 Selective Backup & Restore Technical Specification
 
 - **Date:** 2026-12-04
 - **Application:** BANYUX Control Center (`org.banyux.ControlCenter` v0.1.0, `GPL-3.0-or-later`)
-- **Stage:** Stage 8.1 — Selective File, Folder, and Mixed Multi-Source Backup & Restore
+- **Stage:** Stage 8.1 (Selective File, Folder, and Mixed Multi-Source Backup & Restore)
 - **Target OS & Hardware:** Ubuntu 24.04 LTS / BANYUX OS on Intel Celeron N4020 (2 cores, 8 GB RAM, UHD Graphics 600, NVMe SSD + SATA HDD)
 - **Toolchain & Dependencies:** Rust `edition = "2021"`, `rust-version = "1.75"`, `gtk4 = { version = "0.9", features = ["v4_10"] }`, `sysinfo = "0.31"`, `libc = "0.2"` (**zero new Cargo dependencies**)
 
@@ -36,13 +36,13 @@ Before designing Stage 8.1, the Stage 8 implementation (`HEAD` `e7df794`) and lo
 
 ### 2.1 Multi-Source Payload Layout & Same-Name Collision Protection
 
-1. **Approach A — Flat Root Merging (Rejected):**
+1. **Approach A (Rejected): Flat Root Merging:**
    - Places contents of all selected folders directly into `payload/`.
    - *Why rejected:* Violates requirement *"Do not flatten multiple sources into one directory without collision protection"*; merges unrelated folders, loses top-level folder names, and drops empty selected folders (`0` entries).
-2. **Approach B — Mandatory Synthetic Slot Prefixes for Every Item (`01_Documents/...`, `02_notes.txt`) (Rejected):**
+2. **Approach B (Rejected): Mandatory Synthetic Slot Prefixes for Every Item (`01_Documents/...`, `02_notes.txt`):**
    - Wraps or renames every selected item even when there is no collision.
    - *Why rejected:* Restoring a single file `notes.txt` or `[~/Documents, ~/Pictures]` creates synthetic prefixes (`01_notes.txt` or `01_Documents/`) that users did not ask for.
-3. **Approach C — Natural Top-Level Source Identity + Case-Folded Container Isolation on Basename Collision (Selected):**
+3. **Approach C (Selected): Natural Top-Level Source Identity + Case-Folded Container Isolation on Basename Collision:**
    - Every valid non-overlapping selected source preserves its exact `OsStr` basename (`<name>`) at the top of `payload/` whenever its case-folded basename is unique across the active selection:
      - Selected file `~/Documents/notes.txt` → `payload/notes.txt` (`F` entry)
      - Selected folder `~/Documents` → `payload/Documents/` (`D` entry for `Documents` + recursive children `Documents/...`, preserving empty folders as `D ... EmptyFolder`)
@@ -57,10 +57,10 @@ Before designing Stage 8.1, the Stage 8 implementation (`HEAD` `e7df794`) and lo
 
 ### 2.2 UI Layout for `Selected Sources` at `1280×800` and `1280×720`
 
-1. **Approach 1 — Stacked Dual Tables on Left Panel (Rejected):**
+1. **Approach 1 (Rejected): Stacked Dual Tables on Left Panel:**
    - Stacks a `Selected Sources` table vertically above `Snapshots in Destination`.
    - *Why rejected:* At `1280×720`, vertical height (`720px`) leaves `< 110px` per table, causing vertical cramping.
-2. **Approach 2 — Three Segmented Tabs in Left Workspace Panel: `Selected Sources (N)` | `Snapshots (N)` | `History (N)` (Selected):**
+2. **Approach 2 (Selected): Three Segmented Tabs in Left Workspace Panel (`Selected Sources (N)` | `Snapshots (N)` | `History (N)`):**
    - Places `Add Files…`, `Add Folders…`, `Remove Selected`, and `Clear All` alongside `Destination` in the top control card (`selectors_row.set_homogeneous(false)` so controls fit cleanly without horizontal `Gtk-WARNING` overflow), and adds `Selected Sources (N)` as the first tab in the segmented workspace panel.
    - *Why selected:* Gives `Selected Sources` full table height (`~340px` at `1280×720`, `~420px` at `1280×800`) to display `Checkbox`, `Name & Source Path` (plus archive path / validation error), `Type` (`File` / `Folder`), `Estimated Size`, `Validation Status` badge, and per-row `Remove` button without redesigning Stage 8's page architecture.
 
@@ -152,23 +152,23 @@ pub struct SourceAddOutcome {
 #### Strict 4-Stage `evaluate_source_selection` Pipeline (Cached in UI State)
 `evaluate_source_selection` parses `/proc/mounts` **once** per invocation, memoizes parent directory validation (`HashMap<PathBuf, ...>`) to eliminate redundant syscalls on same-folder multi-file selections, holds **at most 2 open FDs at any instant** (preventing `EMFILE` under `RLIMIT_NOFILE = 1024`), and executes in strict order:
 
-1. **Stage 1 — Individual Source Validation (Never Silently Discards Invalid Entries):**
+1. **Stage 1: Individual Source Validation (Never Silently Discards Invalid Entries):**
    - Non-absolute / virtual URIs, symlinks (`raw_sym.file_type().is_symlink()`), FIFOs/sockets/devices, missing paths (`ENOENT`), unreadable files/folders (`EACCES`), paths inside forbidden system hierarchies, files/folders directly inside `/` or bare mount parents (`/swapfile`, `/home/stray`, `/media/foo`, `/mnt/foo`), XDG document-portal paths (`/run/user/<uid>/doc/...`), and reserved BANYUX artifacts (`banyux-backup-*`, `.banyux-staging-*`, `.banyux-restore-*`, `manifest.v1.banyux`) are retained in `entries` as `SourceValidationStatus::Invalid { reason }`.
-2. **Stage 2 — Destination Read + Writability Check & Source-vs-Destination Overlap Invalidation:**
+2. **Stage 2: Destination Read + Writability Check & Source-vs-Destination Overlap Invalidation:**
    - Opens `dest_parent` with `RootRole::DestinationRead` first so source-vs-destination overlap is **always** checked even if `dest_parent` is read-only (`0o555`), then checks `faccessat(dst_fd, ".", W_OK | X_OK, AT_EACCESS)` to populate `report.dest_error` (blocking new backups on read-only destinations while keeping read-only snapshot browsing/verification/restore functional via separate `dest_list_error` in UI state).
    - Any Stage-1 `Valid` candidate `S` that equals, contains, resides inside, or shares `(st_dev, st_ino)` / `strict_ancestor_dev_inos` with `dst_root` transitions to `SourceValidationStatus::Invalid { reason }` **before** Stage 3 runs.
-3. **Stage 3 — Reachability-Verified, Order-Independent `RedundantOverlap` Detection:**
+3. **Stage 3: Reachability-Verified, Order-Independent `RedundantOverlap` Detection:**
    - Among remaining `Valid` candidates, folder `F` (at index `i`) covers candidate `C` (at index `j != i`) if and only if:
      - Either `(C.kind == Folder && (C.dev, C.ino) == (F.dev, F.ino) && i < j)` (deterministic tie-break preventing mutual annihilation of bind-mounted directories!), **OR**
      - `C` is a strict descendant of `F` (by `canonical_path` prefix or `C.strict_ancestor_dev_inos.contains(&(F.dev, F.ino))`) **AND `F`'s backup walker (`stream_backup_dir`) is guaranteed to reach `C`:**
        1. `C.dev == F.dev` (same device).
        2. Relative directory depth of `C` inside `F` is `<= MAX_BACKUP_DEPTH` (`32`).
        3. Every intermediate component (and `C` itself) is non-reserved, non-symlink, on `F.dev`, **not** in `mount_points` (`/proc/mounts`), and every intermediate directory between `F` and `C` passes `faccessat(AT_FDCWD, dir, R_OK | X_OK, AT_EACCESS)`.
-     - *Zero Silent Data Loss Guarantee:* If `C` sits on a sub-mount inside `F`, exceeds `MAX_BACKUP_DEPTH` inside `F`, or sits behind a traverse-only `0o111` intermediate directory inside `F` that `stream_backup_dir` would skip, `F` does **not** cover `C` — `C` remains `Valid` and is backed up as its own top-level item!
+     - *Zero Silent Data Loss Guarantee:* If `C` sits on a sub-mount inside `F`, exceeds `MAX_BACKUP_DEPTH` inside `F`, or sits behind a traverse-only `0o111` intermediate directory inside `F` that `stream_backup_dir` would skip, `F` does **not** cover `C`; `C` remains `Valid` and is backed up as its own top-level item!
    - When multiple `Valid` folders cover `C` (e.g., `/u/a`, `/u/a/b`, and `/u/a/b/c.txt` selected in any order), `C` always reports the **shallowest** covering `Valid` folder (fewest canonical path components, tie-broken by lowest index), making `covered_by` 100% order-independent.
-4. **Stage 4 — Case-Folded Deterministic Collision-Safe `archive_rel_path` Allocation:**
+4. **Stage 4: Case-Folded Deterministic Collision-Safe `archive_rel_path` Allocation:**
    - Compute `key = casefold_os_str(&S.leaf_name)` (Unicode lowercase for valid UTF-8 chunks + distinct ASCII-lowercased byte framing for raw non-UTF-8 bytes) for every remaining `Valid` source `S`.
-   - Seed `used_top_keys: HashSet<Vec<u8>>` with `key` for **every** `Valid` source whose occurrence count of `key` is `1` (no exceptions — e.g., a sibling folder literally named `source-01-work` or `SOURCE-01-WORK` reserves `"source-01-work"`).
+   - Seed `used_top_keys: HashSet<Vec<u8>>` with `key` for **every** `Valid` source whose occurrence count of `key` is `1` (no exceptions, e.g., a sibling folder literally named `source-01-work` or `SOURCE-01-WORK` reserves `"source-01-work"`).
    - For each `Valid` source `S` (at 1-based position `pos = entry_idx + 1` in `entries`):
      - If `count(key) == 1`: `wrapper_dir = None`, `archive_rel_path = PathBuf::from(&S.leaf_name)`, `collision_isolated = false`.
      - If `count(key) >= 2`: normalize `parent_slug` from `S.parent_canonical.file_name()` (`a-z0-9_-`, collapsed `-`/`_`, trimmed, max `20` chars, fallback `"dir"`), try `format!("source-{pos:02}-{parent_slug}")` then `-{n}` (`n = 2..=9999`) until `used_top_keys.insert(casefold_os_str(&container))` succeeds, and set `wrapper_dir = Some(OsString::from(&container))`, `archive_rel_path = PathBuf::from(&container).join(&S.leaf_name)`, `collision_isolated = true`.
@@ -206,7 +206,7 @@ pub struct SourceAddOutcome {
 
 - **Cached UI Evaluation (`refresh_all_ui` = Zero Filesystem Syscalls):**
   - `MutableState` stores `source_items: Vec<SelectedSourceItem>` (`{ raw_path: PathBuf, checked: bool }`), `selection_report: SourceSelectionReport`, `dest_list_error: Option<String>`, and `dialog_cancellable: gio::Cancellable`.
-  - `evaluate_source_selection` runs ONLY when sources are added/removed/cleared, destination changes, or explicit Refresh runs — never inside `refresh_all_ui`.
+  - `evaluate_source_selection` runs ONLY when sources are added/removed/cleared, destination changes, or explicit Refresh runs, never inside `refresh_all_ui`.
 - **Control Card & 3-Tab Workspace (`1280×800` & `1280×720`):**
   - Row 1 (`selectors_row.set_homogeneous(false)`): **`Add Files…`** (`FileDialog::open_multiple`), **`Add Folders…`** (`FileDialog::select_multiple_folders`), **`Remove Selected`** (removes checked items, or highlighted row when `0` checked, updated on `connect_row_selected`), **`Clear All`**, and `Destination` chooser. All source mutation buttons/checkboxes disable while `job_in_flight`.
   - Row 2: `StatusBadge` + `ProgressBar` + `status_text_lbl` + **`Preview & Back Up…`** (`valid_count >= 1 && invalid_count == 0 && dest_path.is_some() && selection_report.dest_error.is_none() && !job_in_flight`) + **`Cancel`**.

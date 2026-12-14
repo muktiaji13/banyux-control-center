@@ -14,10 +14,10 @@
 
 - **Target & Toolchain Compatibility:** `edition = "2021"`, `rust-version = "1.75"`, `gtk4` feature floor `"v4_10"` (must compile cleanly on Ubuntu 24.04 LTS `libgtk-4-dev` 4.14 as well as GTK 4.24+ dev hosts).
 - **Zero Background Threads / Daemons:** `sysinfo` MUST disable default features (`default-features = false, features = ["system"]`) so `rayon` (`multithread`) is never linked or spawned; no permanent `std::thread` or daemon allowed.
-- **Forbidden Calls on Dashboard:** Never call `sysinfo::System::refresh_all()` or `sysinfo::System::refresh_processes()` anywhere in Stage 0–1.
+- **Forbidden Calls on Dashboard:** Never call `sysinfo::System::refresh_all()` or `sysinfo::System::refresh_processes()` anywhere in Stage 0-1.
 - **Centralized Refresh Intervals (`src/config.rs`):** `dashboard_secs: 4`, `device_health_secs: 4`, `task_manager_secs: 5`, `storage_analyzer_secs: 10`, `network_monitor_secs: 2`.
 - **Navigation Structure:** Exactly 8 core modules (`Dashboard`, `DeviceHealth`, `TaskManager`, `StorageAnalyzer`, `NetworkMonitor`, `StartupManager`, `SystemCare`, `BackupRecovery`) plus `Settings` as an application configuration route (`is_core_module() == false`), matching Stitch sidebar order above the hostname/OS/kernel footer.
-- **Honest Telemetry Rules:** CPU usage requires baseline calibration (`"Measuring…"` before second sample >= 200ms); network throughput uses RX/TX byte deltas (`"Measuring…"` on first sample/iface change, `"Offline"` when disconnected); missing CPU thermal sensor renders `"Unavailable"` in muted `#9CA3AF` (never an error); storage card explicitly names `Root Filesystem (/•<fs_type>)`; task count reads `/proc/loadavg` without `/proc/[pid]` enumeration.
+- **Accurate Telemetry Rules:** CPU usage requires baseline calibration (`"Measuring…"` before second sample >= 200ms); network throughput uses RX/TX byte deltas (`"Measuring…"` on first sample/iface change, `"Offline"` when disconnected); missing CPU thermal sensor renders `"Unavailable"` in muted `#9CA3AF` (never an error); storage card explicitly names `Root Filesystem (/•<fs_type>)`; task count reads `/proc/loadavg` without `/proc/[pid]` enumeration.
 - **In-Place GTK Mutation & Timer Teardown:** Never recreate metric card widgets on refresh; cancel both the `250ms` warm-up `SourceId` and `4s` periodic `SourceId` on leaving `"dashboard"` and on `Window::connect_close_request`.
 - **Security & Code Hygiene (`code-humanizer` Guard Mode):** Refuse running GUI as root (`libc::geteuid() == 0`); never invoke `sh -c`; reuse `crate::utils::format` across all UI/advisory formatting; avoid single-implementation traits, dead `"for future use"` methods, broad silent error swallowing, and narrating comments.
 - **Stage Gate:** Stop completely after Stage 1 verification (`cargo fmt --check`, `cargo check`, `cargo test`, `cargo clippy -- -D warnings`, `cargo build --release`, and resource measurement). Do not start Stage 2.
@@ -62,7 +62,7 @@ gtk4 = { version = "0.9", features = ["v4_10"] }
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 libc = "0.2"
 ```
-Verify `packaging/debian/control` (`Maintainer: Mukutist <banyux-dev@mukutist.my.id>`, `Package: banyux-control-center`, `Architecture: amd64`, `Depends: ${shlibs:Depends}, ${misc:Depends}, libgtk-4-1 (>= 4.10)`), `packaging/debian/copyright` (`Copyright: 2026 Mukutist`, `License: GPL-3.0+`), and `packaging/debian/banyux-control-center.desktop` (`Exec=banyux-control-center`, `Icon=org.banyux.ControlCenter`, `StartupWMClass=org.banyux.ControlCenter`, `Categories=System;Monitor;Settings;GTK;`, `StartupNotify=true` — no autostart entry). Stub `src/lib.rs` (`pub mod config; pub mod utils;`).
+Verify `packaging/debian/control` (`Maintainer: Mukutist <banyux-dev@mukutist.my.id>`, `Package: banyux-control-center`, `Architecture: amd64`, `Depends: ${shlibs:Depends}, ${misc:Depends}, libgtk-4-1 (>= 4.10)`), `packaging/debian/copyright` (`Copyright: 2026 Mukutist`, `License: GPL-3.0+`), and `packaging/debian/banyux-control-center.desktop` (`Exec=banyux-control-center`, `Icon=org.banyux.ControlCenter`, `StartupWMClass=org.banyux.ControlCenter`, `Categories=System;Monitor;Settings;GTK;`, `StartupNotify=true`, no autostart entry). Stub `src/lib.rs` (`pub mod config; pub mod utils;`).
 
 - [ ] **Step 2: Write failing unit tests in `src/config.rs` and `src/utils/format.rs`**
 
@@ -281,7 +281,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement `storage.rs`, `host.rs`, and `process.rs`**
 
-In `parse_root_mount_from_str`, iterate all lines, unescape `\040` → `' '`, match field 1 `== "/"` and keep the **last** matching `(device, fs_type)` (converting `/dev/nvme0n1p2` display helper via basename when needed while preserving full device or clean short device consistently—store raw device e.g. `"/dev/nvme0n1p2"` and expose `short_device(&self) -> &str` stripping `"/dev/"` unless `"/dev/mapper/"`). Query `libc::statvfs(c"/".as_ptr())` safely with `MaybeUninit::zeroed()`. Cache static host fields (`hostname`, `os_pretty_name`, `kernel_release`, `username`) in `HostCollector` or `OnceLock` so periodic ticks only update `System::uptime()`.
+In `parse_root_mount_from_str`, iterate all lines, unescape `\040` → `' '`, match field 1 `== "/"` and keep the **last** matching `(device, fs_type)` (converting `/dev/nvme0n1p2` display helper via basename when needed while preserving full device or clean short device consistently: store raw device e.g. `"/dev/nvme0n1p2"` and expose `short_device(&self) -> &str` stripping `"/dev/"` unless `"/dev/mapper/"`). Query `libc::statvfs(c"/".as_ptr())` safely with `MaybeUninit::zeroed()`. Cache static host fields (`hostname`, `os_pretty_name`, `kernel_release`, `username`) in `HostCollector` or `OnceLock` so periodic ticks only update `System::uptime()`.
 
 - [ ] **Step 4: Run `cargo test --lib system` to verify pass**
 

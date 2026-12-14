@@ -84,7 +84,7 @@
   Cover:
   1. Path & root rejection: rejects `/`, `$HOME`, `$XDG_CACHE_HOME` root, mount roots, `/etc`, `/usr`, `/var`, relative paths, `../` traversal, symlinked category roots (`~/.cache/thumbnails -> ~/Documents`), and read-only categories (`UnclassifiedUserCache`, `SystemAptCache`).
   2. Symlink & target preservation + mount-point protection: symlinks inside `Trash/files`, `thumbnails/normal`, `pip`, and `/tmp` are never followed and never deleted, their external targets remain intact, and cross-`st_dev` subtrees are untouched.
-  3. Live pre-cleanup re-validation & concurrent mutation: a file that becomes open in `/proc/<pid>/fd` or is replaced by a symlink *after* scan but *before* `execute_category_cleanup` is preserved (`items_skipped >= 1`), vanished files (`ENOENT`) do not abort sibling cleanup, and `chmod 0500` unwritable subdir reports honest `PartialSuccess` (`failed_items >= 1`) while cleaning writable siblings.
+  3. Live pre-cleanup re-validation & concurrent mutation: a file that becomes open in `/proc/<pid>/fd` or is replaced by a symlink *after* scan but *before* `execute_category_cleanup` is preserved (`items_skipped >= 1`), vanished files (`ENOENT`) do not abort sibling cleanup, and `chmod 0500` unwritable subdir reports `PartialSuccess` (`failed_items >= 1`) while cleaning writable siblings.
   4. Post-cleanup verification & audit record: verifies `Trash`, `Trash/files`, `Trash/info`, and `thumbnails/normal` structural directories remain intact while eligible files are verified gone (`verified_remaining_reclaimable == 0`), produces accurate `CleanupAuditRecord` without file contents, and passes static check for zero `.unwrap(` / `.expect(` in production `system_care.rs`.
   5. `SystemCareWorker` lazy spawn, scan cancellation on `cancel_scan()`, serialized scan + cleanup (`CleanupCompleted` preserved across `cancel_scan()`), duplicate concurrent cleanup guard, and clean `shutdown()` / `Drop` join.
 
@@ -93,7 +93,7 @@
 
 - [ ] **Step 3: Implement `OwnedDirFd`, `openat`/`fstatat`/`unlinkat` cleanup engine, post-cleanup re-scan verification, and `SystemCareWorker`**
 
-- [ ] **Step 4: Run `cargo test --offline` and `cargo clippy --offline --all-targets -- -D warnings` to verify GREEN and commit Tasks 1–2**
+- [ ] **Step 4: Run `cargo test --offline` and `cargo clippy --offline --all-targets -- -D warnings` to verify GREEN and commit Tasks 1-2**
   Expected: PASS with zero warnings.
 
 ---
@@ -116,7 +116,7 @@
   1. `SystemCarePage` renders all 4 summary cards (`Temporary Files`, `User Caches`, `User Trash`, `Package Cache`), scan status & confidence strip, 6 category rows (distinguishing `Measured` vs `Reclaimable` vs `Read-Only` vs `Permission-Limited` vs `Unavailable`), and updates the Category Details Inspector without GTK main-thread filesystem I/O.
   2. Action gating & confirmation safety: `Clean Category…` is sensitive **only** for `Cleanable` categories with `eligible_items > 0` (disabled for `CleanZero`, `ReadOnlyPolicy`, `PermissionLimited`, `Unavailable`, and while `cleanup_in_flight`), never triggers cleanup on page creation or snapshot load, dispatches `CareCategoryId` only after explicit confirmation, and renders `CleanupOutcome` + session audit log entry cleanly.
   3. Realized `1280×800` and `1280×720` GTK4 window refresh completes in `< 25 ms` with zero widget recreation across repeated snapshots.
-  4. `BanyuxShell` keeps `active_timer_count() == 0` on `PageId::SystemCare`, runs initial scan off-thread (`!is_system_care_worker_spawned()` once settled), cancels scans on page exit / `shutdown()`, and passes `weak_stack.upgrade().is_none()` leak check plus all Stage 0–6 regression checks.
+  4. `BanyuxShell` keeps `active_timer_count() == 0` on `PageId::SystemCare`, runs initial scan off-thread (`!is_system_care_worker_spawned()` once settled), cancels scans on page exit / `shutdown()`, and passes `weak_stack.upgrade().is_none()` leak check plus all Stage 0-6 regression checks.
 
 - [ ] **Step 2: Run `GSK_RENDERER=cairo xvfb-run -a cargo test --offline --test gtk_lifecycle` to verify RED**
   Expected: FAIL.

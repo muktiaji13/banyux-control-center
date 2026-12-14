@@ -1,11 +1,11 @@
-# BANYUX Control Center (Stage 4: Storage Analyzer) — Technical Specification
+# BANYUX Control Center (Stage 4: Storage Analyzer): Technical Specification
 
 **Date:** 2026-12-03  
 **Branch:** `feat/stage-0-1-dashboard`  
 **Application ID:** `org.banyux.ControlCenter`  
 **Target OS:** BANYUX OS (Ubuntu 24.04 LTS baseline, GTK 4.10+ API floor, Rust MSRV 1.75)  
 **Target Hardware:** Intel Celeron N4020 dual-core, Intel UHD Graphics 600, 8 GB RAM, 256 GB NVMe SSD + 500 GB HDD  
-**Scope:** Stage 4 (`Storage Analyzer` module, strictly read-only) — stop completely before Stage 5 (`Network Monitor`).
+**Scope:** Stage 4 (`Storage Analyzer` module, strictly read-only); stop completely before Stage 5 (`Network Monitor`).
 
 ---
 
@@ -86,9 +86,9 @@ pub struct StorageVolume {
 
 #### In-Memory Explorer & Large File Queries
 - `DirSortColumn`: `Size` (default `Descending`) | `Name` (default `Ascending`), using existing `SortOrder` from `crate::system::process`.
-- `query_dir_children(tree: &DirTreeIndex, dir_idx: usize, sort_by: DirSortColumn, order: SortOrder) -> Vec<usize>` — `O(K log K)` over direct child indices, zero disk I/O.
-- `query_large_files(files: &[LargeFileEntry], search: &str, order: SortOrder) -> Vec<usize>` — case-insensitive substring match against `file.name`, sorted by `size_bytes` (`Descending` default or `Ascending`), deterministic tie-break by `full_path`.
-- `classify_file_type(file_name: &str) -> &'static str` — lightweight extension/name classifier (`Disk Image`, `Virtual Disk`, `Archive`, `Package`, `Video`, `Audio`, `Image`, `Database`, `Log`, `Document`, `Code / Text`, `Shared Library`, `Regular File`) with zero file reads and neutral non-judgmental labels.
+- `query_dir_children(tree: &DirTreeIndex, dir_idx: usize, sort_by: DirSortColumn, order: SortOrder) -> Vec<usize>`: `O(K log K)` over direct child indices, zero disk I/O.
+- `query_large_files(files: &[LargeFileEntry], search: &str, order: SortOrder) -> Vec<usize>`: case-insensitive substring match against `file.name`, sorted by `size_bytes` (`Descending` default or `Ascending`), deterministic tie-break by `full_path`.
+- `classify_file_type(file_name: &str) -> &'static str`: lightweight extension/name classifier (`Disk Image`, `Virtual Disk`, `Archive`, `Package`, `Video`, `Audio`, `Image`, `Database`, `Log`, `Document`, `Code / Text`, `Shared Library`, `Regular File`) with zero file reads and neutral non-judgmental labels.
 
 ### 2.3 Background Scan Worker & Epoch Isolation (`StorageScanWorker`)
 
@@ -124,17 +124,17 @@ pub enum ScanWorkerEvent {
    - Button: refreshes mounted volumes (`collect_mounted_volumes()`) and updates `Sampled HH:MM:SS`.
 2. **Storage Overview & Mounted Volumes Panel (`.surface-card`):**
    - **Active Volume Summary:** Volume title (`Mount Point • Filesystem • Device`), `Used / Total • Available`, tabular `XX.X% Used`, and threshold-colored `GtkProgressBar` (`.metric-bar`, `#38BDF8` normal, `#F59E0B` `>= 85%`, `#EF4444` `>= 95%`).
-   - **Mounted Volumes Table:** Compact selectable list (`Mount Point`, `Device`, `Filesystem`, `Total`, `Used`, `Available`, `Usage %`) inside a bounded `ScrolledWindow` (`max_content_height = 116`) so 1–3 partitions fit compactly and systems with 6+ partitions scroll cleanly without pushing workspaces off-screen.
+   - **Mounted Volumes Table:** Compact selectable list (`Mount Point`, `Device`, `Filesystem`, `Total`, `Used`, `Available`, `Usage %`) inside a bounded `ScrolledWindow` (`max_content_height = 116`) so 1-3 partitions fit compactly and systems with 6+ partitions scroll cleanly without pushing workspaces off-screen.
 3. **Scan Control & Progress Bar (`.surface-card`):**
    - Target selector pills: **`Selected Volume (<mount>)`** and **`Home Directory (~)`** (when `$HOME` exists and differs from `<mount>`), plus current target path badge.
    - Action buttons: **`Start Scan`** (`.btn-primary` `#38BDF8`), **`Cancel Scan`** (`.btn-secondary`, enabled only during active scan), **`Clear Status`** (`.btn-secondary`, clears scan data from memory and resets status).
    - Live status badge (`Ready`, `Scanning`, `Completed`, `Cancelled`, `Partial`) + slim progress bar + live counters (`dirs • files • calculated size • skipped/restricted notes`).
 4. **Two-Column Analysis Workspace (`gtk4::Box` Horizontal, `14px` gap, `homogeneous = true`, `vexpand = true`):**
-   - **Left Panel — Directory Usage Explorer (`.surface-panel`):**
+   - **Left Panel: Directory Usage Explorer (`.surface-panel`):**
      - Header: `"Directory Usage"`, current relative/absolute path label, **`↑ Parent`** button, and `Size` / `Name` sort buttons.
      - Subheader: recursive size, direct subdirectory count, and direct file count/bytes in the current folder.
      - Virtualized `gtk4::ListView` backed by positional `gtk4::StringList` (`"0".."{N-1}"`, tail-delta splicing, `O(1)` fixed column widths, `RenderedDirRowState` diffing) + `Open ›` row action and double-click activation.
-   - **Right Panel — Largest Files (`.surface-panel`):**
+   - **Right Panel: Largest Files (`.surface-panel`):**
      - Header: `"Largest Files"` + count label (`"Top N files"`), `gtk4::SearchEntry` (`"Filter by filename…"`), and `Size ↓` / `Size ↑` sort toggle.
      - Virtualized `gtk4::ListView` backed by positional `gtk4::StringList` displaying filename, file size, share bar, inferred file type, and parent location path.
 

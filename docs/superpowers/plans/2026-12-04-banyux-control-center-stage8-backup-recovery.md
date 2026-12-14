@@ -4,7 +4,7 @@
 
 **Goal:** Build a fail-safe, native GTK4 user-data Backup & Recovery module supporting folder selection, read-only source preview, atomic staged streaming backups with self-sealed SHA-256 manifests, standalone untrusted integrity verification, previewed conflict-aware restore, safe cancellation, and session operation history.
 
-**Architecture:** Add `src/system/backup_recovery.rs` implementing a pure-Rust FIPS 180-4 streaming SHA-256 engine, percent-encoded self-sealed `BANYUX-BACKUP-MANIFEST-V1` parser/serializer, root/overlap validators, `OwnedDirFd` (`O_NOFOLLOW | O_DIRECTORY`) source scanner, `.banyux-staging-*` → `RENAME_NOREPLACE` backup engine with mid-read mutation detection, untrusted `payload/` + manifest verifier, pre-commit SHA-256-verified restore engine with 3 non-destructive conflict policies, bounded operation history, and serialized `BackupRecoveryWorker`. Replace `src/ui/pages/backup_recovery.rs` with `BackupRecoveryPage` (`gtk4::FileDialog` folder choosers, 4 honest summary cards, live progress/cancel bar, snapshot/history workspace, inspector, Backup Preview modal, and Restore Preview & Conflict Resolution modal) wired lazily into `src/ui/window.rs` with `0` periodic timers.
+**Architecture:** Add `src/system/backup_recovery.rs` implementing a pure-Rust FIPS 180-4 streaming SHA-256 engine, percent-encoded self-sealed `BANYUX-BACKUP-MANIFEST-V1` parser/serializer, root/overlap validators, `OwnedDirFd` (`O_NOFOLLOW | O_DIRECTORY`) source scanner, `.banyux-staging-*` → `RENAME_NOREPLACE` backup engine with mid-read mutation detection, untrusted `payload/` + manifest verifier, pre-commit SHA-256-verified restore engine with 3 non-destructive conflict policies, bounded operation history, and serialized `BackupRecoveryWorker`. Replace `src/ui/pages/backup_recovery.rs` with `BackupRecoveryPage` (`gtk4::FileDialog` folder choosers, 4 summary cards, live progress/cancel bar, snapshot/history workspace, inspector, Backup Preview modal, and Restore Preview & Conflict Resolution modal) wired lazily into `src/ui/window.rs` with `0` periodic timers.
 
 **Tech Stack:** Rust 2021 (`rust-version = "1.75"`), `gtk4 = { version = "0.9", features = ["v4_10"] }`, `sysinfo = "0.31"`, `libc = "0.2"` (zero new crate dependencies).
 
@@ -142,7 +142,7 @@
 
 ---
 
-### Task 4: Native GTK4 `BackupRecoveryPage`, Modals, Honest Dashboard Copy & Shell Lifecycle
+### Task 4: Native GTK4 `BackupRecoveryPage`, Modals, Accurate Dashboard Copy & Shell Lifecycle
 
 **Files:**
 - Modify: `resources/style.css`
@@ -152,22 +152,22 @@
 - Modify: `tests/gtk_lifecycle.rs`
 
 **Interfaces:**
-- Consumes: Tasks 1–3 `src/system/backup_recovery.rs` public types and `BackupRecoveryWorker`
+- Consumes: Tasks 1-3 `src/system/backup_recovery.rs` public types and `BackupRecoveryWorker`
 - Produces:
   - `pub struct BackupRecoveryPage` in `src/ui/pages/backup_recovery.rs`
   - Lazy `PageId::BackupRecovery` construction, `DRAIN_HANDLERS` event coalescing, navigation preview-cancel, and `shutdown()` cleanup in `src/ui/window.rs`
 
 - [ ] **Step 1: Add Stage 8 GTK4 UI, modal, conflict-dialog, stale-epoch, and lifecycle tests in `tests/gtk_lifecycle.rs` (RED)**
   Verify:
-  1. `BackupRecoveryPage` renders honest empty/populated summary cards, source/destination selectors, live progress bar + `Cancel` sensitivity, segmented `Snapshots in Destination` / `Operation History` views, and inspector details (`Verified`, `Failed`, `Incomplete`, `Unsupported`, `Unchecked`).
+  1. `BackupRecoveryPage` renders empty/populated summary cards, source/destination selectors, live progress bar + `Cancel` sensitivity, segmented `Snapshots in Destination` / `Operation History` views, and inspector details (`Verified`, `Failed`, `Incomplete`, `Unsupported`, `Unchecked`).
   2. Safety gating & modal realization: no one-click backup or one-click restore; clicking `Preview & Back Up…` opens transient Backup Preview modal without starting backup until confirmed; clicking `Restore Snapshot…` opens Restore Preview & Conflict Resolution modal with all 3 conflict policy choices (`Skip existing files`, `Restore only missing files`, `Restore into a new directory`) without restoring until confirmed; `Verify Integrity` dispatches non-destructive verification; diagnostics modal realizes cleanly.
   3. Realized `1280×800` and `1280×720` window UI updates complete in `< 25 ms` with zero widget churn, and stale preview epochs are ignored after source/destination changes.
-  4. `BanyuxShell` keeps `active_timer_count() == 0` on `PageId::BackupRecovery`, exits worker threads when idle (`!is_backup_recovery_worker_spawned()`), cleans up on `shutdown()` and `drop` (`weak_stack.upgrade().is_none()`), and passes all Stage 0–7 regression checks.
+  4. `BanyuxShell` keeps `active_timer_count() == 0` on `PageId::BackupRecovery`, exits worker threads when idle (`!is_backup_recovery_worker_spawned()`), cleans up on `shutdown()` and `drop` (`weak_stack.upgrade().is_none()`), and passes all Stage 0-7 regression checks.
 
 - [ ] **Step 2: Run `xvfb-run -a cargo test --offline --test gtk_lifecycle` to verify RED**
   Expected: FAIL.
 
-- [ ] **Step 3: Implement `BackupRecoveryPage`, modals (`Backup Preview`, `Restore Preview & Conflict Dialog`, `Diagnostics`), `.br-*` CSS rules, `Dashboard` Quick Access honest subtitle, and `BanyuxShell` integration**
+- [ ] **Step 3: Implement `BackupRecoveryPage`, modals (`Backup Preview`, `Restore Preview & Conflict Dialog`, `Diagnostics`), `.br-*` CSS rules, `Dashboard` Quick Access updated subtitle, and `BanyuxShell` integration**
 
 - [ ] **Step 4: Run full verification suite (`cargo fmt --check`, `cargo clippy --offline --all-targets -- -D warnings`, `xvfb-run -a cargo test --offline`, `cargo build --offline --release`) and commit**
   Expected: All PASS with zero warnings.
